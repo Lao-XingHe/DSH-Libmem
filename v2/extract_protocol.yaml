@@ -1,0 +1,58 @@
+# 小模型（B2 温提炼）的输出协议 —— 一张表，模型按表填。
+#
+# 这是"模型协议"的唯一真相源：prompt 由这张表生成，输出也按这张表校验。
+# 改字段只改这里，不用动代码（代码见 services/B2_warm_extract/protocol.py）。
+version: 1
+
+# 数组字段里禁止出现的泛词（标引规则：泛词不作标目）
+forbid_generic_terms:
+  - ai
+  - 项目
+  - 东西
+  - 那个
+  - 这个
+  - 工具
+  - 系统
+  - 方案
+
+fields:
+  task_type:
+    type: enum
+    required: true
+    values_from: task_types.yaml      # 取值来自 task_types.yaml 的封闭集合
+    description: 这条记录属于哪类活动（回顾式看它"记录了什么"）
+
+  summary:
+    type: string
+    required: true
+    max_chars: 120
+    description: 一句话摘要（谁做了什么/得出什么结论）
+
+  topics:
+    type: array
+    items: string
+    max_items: 3
+    description: 关键词，便于检索
+
+  entities:
+    type: array
+    items: string
+    max_items: 4
+    forbid_generic: true
+    description: 核心名词 / 项目 / 技术，最多 4 个
+
+  relations:
+    type: array
+    items: string
+    max_items: 3
+    description: 因果短句，格式"主语→谓语→宾语"
+
+  temporal:
+    type: array
+    items: string
+    max_items: 2
+    description: 时间/阶段标签（版本号、月份、阶段名）
+
+  drafted:
+    type: boolean
+    description: 是否是草稿/未完成的内容
