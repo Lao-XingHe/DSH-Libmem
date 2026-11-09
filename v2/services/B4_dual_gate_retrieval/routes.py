@@ -234,6 +234,89 @@ class EntityRoute:
         scored.sort(key=lambda t: (-t[0], t[1]))
         return [mid for _, mid in scored[:top_n]]
 
+    def rank_query(self, query_text: str, top_n: int = 200, min_hits: int = 1,
+                   extra_entities: Optional[list] = None) -> list:
+        """★ 阶段 2 · 实体路**独立名次表**：只从查询本身抽实体 → 倒排 → max-IDF 取 top_n。
+
+        与 `rank()` 的本质区别（这条决定它算不算"一条独立通道"）
+        --------------------------------------------------------
+        `rank()` 的种子来自**向量路 top-N**（`SEED_FROM_VEC`），因此它在结构上只是
+        「从语义路已经找对的人再走一跳」—— 语义路整段漏掉的条目，它**永远捞不到**。
+        实测过这一点：`rank()` 的"独有命中"里 76% 其实已被语义路覆盖
+        （独占 vs 路1 = 9.0%，独占 vs 路1∪路4 只有 2.2%）。
+
+        本方法**完全不看向量路输出**、不引用 `SEED_FROM_VEC`、也不 import
+        `retrieval`（避免 routes↔retrieval 循环导入）：
+        种子 = `entities_in_text(query_text)` ∪ `extra_entities`（再过一遍词表）。
+        调用方若要补实体，自己在 retrieval 侧抽好传进 `extra_entities`。
+
+        要点
+        ----
+        * 排序键 = **命中的最大 IDF**（maxidf）。理由见模块头：最高频实体可能占库
+          1/4，按"命中数"排会被它支配；取最稀有命中的 IDF 才反映信息量。
+        * 同分按 `memory_id` 升序 → 不依赖 set 迭代顺序，**可复现**。
+        * `reach()` 走 set，所以输出天然**无重复**。
+        * 抽不到实体（空查询 / 查询里没有词表内实体）→ 返回 `[]`，
+          **不报错、不打日志**（调用方按"这一路跳过"处理）。
+        * 纯函数性：不查库（倒排/IDF 在 `from_store()` 时已建好），同输入同输出。
+
+        Args:
+            query_text: 查询原文。
+            top_n: 名次表长度（阶段 2 用 200，与另外三路对齐）。
+            min_hits: 至少要命中几个查询实体才算候选。默认 1 ——
+                ★ 不能默认 2：查询侧实体通常只有 1~2 个（实测真实库上
+                `"记忆系统"` 只命中 1 个实体），默认 2 会让单实体查询**整路空**。
+            extra_entities: 调用方抽好的补充实体（词表外的会被丢弃；大小写不同
+                时按词表里的规范写法补一次查找）。
+
+        Returns: memory_id 列表（无重复），maxidf 降序、同分按 id 升序。
+        """
+        seed = self.entities_in_text(query_text) if query_text else set()
+        if extra_entities:
+            if isinstance(extra_entities, str):
+                # 调用方误传单个字符串时不要逐字符迭代（那会静默变成空表）
+                extra_entities = [extra_entities]
+            # 「再过一遍词表」：词表外的名字直接丢（不许因外部脏输入抛异常，
+            # 也不许把词表外的实体塞进 seed 去倒排里白查一遍）。
+            # 大小写不同时再按 lower 查一次 —— 抽取器给的写法未必与入库时一致。
+            canon = None
+            for e in extra_entities:
+                if not isinstance(e, str):
+                    continue                      # None / 数字 / 列表：跳过，不抛
+                e = e.strip()
+                if not e:
+                    continue
+                if e in self.inverted:
+                    seed.add(e)
+                    continue
+                if canon is None:
+                    canon = getattr(self, '_canon_by_lower', None)
+                    if canon is None:
+                        canon = {}
+                        for v in self.inverted:
+                            canon.setdefault(v.lower(), []).append(v)
+                        for k in canon:            # 同 lower 多写法时取字典序最小 → 可复现
+                            canon[k].sort()
+                        self._canon_by_lower = canon
+                got = canon.get(e.lower())
+                if got:
+                    seed.add(got[0])
+        if not seed:
+            return []
+        n = max(0, int(top_n))
+        if n == 0:
+            return []
+        need = max(1, int(min_hits))
+        scored = []
+        for mid in self.reach(seed):
+            hit = self.entities_of.get(mid, set()) & seed
+            if len(hit) < need:
+                continue
+            scored.append((max(self.idf[e] for e in hit), mid))
+        # 同分按 id 升序：与 `rank()` 同一口径，保证可复现
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        return [mid for _, mid in scored[:n]]
+
 
 class LexicalRoute:
     """路4 词法路：FTS5 BM25 的**名次表**。

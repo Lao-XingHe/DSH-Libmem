@@ -382,15 +382,21 @@ def backfill(dry_run: bool = True, limit: int | None = None) -> dict:
 # 不做三级：三级需要稳定的类目体系才不吵，现在自动生成的二级已经够细；
 # 再往下用「主题词浏览」（browse term=）代替，粒度由用户自己定。
 def build_subclasses(k_per_class: int = 6, min_items: int = 3,
-                     dry_run: bool = True) -> dict:
-    """给每个条目定二级类目：通用二级骨架打分优先，未命中再退回数据驱动小类。幂等。"""
+                     dry_run: bool = True, only_missing: bool = False) -> dict:
+    """给每个条目定二级类目：通用二级骨架打分优先，未命中再退回数据驱动小类。幂等。
+
+    only_missing=True 时**只补二级类为空的条目**，已有小类一律不动。
+    写路径（warm_indexer）每批编目后会调它：既补得上新条目，又不会让
+    数据驱动的小类名在两次批之间来回漂 —— 2026-11 的 73 条空二级类就是
+    因为「只有人工跑 bin/build-subclasses.py 才填」这个缺口。
+    """
     import math
 
     from services.B3_header_engine.sqlite_store import get_conn
     conn = get_conn()
     try:
         rows = list(conn.execute(
-            "SELECT d.item_id, d.class, i.summary, d.terms FROM descriptions d "
+            "SELECT d.item_id, d.class, i.summary, d.terms, d.sub_class FROM descriptions d "
             "JOIN items i ON i.item_id = d.item_id"))
         total_items = max(1, len(rows))
         rows_terms = list(conn.execute(
@@ -399,7 +405,7 @@ def build_subclasses(k_per_class: int = 6, min_items: int = 3,
     finally:
         conn.close()
 
-    class_of = {mid: cls for mid, cls, _s, _t in rows}
+    class_of = {mid: cls for mid, cls, _s, _t, _sub in rows}
     class_size: dict[str, int] = {}
     for cls in class_of.values():
         class_size[cls] = class_size.get(cls, 0) + 1
@@ -421,7 +427,8 @@ def build_subclasses(k_per_class: int = 6, min_items: int = 3,
 
     assigned: dict[str, str] = {}
     report: dict[str, dict] = {}
-    for mid, cls, summary, terms_json in rows:
+    targets = [r for r in rows if not only_missing or not (r[4] or "").strip()]
+    for mid, cls, summary, terms_json, _cur_sub in targets:
         hay = f"{summary or ''}"
         try:
             import json as _json

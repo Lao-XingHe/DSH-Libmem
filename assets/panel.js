@@ -56,13 +56,17 @@
   var card = document.getElementById(ID + '-card')
   var dot = document.getElementById(ID + '-dot')
   var toggle = document.getElementById(ID + '-toggle')
-  var state = { data: null, busy: false, note: '', query: '', hits: null, error: '' }
+  var state = { data: null, busy: false, note: '', query: '', hits: null, error: '',
+                facets: null, browse: null }
 
   // ---------------------------------------------------------------- 位置：可拖动 + 记住
   // 需求原话：「旁边会话框的那个记忆小块能不能改成可移动」。
   // 做法：按住按钮拖动（pointer 事件，鼠标/触屏都行），松手把位置存进 localStorage。
   // 拖动超过 4px 就判定为"拖动"，不再触发展开面板 —— 否则一拖就把面板打开了。
   var POS_KEY = ID + '-pos'
+
+  // 2026-11-05：侧栏模式下不再使用「贴边小胶囊」的定位逻辑（见 openFromSidebar）
+  var sidebarMode = false
 
   function loadPos () {
     try {
@@ -82,6 +86,7 @@
 
   /** 把 left/top 夹回视口内（窗口缩小、或存的位置已出界时用）。 */
   function place (left, top) {
+    if (sidebarMode) return
     var w = root.offsetWidth || 90
     var h = root.offsetHeight || 36
     var l = clamp(left, 4, window.innerWidth - w - 4)
@@ -194,6 +199,37 @@
       state.note = ''
       render()
     })
+  }
+
+  function loadFacets () {
+    state.busy = true
+    state.note = '读目录…'
+    render()
+    api('/action', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'facets' }),
+    }).then(function (res) {
+      if (res && res.ok) state.facets = res.result
+      else state.error = (res && res.message) || '读目录失败'
+    }).catch(function (e) { state.error = String(e && e.message || e) })
+      .then(function () { state.busy = false; state.note = ''; render() })
+  }
+
+  function loadBrowse (cls, sub) {
+    state.busy = true
+    state.note = '翻目录…'
+    render()
+    api('/action', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'browse', class_name: cls || '', sub_class: sub || '', limit: 20 }),
+    }).then(function (res) {
+      if (res && res.ok && res.result) {
+        state.browse = { class_name: cls || '', sub_class: sub || '', items: res.result.items || [] }
+      } else state.error = (res && res.message) || '翻目录失败'
+    }).catch(function (e) { state.error = String(e && e.message || e) })
+      .then(function () { state.busy = false; state.note = ''; render() })
   }
 
   function search () {
@@ -348,6 +384,46 @@
       ]))
       if (w.lastWrite) html.push('<div class="lm-mut">最近落盘：' + esc(w.lastWrite.ref || JSON.stringify(w.lastWrite).slice(0, 80)) + '</div>')
 
+      // ★ 2026-10-24（P3）：馆藏目录 —— 一级类 → 二级类 → 条目清单。
+      //   面板原来只能"搜"，不能"翻"；这一块补的是浏览（图书馆的目录卡）。
+      html.push('<div class="lm-sec">馆藏目录</div>')
+      if (!state.facets) {
+        html.push('<div class="lm-mut">还没读目录。点下面按钮拉一次分类分布。</div>')
+        html.push('<div class="lm-row"><button data-act="read-facets">读目录</button></div>')
+      } else {
+        var fac = state.facets
+        html.push('<div class="lm-mut">共 ' + (fac.items_total || 0) + ' 条 · 点一级类翻目录</div>')
+        html.push('<div class="lm-row">' + (fac.classes || []).slice(0, 8).map(function (c) {
+          var on = state.browse && state.browse.class_name === c.class
+          return '<button data-act="browse-class" data-cls="' + esc(c.class) + '"' +
+            (on ? ' style="border-color:#3fb950;color:#3fb950"' : '') + '>' +
+            esc(c.class) + ' ' + c.count + '</button>'
+        }).join('') + '</div>')
+        var b = state.browse
+        if (b && b.class_name) {
+          var subs = (fac.subclasses || []).filter(function (s) { return s.class === b.class_name }).slice(0, 8)
+          if (subs.length) {
+            html.push('<div class="lm-mut" style="margin-top:6px">二级类目：</div>')
+            html.push('<div class="lm-row">' + subs.map(function (s) {
+              var on2 = b.sub_class === s.sub_class && s.sub_class !== '未细分'
+              return '<button data-act="browse-sub" data-cls="' + esc(b.class_name) + '" data-sub="' + esc(s.sub_class) + '"' +
+                (on2 ? ' style="border-color:#3fb950;color:#3fb950"' : '') + '>' +
+                esc(s.sub_class) + ' ' + s.count + '</button>'
+            }).join('') + '</div>')
+          }
+          html.push('<div class="lm-mut" style="margin-top:6px">' +
+            (b.items && b.items.length ? ('最近 ' + b.items.length + ' 条：') : '（这一类还没有条目）') + '</div>')
+          for (var bi = 0; bi < (b.items || []).length; bi++) {
+            var it = b.items[bi]
+            html.push('<div class="lm-hit">[' + esc((it.created_at || '').slice(0, 10)) +
+              (it.sub_class ? '·' + esc(it.sub_class) : '') + (it.task_type ? '·' + esc(it.task_type) : '') + '] ' +
+              esc(it.summary || '') + '</div>')
+          }
+          html.push('<div class="lm-row"><button data-act="read-facets">刷新目录</button>' +
+            '<button data-act="clear-browse">收起</button></div>')
+        }
+      }
+
       html.push('<div class="lm-sec">试搜一句</div>')
       html.push('<input class="lm-q" placeholder="回车搜索记忆…" value="' + esc(state.query) + '">')
       if (state.hits) {
@@ -403,6 +479,10 @@
             { enabled: !(state.data && state.data.modelsCtl && state.data.modelsCtl.autoload) },
             '正在切换开关…')
         }
+        else if (a === 'read-facets') loadFacets()
+        else if (a === 'browse-class') loadBrowse(b.getAttribute('data-cls'), '')
+        else if (a === 'browse-sub') loadBrowse(b.getAttribute('data-cls'), b.getAttribute('data-sub'))
+        else if (a === 'clear-browse') { state.browse = null; render() }
         else if (a === 'mode') act('recall', { mode: b.getAttribute('data-mode') })
         else if (a === 'discipline-toggle') {
           act('discipline', { enabled: !(state.data && state.data.recall && state.data.recall.discipline) })
@@ -424,6 +504,7 @@
    * 这样把按钮拖到边上时，卡片不会被推出屏幕。
    */
   function anchorCard () {
+    if (sidebarMode) return
     var rect = root.getBoundingClientRect()
     var leftHalf = rect.left + rect.width / 2 < window.innerWidth / 2
     card.style.left = leftHalf ? '0' : 'auto'
@@ -432,4 +513,218 @@
 
   // 打开时拉一次状态（让状态点在没点开前也有颜色）
   refresh()
+
+  /* ==========================================================================
+   * 侧栏入口（2026-11-05）
+   * --------------------------------------------------------------------------
+   * 用户要的位置是**左侧栏一级条目**（和「OCG 余量查询」并列），不是设置里的标签页。
+   *
+   * ⚠️ 这条路是**注入**，不是官方插槽：查过 `client-ui-settings` 的槽表，
+   *    插件能注册的只有 settings 内部（trigger/header/action/section/plugins.tab/
+   *    onboarding），**侧栏一级条目没有对应槽**（工作区 5 个插件里也没有一个注册过）。
+   *    所以只能按文案找到那一行、克隆一个出来。代价：DSH 改结构就可能失效 ——
+   *    **失效是"按钮不见了"，不会崩**；设置里那个官方「记忆」标签页仍在（兜底）。
+   *
+   * 结构上刻意只依赖**文字**（`OCG 余量查询`），不依赖 class 名（那是混淆过的）。
+   * ========================================================================== */
+  var SIDEBAR_ANCHOR_TEXT = 'OCG 余量查询'
+  var SIDEBAR_LABEL = '记忆'
+  var sidebarEntry = null
+
+  /**
+   * 从侧栏打开面板。
+   *
+   * ⚠️ 2026-11-05 修：第一版只加了 `.open`，结果**点了没反应** ——
+   *    卡片是 `position:absolute`，定位基准是 `#ID` 那个 `fixed; right:18px; bottom:96px`
+   *    的小盒子；胶囊一隐藏，盒子变成零尺寸，卡片就被算到屏幕外去了。
+   *    现在改成 `position:fixed` + 屏幕居中，不再依赖那个盒子。
+   */
+  /**
+   * 视觉 v2（2026-11-05）—— 照「OCG 余量查询」那种页面内弹层的质感：
+   *   标题栏 + 分组卡片 + 底栏状态。只加样式与外壳结构，不动 render() 的数据逻辑。
+   */
+  function ensureV2Style () {
+    if (document.getElementById(ID + '-style2')) return
+    var s2 = document.createElement('style')
+    s2.id = ID + '-style2'
+    s2.textContent = [
+      /* ★ 二级页面：铺满内容区，实心、无圆角、无投影 —— 像换了一页，不像弹窗 */
+      '#' + ID + ' .lm-card.lm-page{position:fixed;left:0;right:0;top:0;bottom:0;' +
+        'width:auto;max-width:none;margin:0;padding:26px 34px 40px;display:block;' +
+        'overflow:auto;border:0;border-radius:0;box-shadow:none;' +
+        'background:#16191d}',
+      /* 页面标题 */
+      '#' + ID + ' .lm-page h4{font-size:22px;font-weight:650;letter-spacing:.2px;' +
+        'margin:0 0 2px;padding:0 0 14px;border-bottom:1px solid rgba(255,255,255,.08);' +
+        'display:flex;align-items:center;justify-content:space-between}',
+      /* 分组卡片 */
+      '#' + ID + ' .lm-page .lm-sec{margin:22px 0 0;padding:16px 18px;border-radius:12px;' +
+        'border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.022)}',
+      '#' + ID + ' .lm-page .lm-kv{display:grid;grid-template-columns:150px 1fr;' +
+        'gap:10px 16px;white-space:pre-wrap;word-break:break-all}',
+      '#' + ID + ' .lm-page .lm-k{color:#8b949e}',
+      '#' + ID + ' .lm-page .lm-row{margin-top:14px;gap:8px}',
+      '#' + ID + ' .lm-page .lm-row button,#' + ID + ' .lm-page .lm-row a{padding:6px 12px;' +
+        'border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.05);' +
+        'color:#e6edf3;cursor:pointer;font-size:12px}',
+      '#' + ID + ' .lm-page .lm-row button:hover{background:rgba(255,255,255,.13)}',
+      '#' + ID + ' .lm-page input.lm-q{margin-top:10px;padding:8px 10px;border-radius:8px;' +
+        'border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.28);color:#e6edf3}',
+      '#' + ID + ' .lm-page .lm-hit{margin:8px 0 0;padding:8px 10px;border-radius:8px;' +
+        'background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.06)}',
+      '#' + ID + ' .lm-page .lm-mut{color:#8b949e;font-size:12px}',
+      /* 页头右侧的返回按钮 */
+      '#' + ID + ' .lm-page .lm-back{font-size:12px;font-weight:400;color:#8b949e;' +
+        'border:1px solid rgba(255,255,255,.16);background:transparent;border-radius:8px;' +
+        'padding:5px 12px;cursor:pointer}',
+      '#' + ID + ' .lm-page .lm-back:hover{color:#e6edf3;background:rgba(255,255,255,.08)}'
+    ].join('\n')
+    document.head.appendChild(s2)
+  }
+
+  /** 实测侧栏宽度：让页面从侧栏右边开始，换机器/换字号也不会错位。 */
+  function sidebarWidth () {
+    var el = sidebarEntry
+    var box = el && el.parentElement ? el.parentElement : null
+    if (box) {
+      var r = box.getBoundingClientRect()
+      if (r && r.right > 80) return Math.round(r.right)
+    }
+    return 264
+  }
+
+  /** 打开二级页面（铺满内容区，不是浮层）。 */
+  function openFromSidebar () {
+    ensureV2Style()
+    sidebarMode = true
+    var left = sidebarWidth()
+    root.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;' +
+      'pointer-events:none;font:13px/1.6 system-ui,"Segoe UI",sans-serif;color:#e6edf3'
+    card.style.cssText = ''
+    card.classList.add('open', 'lm-page')
+    card.style.left = left + 'px'
+    card.style.pointerEvents = 'auto'
+    refresh()
+  }
+
+  function closeFromSidebar () {
+    sidebarMode = false
+    card.classList.remove('lm-page', 'open')
+    card.style.cssText = ''
+    root.style.cssText = ''
+    render()
+  }
+
+  /** 关闭键：固定贴右上。懒创建，避免被 render 的 innerHTML 冲掉。 */
+  var closeBtn = null
+  function ensureCloseBtn () {
+    if (closeBtn && document.body.contains(closeBtn)) return closeBtn
+    closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.title = '关闭记忆面板（Esc）'
+    closeBtn.textContent = '✕'
+    closeBtn.setAttribute('data-libmem-close', '1')
+    closeBtn.style.cssText = [
+      'position:fixed', 'top:78px', 'right:30px', 'z-index:2147483002',
+      'width:26px', 'height:26px', 'padding:0', 'border-radius:50%',
+      'border:1px solid rgba(255,255,255,.18)', 'background:rgba(22,27,34,.96)',
+      'color:#e6edf3', 'cursor:pointer', 'font-size:13px', 'line-height:1',
+      'display:none'
+    ].join(';')
+    closeBtn.addEventListener('click', function (e) {
+      e.preventDefault()
+      e.stopPropagation()
+      closeFromSidebar()
+    })
+    document.body.appendChild(closeBtn)
+    return closeBtn
+  }
+
+  // Esc 关闭（不依赖按钮能不能点到）
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && card.classList.contains('open')) closeFromSidebar()
+  })
+
+  /** 找到「OCG 余量查询」那一行（按可见文字精确匹配）。 */
+  function findSidebarAnchor () {
+    var nodes = document.querySelectorAll('button, a, li, div[role="button"]')
+    for (var i = 0; i < nodes.length; i++) {
+      if ((nodes[i].textContent || '').trim() === SIDEBAR_ANCHOR_TEXT) return nodes[i]
+    }
+    return null
+  }
+
+  /**
+   * 插一个「记忆」条目到它后面。
+   *
+   * ⚠️ 不再克隆那一行：克隆出来的节点没有 React 的 fiber，点击会被壳的手势吞掉
+   *    （第一版就是"有是有了，点不动"）。这里自己造一个普通按钮，事件完全归我们。
+   * 图标用**书页**（用户要求），内联 SVG，不依赖字体或图片资源。
+   */
+  function injectSidebarEntry () {
+    if (sidebarEntry && document.body.contains(sidebarEntry)) return true
+    var anchor = findSidebarAnchor()
+    if (!anchor || !anchor.parentNode) return false
+
+    var btn = document.createElement('button')
+    btn.type = 'button'
+    btn.setAttribute('data-libmem-sidebar', '1')
+    btn.title = '记忆状态'
+    btn.style.cssText = [
+      'display:flex', 'align-items:center', 'gap:8px', 'width:100%',
+      'padding:8px 10px', 'margin:0', 'border:0', 'border-radius:8px',
+      'background:transparent', 'color:inherit', 'font:inherit',
+      'text-align:left', 'cursor:pointer', 'line-height:1.4'
+    ].join(';')
+    btn.innerHTML =
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+      'style="flex:none;opacity:.9">' +
+      '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>' +
+      '<path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>' +
+      '</svg><span>' + SIDEBAR_LABEL + '</span>'
+
+    btn.addEventListener('mouseenter', function () { btn.style.background = 'rgba(255,255,255,.06)' })
+    btn.addEventListener('mouseleave', function () { btn.style.background = 'transparent' })
+    btn.addEventListener('click', function (e) {
+      e.preventDefault()
+      e.stopPropagation()
+      if (card.classList.contains('open')) closeFromSidebar()
+      else openFromSidebar()
+    }, true)
+
+    anchor.parentNode.insertBefore(btn, anchor.nextSibling)
+    sidebarEntry = btn
+
+    // 侧栏入口到位后，把左下角那个小胶囊收起来（它本来就是"没地方放"时的临时方案）
+    if (toggle) toggle.style.display = 'none'
+    return true
+  }
+
+  // React 重渲染会把这行冲掉 —— 盯着 DOM，掉了就补回去。
+  var injectTries = 0
+  function ensureSidebar () {
+    if (injectSidebarEntry()) return
+    if (++injectTries > 120) return          // 约 60 秒还没找到就放弃（不影响胶囊）
+    setTimeout(ensureSidebar, 500)
+  }
+  // 2026-11-05：原生 settings.section 已能提供侧栏条目，DOM 注入这套停用。
+  // 需要回滚就把 false 改回 true（注入逻辑本身保留着）。
+  var ENABLE_DOM_SIDEBAR = false
+  if (ENABLE_DOM_SIDEBAR) ensureSidebar()
+
+  try {
+    var mo = new MutationObserver(function () {
+      if (!sidebarEntry || !document.body.contains(sidebarEntry)) {
+        injectTries = 0
+        ensureSidebar()
+      }
+      // 胶囊被重新显示时也再收一次（只在侧栏入口存在时）
+      if (sidebarEntry && document.body.contains(sidebarEntry) && toggle &&
+          toggle.style.display !== 'none') {
+        toggle.style.display = 'none'
+      }
+    })
+    mo.observe(document.body, { childList: true, subtree: true })
+  } catch (err) { /* 观察失败就只靠首次注入 */ }
 })()

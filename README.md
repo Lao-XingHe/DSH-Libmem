@@ -1,20 +1,21 @@
 # dsh-libmem
 
-> **V1.3.0（2026-11-03）：馆藏系统成形。** 知识进馆就编目、能回答"现在是多少"、
-> 按中图法给分类号、参见区分"词表写的"与"推断的"。
-> 变更详见 [CHANGELOG.md](./CHANGELOG.md)。
+> ⚖️ **改任何东西之前先读 [CHARTER.md](./CHARTER.md)（项目定位）。**
+> 我们做的是**「AI 信息管理」**，不是「AI 图书馆」；
+> 图书馆情报学是借来的**方法**，不是**产品定义**。
 
 **一句话**：基于图书馆系统 LIS 做的长期记忆系统插件：自动回忆、语义检索、对话落盘。
 
-> **V1.2.0（2026-11-01）：从「检索插件」到「馆藏系统」**
-> 新增六项能力（L1~L6）：引文边、聚合清单、著录导出、参见、两层款目表、排架。
-> 每项都带开关、默认不改行为；`libmem_search` 的返回里会自动带上「这个主题共 N 条，只给了你 M 条」。
-> **检索内核一行没动** —— 想改它的 L5 查询改写被实测证伪、默认关着，所以这是 1.2，不是 2.0。
-> 变更详见 [CHANGELOG.md](./CHANGELOG.md)，设计来龙去脉见 `v2/docs/ROADMAP-馆藏化-20261101.md`。
+> **当前版本 v1.1.0（2026-11-01）** —— 从「只会按相似度捞 top-k」扩到「能聚合、能追谱系、能出著录」
+> 的馆藏系统。六大能力（L1~L6）全部带开关、可回滚；默认路径**没有变**，详细变更见
+> [CHANGELOG.md](./CHANGELOG.md)。
+>
+> 一句话判据：**1.1 不是 2.0** —— 检索内核一行没动（想改它的 L5 被实测证伪），
+> 变的是围绕它的**四种操作**和**一层知识组织**。
 
 **为什么是 LIS**：整套东西按图书馆学的分工搭 —— 编目（记忆条目 + 表头字段）、检索（四路召回 + 重排）、
 参考咨询（拒答与反问话术）、剔旧与热度（衰减）；对应到代码就是 B1 冷库 → B2 提炼 → B3 表头引擎 →
-B4 双门检索 → B5 热度 → B6 协议 → B7 审计 → **B8 目录（V1.2 新增：聚合 / 引文 / 著录 / 款目 / 排架）**。
+B4 双门检索 → B5 热度 → B6 协议 → B7 审计 → **B8 目录（v1.1 新增：聚合/引文/著录/款目/排架）**。
 
 **细一点**：它是书房 OS v2 记忆插件（B1~B7 冷库/提炼/热度/审计 + C1~C3）的 DSH 原生形态 ——
 自己托管 Python 内核、注册 29 个 `libmem_*` 原生工具、按对话自动回忆、承担冷库写入侧，
@@ -69,7 +70,7 @@ Host 必须是回环、`Sec-Fetch-Site: cross-site` 一律拒、带 `Origin` 时
 | **书房 OS v2 内核** | 一个目录，含 `config.yaml` / `services/` / `mcp_tools/` / `data/` —— 就是 `projectRoot` 指向的东西。可发布形态见本仓 `study/v1.3.4/`（Gitee 快照） |
 | Python 3.12 + 几个包 | `fastapi` `mcp` `pyyaml` `jieba` `whoosh` `requests`（内核需要；插件只要求"这个解释器能起内核"） |
 | 两个模型服务 | 嵌入 bge-m3 @`127.0.0.1:18099`、重排 bge-reranker-v2-m3 @`127.0.0.1:18098`。**没起也能用**，但检索退化成噪声分（护栏保证不返回空） |
-| **许可证** | **MIT**：随便用（包括商用），保留版权声明即可。见 [LICENSE](LICENSE) |
+| **许可证** | 内核是 **PolyForm Noncommercial 1.0.0**：自用/学习/研究免费，**公司或商用需授权**（见 `study/LICENSE`、`study/LICENSING.md`） |
 
 ### 装法
 
@@ -101,10 +102,10 @@ dsh plugin --profile desktop add link:<插件目录>
   disabled: false
   config:
     python: 'C:\Users\you\AppData\Local\Programs\Python\Python312\python.exe'
-    projectRoot: '<DSH_WORKSPACE>\dsh-libmem\v2'      # 必须含 config.yaml
+    projectRoot: 'D:\Deepseek Harness\dsh-libmem\v2'      # 必须含 config.yaml
     write:
       enabled: true
-      projectRoot: '<DSH_WORKSPACE>\dsh-libmem\v2'
+      projectRoot: 'D:\Deepseek Harness\dsh-libmem\v2'
       poll: true
 ```
 
@@ -154,15 +155,30 @@ dsh-libmem/
 │   ├── index.js      插件入口：name / inject / Config / apply（先读写侧，再后台起服务，再注册工具）
 │   ├── config.js     配置 schema（schemastery）+ 默认值
 │   ├── service.js    服务托管：起 / 探活 / 退避重启 / 停 / 状态落盘 / 日志尾部回读
-│   ├── client.js     HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
-│   ├── tools.js      15 个工具的定义（薄壳，全部转发给 Python 侧同名工具）
+│   ├── client.js     浏览器界面入口（五页二级界面：总览 / 检索 / 馆藏 / 运行 / 设置）
+│   ├── http.js       HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
+│   ├── tools.js      工具面定义（22 个，全部转发给 Python 侧同名工具）
+│   ├── panel.js      浮动胶囊注入 + `/libmem/*` 同源接口（status / facets / search / action）
+│   ├── models.js     本地模型控制（卸载 / 需要时自动拉起）
 │   └── write/        B1 写入侧（dsh-cold-memory-watcher 的副本，见该目录 README.md）
 ├── bin/verify-libmem.mjs   自检（副本比对 + schema 编译 + 端到端调用 + 卸载）
 ├── node_modules/@deepseek-ai/{schemastery,dsh-tools}   junction 到 profile 的共享 node_modules
+├── v2/               ★ Python 记忆内核 + 全部数据（`projectRoot` 指向它，见下方说明）
 ├── status.json       服务状态心跳（运行时生成）
 ├── watch-status.json 写入侧状态心跳（运行时生成）
 └── libmem-bridge.log 服务日志（stdout + stderr 都进这里）
 ```
+
+> **`v2/` 是什么（别被名字误导）**：它不是「插件的第二版」，而是**内层 Python 记忆内核**
+> （B1~B8 / C1~C3，78 个 .py）加**全部数据**（`v2/data/`：冷库、温层、索引、知识库），
+> 也就是 profile 里 `projectRoot` 指向的那个目录 —— 整个插件就是跑在它上面的。
+> 外层 `lib/` 是 JS 插件壳，内层 `v2/` 是 Python 内核，两层版本线相互独立：
+> 插件版本看 `package.json`（1.3.0），内核版本是 `V1.3.4`。
+> 2026-10-13 起整个「书房 OS v2」被搬进插件目录，`v2` 这个名字是那时带进来的。
+>
+> **不建议改这个目录名**：`header.db` 里 595 条 `memories.content_path` 和 158 条
+> `kb_docs.path` 存的是**绝对路径**（含 `\dsh-libmem\v2\`），改名会让 L3 原文读取和
+> 知识库文档读取全部失效，必须同步 UPDATE 数据库前缀并重建知识库索引才算完成。
 
 Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`）：
 
@@ -183,21 +199,21 @@ Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`
 ```yaml
 - insert:
     - id: libmem
-      name: '<DSH_WORKSPACE>\dsh-libmem\lib\index.js'
+      name: 'D:\Deepseek Harness\dsh-libmem\lib\index.js'
       config:
-        python: '<USER>\AppData\Local\Programs\Python\Python312\python.exe'
-        projectRoot: '<DSH_WORKSPACE>\dsh-libmem\v2'
+        python: 'C:\Users\admin\AppData\Local\Programs\Python\Python312\python.exe'
+        projectRoot: 'D:\Deepseek Harness\dsh-libmem\v2'
         port: 8768
         bridgePoller: true          # ★ 必须 true，否则温提炼不再触发（不报错，只是搜不到新记忆）
         toolPrefix: 'libmem'
         write:
           enabled: true
-          projectRoot: '<DSH_WORKSPACE>\dsh-libmem\v2'
-          statusFile:  '<DSH_WORKSPACE>\dsh-libmem\watch-status.json'
-          pollStateFile: '<DSH_WORKSPACE>\dsh-libmem\poll-state.json'
+          projectRoot: 'D:\Deepseek Harness\dsh-libmem\v2'
+          statusFile:  'D:\Deepseek Harness\dsh-libmem\watch-status.json'
+          pollStateFile: 'D:\Deepseek Harness\dsh-libmem\poll-state.json'
 ```
 
-实际生效的两份：`<USER>\.dsh\profiles\desktop\cordis.patch.yml`（桌面端在读）
+实际生效的两份：`C:\Users\admin\.dsh\profiles\desktop\cordis.patch.yml`（桌面端在读）
 与 `...\web\cordis.patch.yml`（CLI `dsh web` 用）。两份都保留了下线旧挂载的注释块，回滚
 就是把注释去掉、把 `libmem` 行删掉 —— **不要同时开着**，两边都提供记忆工具面。
 
@@ -211,7 +227,7 @@ Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`
 |---|---|---|
 | `enabled` | `true` | 整插件开关 |
 | `python` | Python 3.12 绝对路径 | **不要写裸 `python`**：PATH 里别的解释器排前面会让服务起不来 |
-| `projectRoot` | `<DSH_WORKSPACE>\dsh-libmem\v2` | 服务 cwd，必须含 `config.yaml`（路径解析的根） |
+| `projectRoot` | `D:\Deepseek Harness\dsh-libmem\v2` | 服务 cwd，必须含 `config.yaml`（路径解析的根） |
 | `host` / `port` | `127.0.0.1` / `8768` | 桥的监听地址 |
 | `manageProcess` | `true` | `false` = 只连已有服务，绝不自己起 |
 | `reuseExisting` | `true` | 端口上已有健康的 LibMem 服务就复用（按 `/health` 的 `service` 字段认身份） |
@@ -284,7 +300,7 @@ Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`
 
 **嵌套默认值的坑（已修）**：`write` 是嵌套 schema，校验器会把**未提供**的字段填成
 `WriteConfig` 自己的默认值 —— 那些是空串，会覆盖掉插件里配好的真实路径。空串在写入侧
-的含义是「自己去猜」，而会话 cwd 是 `<DSH_WORKSPACE>`（那里没有 `config.yaml`），
+的含义是「自己去猜」，而会话 cwd 是 `D:\Deepseek Harness`（那里没有 `config.yaml`），
 猜不出来就**一条也不记**。所以 `lib/index.js` 对 `projectRoot` / `statusFile` /
 `pollStateFile` 三个字段显式兜底；`vault` 与 `pollRoot` 留空是**有意的**。
 
@@ -309,6 +325,7 @@ Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`
 | `libmem_audit_recent` | `audit_recent` | 读 |
 | `libmem_audit_verify` | `audit_verify` | 读 |
 | `libmem_status` | —（本地） | 读（插件自检） |
+| `libmem_library` | `library` | 读（**馆藏统一入口**：search 查记忆+知识库并标来源 / browse 按分类·年月·主题词浏览 / facets 标目分布） |
 
 返回值统一是**字符串**：输出会按 `output.schema` 做校验，字符串是唯一不会因为后端
 把 dict 换成 list 就炸的类型；旧 MCP 路径给模型的本来也是 JSON 文本，模型看到的东西没变。
@@ -319,15 +336,15 @@ Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`
 
 ```powershell
 # 自检（副本比对 + schema 编译 + 真起一个桥 + 逐个调工具 + 卸载）
-node <DSH_WORKSPACE>\dsh-libmem\bin\verify-libmem.mjs            # 自起桥，端口 8770
-node <DSH_WORKSPACE>\dsh-libmem\bin\verify-libmem.mjs --check-copy   # 只比对写入侧副本
-node <DSH_WORKSPACE>\dsh-libmem\bin\verify-libmem.mjs --port 8768 --reuse   # 只连线上服务
+node D:\Deepseek Harness\dsh-libmem\bin\verify-libmem.mjs            # 自起桥，端口 8770
+node D:\Deepseek Harness\dsh-libmem\bin\verify-libmem.mjs --check-copy   # 只比对写入侧副本
+node D:\Deepseek Harness\dsh-libmem\bin\verify-libmem.mjs --port 8768 --reuse   # 只连线上服务
 
 # 模型服务真探活（嵌入 / 重排，**不是**探端口）
 Invoke-RestMethod http://127.0.0.1:8768/health/models | ConvertTo-Json -Depth 5
 
 # 检索阈值护栏的自检（造"所有候选都低于阈值"的场景）
-python <DSH_WORKSPACE>\scratch\_verify_threshold_fallback.py
+python D:\Deepseek Harness\scratch\_verify_threshold_fallback.py
 ```
 
 排障顺序：
@@ -336,6 +353,31 @@ python <DSH_WORKSPACE>\scratch\_verify_threshold_fallback.py
 2. 服务没起来 → `libmem-bridge.log` 尾部（插件会把尾部**贴进**启动失败的报错里）
 3. 服务在但搜不到 → `libmem_stats` 看 `sqlite_total`；新记忆要等温提炼，检查 `bridgePoller`
 4. 写入侧没记 → `watch-status.json` 的 `rootSource` / `projectRoot`；`unresolved` 就是根没解析出来
+
+### 6.1 备份 / 导出 / 导入（2026-10-24 新增）
+
+```powershell
+# 全量备份（冷库 + 温层 + header.db 一致性快照 + 配置脱敏 → 一个 zip，带 MANIFEST 校验和）
+python dsh-libmem\bin\libmem-backup.py
+python dsh-libmem\bin\libmem-backup.py --check D:\Deepseek Harness\backups\libmem-backup-xxx.zip
+
+# 导出（只读，不动库）
+python dsh-libmem\bin\libmem-export.py --format md    --out exports\            # 人读，按日期分文件
+python dsh-libmem\bin\libmem-export.py --format jsonl --out exports\all.jsonl   # 机器用，行式
+python dsh-libmem\bin\libmem-export.py --format md --days 30 --layer warm,hot --with-raw
+
+# 导入（默认 dry-run；按 user+assistant 全库去重，重复跑同一批不会产生重复条目）
+python dsh-libmem\bin\libmem-import.py --file export.json            # 先看统计
+python dsh-libmem\bin\libmem-import.py --file export.json --apply --extract
+
+# 重复体检（只读）：摘要完全相同 / 近似（bigram Jaccard）
+python dsh-libmem\bin\dedupe-report.py --threshold 0.9
+```
+
+**交付层近似去重**（2026-10-24）：`retrieval.dedupe_near: true` + `dedupe_threshold: 0.9`。
+同一批交付里，摘要相似度 ≥ 阈值的只留排在前面的那条 —— **不删库、不降权**，只是这次不占名额。
+实测：库内 854 条里有 7 组近似重复（14 条，阈值 0.9；放宽到 0.8 是 12 组 24 条）；
+检索"记忆插件 架构 整合 方案"时，原本 top-6 里两条一模一样的摘要被压成一条，名额让给下一个候选。
 
 ---
 
@@ -623,12 +665,12 @@ deepseek-flash 之后比例没动，阈值就跟着放大到 65 万。（中途�
 
 ---
 
-## 版本
+## 9. 计划与文档（2026-10-24）
 
-| 版本 | 内容 |
+| 文档 | 内容 |
 |---|---|
-| **V1.1.1** | 许可证改为 **MIT**（源码可见、可商用） |
-| **V1.1** | 加「近期加成」：`memories.last_hit_epoch` + 排序里 `+recent_bonus`（默认 0.05 / 30 天）。实测 hit@5 0.778 → 0.806、MRR 0.372 → 0.453（逐条 17 好 / 6 坏，p = 0.027）。关掉只需 `retrieval.recent_bonus: 0` |
-| V1.0 | 脱敏基线：当前线上插件（插件壳 + v2 内核），剔除全部记忆数据与运行时状态 |
+| [docs/ROADMAP-工作计划.md](docs/ROADMAP-工作计划.md) | **长期计划**：终极目标、已完成里程碑、候选池、阶段路线、纪律与决策记录 |
+| [docs/馆藏分类工作表格.md](docs/馆藏分类工作表格.md) | 给新装用户的分类维护表（也可 `libmem_library action=guide` 直接取） |
 
-细节见 [CHANGELOG.md](CHANGELOG.md)。许可证见 [LICENSE](LICENSE)（MIT）。
+**当前定位**：Libmem = 「AI 馆藏 / 个人信息库」，记忆是馆藏的一种来源。
+短期下一步：文档采集器（让知识库不再为空）→ 面板补月份/主题词入口 → 定时备份。

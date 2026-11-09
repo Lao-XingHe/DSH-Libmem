@@ -423,6 +423,32 @@ def search_knowledge_index(query: str, top_k: int = 10,
                 "matched_by": "content",
             } for r in results]
 
+            # ★ 2026-11-04【P0-2】正文命中也要带**款目字段**。
+            #   实测 B5 八题问「体裁/项目」，系统只交文件名 → 0 分。
+            #   库里 kb_docs 158/158 都有值，只是没接出来 —— 这不是缺字段，是没出口。
+            try:
+                import json as _json
+                from services.B3_header_engine.sqlite_store import get_conn as _gc
+                _cat = {}
+                _c = _gc()
+                try:
+                    for _r in _c.execute(
+                            "SELECT path, title, genre, subjects, project FROM kb_docs"):
+                        _cat[_r[0]] = {"title": _r[1], "genre": _r[2],
+                                       "subjects": _json.loads(_r[3] or "[]"),
+                                       "project": _r[4]}
+                finally:
+                    _c.close()
+                for h in hits:
+                    m = _cat.get(h.get("path"))
+                    if m:
+                        h["title"] = m["title"]
+                        h["genre"] = m["genre"]
+                        h["project"] = m["project"]
+                        h["subjects"] = m["subjects"]
+            except Exception as error:  # noqa: BLE001 - 款目补不上不影响正文检索
+                print(f"  [KB] 款目字段补全跳过: {type(error).__name__}: {error}")
+
         # ★ 2026-11-03：**先查款目**（题名/体裁/主题词/项目），再查正文。
         #   用户的原话：「人的记忆不精确，往往只记得大概名字」——
         #   `《万情补天录》.docx` 文件名里没有"大纲"二字，靠正文检索永远搜不到，
@@ -440,6 +466,12 @@ def search_knowledge_index(query: str, top_k: int = 10,
                 cat_hits.append({
                     "name": os.path.basename(c["path"]),
                     "path": c["path"],
+                    # 2026-11-04【P0-2】款目命中也要**结构化**给出体裁/项目，
+                    # 别再只塞进给人看的 preview 句子里。
+                    "title": c["title"],
+                    "genre": c["genre"],
+                    "project": c["project"],
+                    "subjects": c["subjects"],
                     "chunk": None,
                     "size_kb": None,
                     "content_preview": "【著录】%s ｜ 体裁：%s ｜ 项目：%s ｜ 主题词：%s"

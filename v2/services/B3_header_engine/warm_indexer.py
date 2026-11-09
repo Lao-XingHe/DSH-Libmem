@@ -354,6 +354,19 @@ def index_warm(dry_run: bool = False, prune: bool = False) -> dict:
         result["catalogued"] = f"failed: {type(error).__name__}: {error}"
         print(f"  [catalog] 标目写入失败（不影响索引）: {error}", file=sys.stderr)
 
+    # ★ 2026-11-05：二级类目随编目一起补 —— 这是 11 月「新条目二级类空串」的断点。
+    #   原先只有人工跑 bin/build-subclasses.py 才会填，写路径完全不触发，
+    #   于是 10-25 之后新增的条目一直是空串（实测 117 条里 70 条空）。
+    #   这里用 only_missing=True：只补空的，已有小类不动（数据驱动的小类名不会来回漂）。
+    #   同样是旁路：失败不影响索引，最坏是这批查不到二级类。
+    try:
+        from services.B8_catalog import build_subclasses
+        _rep = build_subclasses(dry_run=False, only_missing=True)
+        result["subclasses_filled"] = _rep.get("items", 0)
+    except Exception as error:  # noqa: BLE001
+        result["subclasses_filled"] = f"failed: {type(error).__name__}: {error}"
+        print(f"  [subclass] 二级类目补写失败（不影响索引）: {error}", file=sys.stderr)
+
     # ★ L1（2026-11-01）：引文边 —— 四法里唯一缺的那一种。
     #   同样**绝不拖垮索引**：引文是旁路，坏了最多是这条查不到"从哪来"。
     #   幂等（主键 from_id+to_id+kind），重索引跑多次不会长出重复边。

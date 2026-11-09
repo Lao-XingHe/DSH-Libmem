@@ -144,10 +144,78 @@ def build(dry_run: bool = True) -> dict:
         conn.close()
 
 
+def _resolve_work(conn, q: str) -> tuple:
+    """把**用户的一句话**解析成沿革表里的作品键。
+
+    ★ 2026-11-04【A6 修复】这是沿革唯一真正的缺口：
+      `memory_state` 只吃作品键，而评测题问的是自然语言
+      （「重排池现在设成多少」），中间没人做转换 → A6 8 题只对 3 题。
+      三级解析，逐级放宽，并把**怎么解析出来的**回报给调用方：
+        1. 精确命中；
+        2. 子串命中（用户给的是别名/简称）；
+        3. **先检索**，从命中记忆的 `descriptions.terms` 与 `core_entities`
+           里取候选词，再回头做 1/2 —— 这一步让自然语言能落地。
+    """
+    if not q:
+        return "", ""
+    hit = conn.execute("SELECT work FROM succession WHERE work=? LIMIT 1", (q,)).fetchone()
+    if hit:
+        return hit[0], "exact"
+    hit = conn.execute(
+        "SELECT work FROM succession WHERE work LIKE ? "
+        "ORDER BY LENGTH(work) LIMIT 1", ("%" + q + "%",)).fetchone()
+    if hit:
+        return hit[0], "substring"
+
+    # ★ 2.5 级：**反向包含** —— 用户的话里直接出现了某个作品键。
+    #   这一条最关键：「自动记录现在是怎么触发的」里就写着 `自动记录`，
+    #   比任何检索都准。上一版没这一步，于是被检索带偏到了「记忆」。
+    hit = conn.execute(
+        "SELECT work FROM succession WHERE ? LIKE '%' || work || '%' "
+        "ORDER BY LENGTH(work) DESC LIMIT 1", (q,)).fetchone()
+    if hit:
+        return hit[0], "in_query"
+
+    # 第三级：检索 → 候选词 → 再匹配
+    try:
+        from services.B4_dual_gate_retrieval import retrieve
+        res = retrieve(q, max_items=5, apply_heat=False)
+    except Exception:  # noqa: BLE001 - 检索不可用就到此为止
+        return "", ""
+    cands = []
+    for it in res.get("items") or []:
+        mid = it.get("memory_id")
+        for e in (it.get("header") or {}).get("core_entities") or []:
+            cands.append(e)
+        if mid:
+            try:
+                r = conn.execute("SELECT terms FROM descriptions WHERE item_id=?",
+                                 (mid,)).fetchone()
+                if r and r[0]:
+                    cands.extend(json.loads(r[0]))
+            except Exception:  # noqa: BLE001
+                pass
+    seen = set()
+    for cand in cands:
+        cand = (cand or "").strip()
+        if not cand or cand in seen or len(cand) > 30:
+            continue
+        seen.add(cand)
+        hit = conn.execute(
+            "SELECT work FROM succession WHERE work=? OR work LIKE ? "
+            "ORDER BY LENGTH(work) LIMIT 1", (cand, "%" + cand + "%")).fetchone()
+        if hit:
+            return hit[0], "resolved_from_query:" + cand
+    return "", ""
+
+
 def state(work: str, limit: int = 20) -> dict:
     """**这个作品现在的状态**：当前有效的那条 + 沿革 + 证据。
 
     这是"信息管理中心"该出的东西 —— 不是一堆清单，是一句话的现状加它怎么来的。
+
+    `work` 可以是**自然语言**（「重排池现在设成多少」），内部会解析成作品键，
+    并在返回的 `resolved_by` 里说明是怎么解析出来的（exact / substring / 检索）。
     """
     from services.B3_header_engine.sqlite_store import get_conn
     work = (work or "").strip()
@@ -156,24 +224,15 @@ def state(work: str, limit: int = 20) -> dict:
     conn = get_conn()
     try:
         _ensure(conn)
+        key, how = _resolve_work(conn, work)
+        if not key:
+            return {"ok": True, "work": work, "found": False, "asked": work,
+                    "hint": "沿革表里没有对得上的作品键。可以先用 collocate / library 确认真名。"}
         rows = list(conn.execute(
             "SELECT s.memory_id, s.work, s.valid_from, s.valid_to, s.superseded_by, "
             "s.is_current, m.summary, m.task_type, m.heat, m.has_l3 "
             "FROM succession s JOIN memories m ON m.memory_id = s.memory_id "
-            "WHERE s.work = ? ORDER BY s.valid_from DESC LIMIT ?", (work, int(limit))))
-        if not rows:
-            # 退一步：没有沿革记录就去主题词里找（用户可能给的是别名）
-            hit = conn.execute(
-                "SELECT work FROM succession WHERE work LIKE ? LIMIT 1",
-                ("%" + work + "%",)).fetchone()
-            if not hit:
-                return {"ok": True, "work": work, "found": False,
-                        "hint": "沿革表里没有这个作品键。可以先用 collocate / authority 确认真名。"}
-            rows = list(conn.execute(
-                "SELECT s.memory_id, s.work, s.valid_from, s.valid_to, s.superseded_by, "
-                "s.is_current, m.summary, m.task_type, m.heat, m.has_l3 "
-                "FROM succession s JOIN memories m ON m.memory_id = s.memory_id "
-                "WHERE s.work = ? ORDER BY s.valid_from DESC LIMIT ?", (hit[0], int(limit))))
+            "WHERE s.work = ? ORDER BY s.valid_from DESC LIMIT ?", (key, int(limit))))
 
         items = [{
             "memory_id": r[0], "valid_from": r[2] or "", "valid_to": r[3] or "",
@@ -182,15 +241,53 @@ def state(work: str, limit: int = 20) -> dict:
             "heat": round(float(r[8] or 0), 2), "has_l3": int(r[9] or 0),
         } for r in rows]
         current = next((x for x in items if x["is_current"]), None)
+        # 整个 work 都被取代了（没有 current）：从最新一条起跟随链，别直接返回 None
+        if current is None and items:
+            current = items[0]
+
+        # ★ 2026-11-05：**跨作品跟随**。
+        #   作品键取的是 terms[0]，同一件事会被拆到不同 work
+        #   （开源协议 → 开源协议 / apache-2.0 / polyform 三个键）。
+        #   于是「开源协议」这个键的 current 可能是一条已被别的键取代的旧记录，
+        #   直接交出去就是答错「现在是什么」。
+        #   这里沿 superseded_by 走到链尾，把**真正生效的那条**作为 current 返回，
+        #   并附 `superseded_chain` 说明跳了几跳。最多 5 跳，防环。
+        hop_chain = []
+        seen_hops = {current["memory_id"]} if current else set()
+        while current and (current.get("superseded_by") or "").strip():
+            nxt_id = current["superseded_by"].strip()
+            if nxt_id in seen_hops or len(hop_chain) >= 5:
+                break
+            row = conn.execute(
+                "SELECT s.memory_id, s.work, s.valid_from, s.valid_to, s.superseded_by, "
+                "s.is_current, m.summary, m.task_type, m.heat, m.has_l3 "
+                "FROM succession s JOIN memories m ON m.memory_id = s.memory_id "
+                "WHERE s.memory_id = ?", (nxt_id,)).fetchone()
+            if not row:
+                break
+            hop_chain.append({"from": current["memory_id"], "to": nxt_id,
+                              "to_work": row[1]})
+            seen_hops.add(nxt_id)
+            current = {
+                "memory_id": row[0], "work": row[1], "valid_from": row[2] or "",
+                "valid_to": row[3] or "", "superseded_by": row[4] or "",
+                "is_current": bool(row[5]), "summary": row[6] or "",
+                "task_type": row[7] or "", "heat": round(float(row[8] or 0), 2),
+                "has_l3": int(row[9] or 0), "via_supersession": True,
+            }
+
         # 诚实标注：被降级但**没有明确继承者**的条目（同一作品键下只是更早的，
         # 不代表它说的东西错了）。不标出来，"历史"会被误读成"已被推翻"。
         uncertain = [x["memory_id"] for x in items
                      if not x["is_current"] and not x["superseded_by"]]
-        return {"ok": True, "work": rows[0][1], "found": True,
-                "current": current, "history": items,
+        return {"ok": True, "work": rows[0][1], "asked": work, "resolved_by": how,
+                "found": True, "current": current, "history": items,
                 "count": len(items), "uncertain": uncertain,
+                "superseded_chain": hop_chain,
                 "note": "current 是现在仍有效的那条；history 按时间倒序；"
-                        "`uncertain` 里的条目只是同键更早，**没有确认被取代**。"}
+                        "`uncertain` 里的条目只是同键更早，**没有确认被取代**。"
+                        "`superseded_chain` 非空表示 current 是跨作品跟随 superseded_by 得到的。"
+                        "`resolved_by` 说明自然语言是怎么落到作品键上的。"}
     finally:
         conn.close()
 

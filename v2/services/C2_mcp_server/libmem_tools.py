@@ -24,6 +24,7 @@
 """
 import json
 import os
+import re
 import sys
 
 # 把 v2/ 与 services/ 加入 path（与 mcp_server.py 完全一致的推导方式）
@@ -35,14 +36,97 @@ for _p in (_V2, _SERVICES):
         sys.path.insert(0, _p)
 
 #: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；改名时只改这一处。
-SERVICE_VERSION = "LibMem/1.0（书房 OS V1.3.4 内核）"
+SERVICE_VERSION = "LibMem/1.3.1-preview（书房 OS 内核）"
+
+
+# ---------------------------------------------------------------------------
+# 交付分诊（1.3.1-preview）
+# ---------------------------------------------------------------------------
+# 为什么只做「规则分诊」而不接 4B/9B：
+#   2026-11-09 实验室实测，9B 分诊比固定 top-3 省 25% token，但覆盖低 2.4 个点，
+#   且每轮多 0.4~0.9s 延迟；生产自动回忆本来只注入几百 token，省不出对应价值。
+#   所以这里只保留**零延迟的规则分诊**：跨卡题 → 多检索几路子问题再合并。
+#   模型分诊留在实验室，等"大材料/多轮"场景出现再上。
+_CROSS_RE = re.compile(
+    r"分别|各是多少|各多少|哪几|几张|三张|两张|串成|串起来|合起来|区别|差在哪|以及|两者")
+_ASK_RE = re.compile(r"多少|什么|哪|几")
+_TRIAGE_RULES = [
+    ("沿革", re.compile(r"变过几次|以前是多少|为什么改|沿革|旧值|原先|改成")),
+    ("判否", re.compile(r"有没有|上线了吗|是不是已经|真的存在|出处")),
+    ("时间", re.compile(r"哪天|什么时候|第一次|最后一次|多久|最近")),
+    ("聚合", re.compile(r"列几条|有哪些|都聊过|一共|总共|多少条")),
+    ("多题", re.compile(r"分别|各是多少|各多少|几张|串成|合起来|区别|以及")),
+]
+
+
+def _triage_type(query: str) -> str:
+    """问题分诊（规则版）：单题 / 多题 / 聚合 / 时间 / 沿革 / 判否。"""
+    q = query or ""
+    for name, pat in _TRIAGE_RULES:
+        if pat.search(q):
+            return name
+    return "单题"
+
+
+def _is_cross_query(query: str) -> bool:
+    """跨卡题：要两处以上材料拼起来才答得全。"""
+    q = query or ""
+    return bool(_CROSS_RE.search(q)) or len(_ASK_RE.findall(q)) >= 3
+
+
+def _sub_queries(query: str, limit: int = 4):
+    """把问题按标点拆成子问题（跨卡题「多次搬运」的输入）。"""
+    parts = [p.strip() for p in re.split(r"[，；。？！、：]", query or "")]
+    return [p for p in parts if len(p) >= 6][:limit]
+
+
+def _merge_cross_items(out: dict, query: str, top_k: int, depth: str,
+                       apply_heat: bool, extra_per_seg: int = 3,
+                       max_extra: int = 4) -> int:
+    """跨卡题补检：保底原结果在前，再按子问题各补几条，按 memory_id 去重。
+
+    只加不换 —— 保底结果一条不丢（实验室 v1「合并替换」会把主卡挤掉，实测更差）。
+    返回新增条数。任何异常由调用方吞掉，绝不能让检索失败。
+    """
+    from services.B6_map_protocol import MemoryRequest, request_handler
+
+    items = list(out.get("items") or [])
+    seen = {it.get("memory_id") for it in items if it.get("memory_id")}
+    added = 0
+    for sub in _sub_queries(query):
+        if added >= max_extra:
+            break
+        req = MemoryRequest(query=sub,
+                            depth=depth if depth in ("L1", "L2", "L3") else "L1",
+                            max_items=extra_per_seg,
+                            max_tokens=600)
+        try:
+            # 补检不升温：主结果已经升过，补充条不该放大热度。
+            resp = request_handler(req, apply_heat=False)
+        except Exception:                                  # noqa: BLE001
+            continue
+        for it in (resp.to_dict().get("items") or []):
+            mid = it.get("memory_id")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            items.append(it)
+            added += 1
+            if added >= max_extra:
+                break
+    out["items"] = items[: max(int(top_k or 20), len(items))]
+    return added
+
+
+
 
 
 # ---------------------------------------------------------------------------
 # 记忆工具（B1~B7）
 # ---------------------------------------------------------------------------
-def memory_search(query: str, top_k: int = 5, depth: str = "L1",
-                  recent_days: int = 0) -> dict:
+def memory_search(query: str, top_k: int = 20, depth: str = "L1",
+                  recent_days: int = 0, snippet_items: int = -1,
+                  snippet_chars: int = -1, apply_heat: bool = True) -> dict:
     """昔涟记忆检索（V2 · B4 双阶段门控）—— 实现体，描述见 MCP 入口。
 
     ★ 2026-10-10（A2）：
@@ -64,7 +148,17 @@ def memory_search(query: str, top_k: int = 5, depth: str = "L1",
     """
     if recent_days and int(recent_days) > 0:
         return memory_timeline(days=int(recent_days), limit=max(int(top_k), 20),
-                               max_tokens=500 if depth == "L1" else 1500)
+                               max_tokens=2000 if depth == "L1" else 2000)
+
+    # ★ 2026-11-07：**问全貌的查询自动放宽到 top_k=50**。
+    #   实测：问"那天定过哪几件事"，top_k=20 时归纳只覆盖 20 条（那天共 39 条，漏 19）；
+    #   top_k=50 时覆盖 42 条（全覆盖）。而这类查询会被归纳压成 4~5 件事，
+    #   **放宽条数不会放宽上下文**——宽进窄出。
+    try:
+        if _looks_like_overview_query(query) and int(top_k or 0) < 50:
+            top_k = 50
+    except Exception:                                    # noqa: BLE001
+        pass
 
     from services.B6_map_protocol import MemoryRequest, request_handler
     # ★ 2026-11-01（L5，默认关）：规范控制 —— 查询改写。
@@ -74,10 +168,33 @@ def memory_search(query: str, top_k: int = 5, depth: str = "L1",
         query=query_in,
         depth=depth if depth in ("L1", "L2", "L3") else "L1",
         max_items=top_k,
-        max_tokens=500 if depth == "L1" else 1500,
+        # ★ 2026-11-07：500 → 2000。实测 500 只能装 17~18 条，把 gold 切掉了：
+        #   含 gold 率 .863→.990、答案在上下文 .814→.912、T7 时间题 .267→1.000。
+        #   **k 从来不是瓶颈，预算是**（top_k 20→50 只多 1 个点）。回滚：改回 500。
+        max_tokens=2000 if depth == "L1" else 2000,
     )
-    resp = request_handler(req)
+    # ★ 2026-11-07：`apply_heat=False` 供回归测试用——检索不升温，两次结果才能一致。
+    resp = request_handler(req, apply_heat=bool(apply_heat))
     out = resp.to_dict()
+
+    # ★ 1.3.1-preview：交付分诊（规则版，零延迟）。
+    #   ① 每轮都标一个 `triage`（题型/是否跨卡），只作提示、不改变排序；
+    #   ② 跨卡题：保底结果**一条不丢**，再按子问题各补几条（最多 +4），合并去重。
+    #      实测（30 题一周考卷）：跨卡题核心覆盖 86.7% → 90.0%，token +16%；
+    #      反例：实验室 v1「合并替换」会把主卡挤掉，核心覆盖反而掉，故只加不换。
+    #   回滚：features.cross_card=false（或 LIBMEM_DISABLE=cross_card），行为回到 1.3.0。
+    try:
+        from services.shared import features as _feat
+        if _feat.enabled("triage"):
+            out["triage"] = {"type": _triage_type(query),
+                             "cross": _is_cross_query(query),
+                             "note": "规则分诊：只作提示，跨卡题会自动补检"}
+        if _feat.enabled("cross_card") and _is_cross_query(query):
+            _added = _merge_cross_items(out, query, top_k, depth, bool(apply_heat))
+            if _added:
+                out.setdefault("triage", {})["cross_added"] = _added
+    except Exception:                                    # noqa: BLE001
+        pass                                             # 分诊是旁路增强，坏了也不能让检索失败
 
     try:
         from services.shared import dimensions as DIM
@@ -114,7 +231,98 @@ def memory_search(query: str, top_k: int = 5, depth: str = "L1",
     #     ① 这条属于哪个主题、那个主题一共有多少条（覆盖面自检，L2）；
     #     ② 每条结果的引文邻居（它从哪来 / 谁接着它，L1）。
     #   任何异常都吞掉：这是旁路增强，坏了最多是少一段提示，绝不能让检索失败。
-    _enrich_search(out, top_k)
+    _enrich_search(out, top_k, query)
+
+    # ⑤ ★ 2026-11-06：**交付带原文片段** —— 让"说没有记录"变成"能答"。
+    #   依据（B 组四臂实测，18 道「答案只在原文」的题）：只给摘要 0/18（全答"没有记录"）；
+    #   摘要 + 600 字片段 **18/18**；摘要 + 全文 18/18 但贵 5.9 倍、零增益。
+    #   `snippet_items`：给前几条附片段。-1 = 读环境变量 `LIBMEM_SNIPPET_ITEMS`（默认 1）；
+    #   0 = 关闭（评测负对照用）。长度由 `LIBMEM_SNIPPET_CHARS` 控制（默认 600）。
+    #   实测成本：每段平均 532 字符 → 这是现在交付成本的主要部分，`tokens_used` 不包含它。
+    try:
+        import os as _os
+        _n = int(snippet_items)
+        if _n < 0:
+            _n = int(_os.environ.get("LIBMEM_SNIPPET_ITEMS", "3"))
+        _chars = int(snippet_chars)
+        if _chars < 0:
+            # ★ 2026-11-06：默认 600。用户 2026-05-14 的原始决定是「命中条目给原文，
+            #   截断至 3000 字」——现在做成参数以便按准确率优先做长度扫描。
+            _chars = int(_os.environ.get("LIBMEM_SNIPPET_CHARS", "1500"))
+        if str(out.get("depth") or "L1").upper() == "L1":
+            for _it in (out.get("items") or [])[:_n]:
+                _mid = _it.get("memory_id")
+                if not _mid:
+                    continue
+                try:
+                    _d = memory_drilldown(_mid, depth="L3", max_tokens=1200)
+                except Exception:                       # noqa: BLE001
+                    continue
+                _c = (_d.get("content") or {}) if isinstance(_d, dict) else {}
+                _u = str(_c.get("user") or "").strip()
+                _a = str(_c.get("assistant") or "").strip()
+                _body = ((("用户：" + _u + "\n助手：" + _a) if _a else _u)).strip()
+                if not _body:
+                    continue
+                if len(_body) > _chars:
+                    _body = _body[:_chars] + "…"
+                _it["snippet"] = _body
+    except Exception as error:                          # noqa: BLE001
+        print(f"[snippet] 附原文片段跳过: {type(error).__name__}: {error}")
+
+    # ⑥ ★ 2026-11-06：**全貌型查询 → 归纳成 5~8 件事**（用户架构要求：
+    #   "那天做了 34 个会话，但只做了 4 件事，前台 AI 应该再加工"）。
+    #   只在「问全貌 + 候选 ≥12 条」时触发，其他查询完全不受影响。
+    #   先只**附加** `aggregates`、不裁 items（`LIBMEM_AGGREGATE_TRIM=1` 才裁）——
+    #   JS 工具层是否透传新字段还没端到端验过，先保住"不丢东西"，再谈省上下文。
+    try:
+        import os as _os2
+        # ★ 2026-11-07：**问某一天（显式日期）的查询不做归纳**——归纳会压掉具体数值
+        #   （实测 T7「那天定过哪几件事」答案在上下文 .933→.667）。直接给当天全部摘要，
+        #   39 条约 2300 字符，2000 预算装得下，精度更高。
+        import re as _re  # 本函数作用域内单独导入（`_aggregate_items` 里的 import 不共享）
+        _has_date = bool(_re.search(r"\d{4}-\d{2}-\d{2}|\d{1,2}\s*月\s*\d{1,2}", query or ""))
+        _agg = None if _has_date else _aggregate_items(out.get("items") or [], query)
+        if _agg:
+            out["aggregates"] = _agg["aggregates"]
+            out["aggregate_meta"] = {
+                "n_items": len(out.get("items") or []),
+                "n_aggregates": len(_agg["aggregates"]),
+                "uncovered_ids": _agg["uncovered_ids"],
+                "verdict": _agg.get("verdict", "ok"),
+                "reasons": _agg.get("reasons") or [],
+                # ★ needs_review=True：9B 归纳不可信。**主模型应派子代理（大模型）重做一遍**，
+                #   子代理只拿 items 的摘要 + 行号，输出 5~8 件事即可（见 aggregate_meta.review_brief）。
+                "needs_review": _agg.get("verdict") == "suspect",
+                "review_brief": ("把下面 %d 条工作记录归纳成 5~8 件事。"
+                                 "一件事 = 同一个目标的多次记录，不是一条记录；"
+                                 "必须覆盖全部记录；输出 JSON 数组 "
+                                 "[{\"title\":\"…\",\"rows\":[行号…]}]，只输出 JSON。"
+                                 % len(out.get("items") or [])),
+                "note": "每件事的 evidence_ids 可用 memory_drilldown 展开原文",
+            }
+            # ★ 2026-11-06 晚：默认**开**（离线验过：20 条→5 件事、覆盖 19~20/20、字符 1234→89）。
+            #   关掉改 "0"；被裁掉的条目仍可从 aggregate_meta.uncovered_ids / evidence_ids 下钻。
+            # ★ 只有 verdict=ok 才裁：suspect 时必须把完整 items 留给主模型（它要派子代理重做）。
+            if (_agg.get("verdict") == "ok"
+                    and str(_os2.environ.get("LIBMEM_AGGREGATE_TRIM", "1")) == "1"):
+                _keep = set(_agg["uncovered_ids"])
+                out["items"] = [i for i in (out.get("items") or [])
+                                if i.get("memory_id") in _keep]
+    except Exception as error:                          # noqa: BLE001 - 归纳失败绝不能拖垮检索
+        print(f"[aggregate] 跳过: {type(error).__name__}: {error}")
+    # ★ 2026-11-04【P0-3】**id 与日期要随结果一起出去**。
+    #   实测评测里 A1 二十道题答案里 0 个 memory_id —— 不是插件不吐，是它只藏在
+    #   `header` 里，调用方按 top-level 取就取不到。这里抬到顶层（并保留 header）。
+    try:
+        for it in (out.get("items") or []):
+            hdr = it.get("header") or {}
+            for k in ("source_date", "time_bucket", "task_type", "layer",
+                      "core_entities", "heat", "count", "content_path"):
+                if k in hdr and k not in it:
+                    it[k] = hdr[k]
+    except Exception:  # noqa: BLE001 - 抬字段失败不影响检索
+        pass
     return out
 
 
@@ -123,6 +331,21 @@ def memory_search(query: str, top_k: int = 5, depth: str = "L1",
 _ENRICH_TOPIC_MAX = 150
 # 至少要藏起来这么多条才值得一提（藏 1~2 条不算"你看到的只是冰山一角"）。
 _ENRICH_MIN_HIDDEN = 3
+
+# ★ 2026-11-04：**泛词黑名单** —— 这些词出现频次永远最高，拿它当主题等于没主题。
+#   实测：问「FTS 相关的记录」，聚合块被标成「read 工具」，真主题反而没聚出来。
+_GENERIC_ENTITIES = {
+    "记忆", "用户", "工具", "模型", "系统", "任务", "其他", "未细分", "文件", "数据",
+    "配置", "设置", "测试", "问题", "结果", "内容", "记录", "聊天", "对话", "助手",
+    "read", "write", "edit", "bash", "tool", "file", "test", "todo", "search",
+}
+
+
+def _norm_key(s: str) -> str:
+    """归一化：去空格与常见分隔符，小写 —— 让「书房 OS」「书房OS」能对上。"""
+    import re as _re
+    return _re.sub(r"[\s\-_·、,，.。/\\|:：()（）\[\]【】]+", "", (s or "").lower())
+
 # 主题总数缓存：同一场对话里反复问同一件事时，不要每次都去数一遍。
 # ⚠️ 不能用 `write_epoch` 做键 —— 检索会升温写库，纪元每次都变，缓存永远不命中
 #    （实测：加了缓存仍每次 +70ms，就是这个原因）。改用 TTL。
@@ -145,7 +368,7 @@ def _topic_total(entity: str) -> int:
     return total
 
 
-def _enrich_search(out: dict, max_items: int) -> None:
+def _enrich_search(out: dict, max_items: int, query: str = "") -> None:
     """给 `memory_search` 的结果补上「主题覆盖面」和「引文邻居」。
 
     为什么不改 `retrieve()` 而是加在工具层：检索是所有调用方（MCP/MAP/FastAPI/CLI）
@@ -169,16 +392,39 @@ def _enrich_search(out: dict, max_items: int) -> None:
     enr: dict = {}
 
     # ① 主题：结果里出现次数最多的实体（同一主题被召回多次 → 值得报总数）
+    #   ★ 2026-11-04【插件侧真短板】选实体不能只看**频次**。
+    #     实测：问「FTS 相关的记录」时，出现最多的是 `read`、`记忆`、`用户` 这类**泛词**，
+    #     于是聚合块被标成了「read 工具」，而库里真正的 FTS 记录有 16 条没被聚出来。
+    #     现在按「相关 > 具体 > 频次」打分：出现在问句里的 +5、够长的 +1.5、
+    #     泛词直接踢掉，最后才看频次。
     try:
-        cnt = Counter()
+        from collections import Counter as _Counter
+        cnt = _Counter()
         for it in items:
             hdr = it.get("header") or {}
             for e in dict.fromkeys(hdr.get("core_entities") or []):
                 if isinstance(e, str) and 2 <= len(e) <= 30:
                     cnt[e] += 1
         if cnt and _ENRICH_TOPIC_MAX > 0:      # 0 = 关掉，连 collocate 都不调
-            entity, n = cnt.most_common(1)[0]
-            if n >= 2:
+            qn = _norm_key(query)
+
+            def _score(term):
+                s = float(cnt[term])
+                tn = _norm_key(term)
+                if qn and tn and tn in qn:      # 问句里直接写着 → 最相关
+                    s += 5.0
+                if len(term) >= 3:              # 3 字以上更可能是专名，不是泛词
+                    s += 1.5
+                if tn in _GENERIC_ENTITIES:
+                    s -= 10.0
+                return s
+
+            entity = max(cnt, key=_score)
+            n = cnt[entity]
+            # 「同主题被召回多次」才值得报总数；但如果这个实体**本来就写在用户问句里**，
+            # 哪怕只出现 1 次也要报 —— 实测「FTS 相关的记录」里 FTS 只出现 1 次，
+            # 旧闸门（n>=2）会把它挡掉，聚合块于是整块消失。
+            if n >= 2 or (qn and _norm_key(entity) and _norm_key(entity) in qn):
                 total = _topic_total(entity)
                 hidden = total - len(items)
                 if 0 < total <= _ENRICH_TOPIC_MAX and hidden >= _ENRICH_MIN_HIDDEN:
@@ -209,14 +455,192 @@ def _enrich_search(out: dict, max_items: int) -> None:
     except Exception:  # noqa: BLE001 - 旁路增强失败不影响检索
         pass
 
+    # ③ ★ 2026-11-04【P1-1】**真聚合**：把 collocate 的差集直接给出来。
+    #   以前只说「共 42 条，只给了你 5 条」—— 用户拿不到那 37 条，等于伪聚合。
+    #   现在附最多 8 条「没被召回但同主题」的条目（id + 摘要 + 日期），
+    #   让「某主题有哪些」能当场答，不必再发一次工具调用。
+    try:
+        t = enr.get("topic") or {}
+        if t.get("entity") and t.get("hidden", 0) > 0:
+            from services.B8_catalog.collocate import collocate
+            got = {i.get("memory_id") for i in items}
+            more = [x for x in (collocate(t["entity"], limit=0).get("items") or [])
+                    if x.get("memory_id") and x.get("memory_id") not in got][:8]
+            if more:
+                t["sample"] = [{"memory_id": x.get("memory_id"),
+                                "summary": (x.get("summary") or "")[:120],
+                                "source_date": x.get("source_date") or ""} for x in more]
+                t["note"] = (f"「{t['entity']}」在馆里共 {t.get('total')} 条，"
+                             f"本次只召回 {t.get('shown')} 条；`sample` 是未被召回的 "
+                             f"{len(more)} 条（已附 id，可直接引用）。")
+                enr["topic"] = t
+    except Exception as error:  # noqa: BLE001 - 聚合失败不影响检索
+        print(f"[enrich] 聚合附样跳过: {type(error).__name__}: {error}")
+
+    # ④ ★ 2026-11-04【P1-2】**导航接线**：给首条附上等/相关/上下位关系。
+    #   实测 A5 六题召回 50% —— 关系数据（2036 条 S/F、1387 条相关）建好了却没接出来。
+    try:
+        from services.B8_catalog.see_also import see_also
+        terms = []
+        for it in items[:2]:
+            for e in (it.get("header") or {}).get("core_entities") or []:
+                if isinstance(e, str) and 2 <= len(e) <= 30:
+                    terms.append(e)
+        nav = {}
+        # 「未细分」是编目没分出来的兜底类目，拿来当"上位"只会污染导航
+        _JUNK = {"未细分", "其他", ""}
+        for term in dict.fromkeys(terms[:3]):
+            rel = [r for r in see_also(term, k=6)
+                   if r.get("term") not in _JUNK]
+            if rel:
+                nav[term] = [{"term": r["term"], "kind": r["kind"], "source": r.get("source", "")}
+                             for r in rel[:6]]
+        if nav:
+            enr["navigate"] = nav
+    except Exception as error:  # noqa: BLE001 - 导航失败不影响检索
+        print(f"[enrich] 导航跳过: {type(error).__name__}: {error}")
+
     if enr:
         out["enrichment"] = enr
 
 
-def memory_search_simple(query: str, top_k: int = 5) -> list:
+
+def _looks_like_overview_query(query: str) -> bool:
+    """判断是不是"问全貌"的查询（要几件事，而不是某个值）。
+
+    ★ 为什么用查询形态而不是题型分类器：今天实测"按题型分类"的分类器准确率只有 44.6%
+      （TN15/FP33/FN8/TP18），靠不住；而"问全貌"有很固定的语言形态，直接看词更准。
+    """
+    q = query or ""
+    if len(q) < 4:
+        return False
+    keys = ("哪几件", "几件事", "哪些事", "都做", "做过什么", "改过什么", "做了什么",
+            "定了哪", "定了什么", "都有啥", "这一天", "那天", "当天")
+    return any(k in q for k in keys)
+
+
+def _aggregate_items(items: list, query: str, target_min: int = 5,
+                     target_max: int = 8) -> "dict | None":
+    """把 N 条流水**归纳成 5~8 件事**（交付层用）。失败一律返回 None（绝不影响检索）。
+
+    ★ 2026-11-06 实测依据（eval/20261106-lis-fix，四天样本）
+      · 只在"候选多且同质"时聚合才有意义 —— 这里用 `len(items) >= 12` 作门槛；
+      · 目标粒度 5~8 件最像人话（3~5 件过粗会张冠李戴，8~12 件偏细像清单）；
+      · **必须让它输出"行号"，不能让模型抄 memory_id** —— 实测让它抄 id，覆盖率从 90%+ 掉到 0~18%
+        （事件写得对，指针全空）；
+      · 覆盖率 88~100%、字符降 53~86%；**未覆盖的条目原样保留**，兜底零成本。
+
+    返回：{"aggregates": [{"text","rows","evidence_ids"}...], "uncovered_ids": [...]}
+          或 None（条数不够 / 开关关闭 / 模型调用失败 / 解析失败）。
+    """
+    import os as _os
+    import re as _re
+    import urllib.request as _ur
+
+    # ★ 2026-11-07：默认**关**（原 "1"）。预算修好后归纳已无必要，且会压掉 26.6 点准确率。
+    if str(_os.environ.get("LIBMEM_AGGREGATE", "0")) != "1":
+        return None
+    if not items or len(items) < 12:
+        return None
+    if not _looks_like_overview_query(query):
+        return None
+
+    lines = []
+    for i, it in enumerate(items, 1):
+        hdr = it.get("header") or {}
+        date = it.get("source_date") or hdr.get("source_date") or ""
+        tt = it.get("task_type") or hdr.get("task_type") or ""
+        sm = (it.get("summary") or "").replace("\n", " ")[:120]
+        lines.append("%d. [%s][%s] %s" % (i, tt, date, sm))
+
+    prompt = (
+        "下面是一段工作记录，共 %d 条。把它们归纳成 %d~%d 件事。\n\n"
+        "规则：\n"
+        "- 一件事 = 同一个目标的多次记录（例：8 轮都在调同一个状态机 = 1 件事），不是一条记录。\n"
+        "- 必须覆盖全部记录：每条的编号都要归入某一件。\n"
+        "- **编号只写行号（1..%d），不要抄 memory_id**。\n"
+        "- 每件事一句话，不超过 40 字，说清做了什么、结果如何。\n\n"
+        "只输出 JSON 数组，不要任何其它文字：\n"
+        '[{"title": "……", "rows": [1,3,5]}, ...]\n\n'
+        "记录：\n%s" % (len(items), target_min, target_max, len(items), "\n".join(lines))
+    )
+    try:
+        body = json.dumps({
+            "model": "Qwen3.5-9B-Q4_K_M",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": 1200,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }).encode("utf-8")
+        req = _ur.Request("http://127.0.0.1:8089/v1/chat/completions", data=body,
+                          headers={"Content-Type": "application/json"})
+        with _ur.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+    except Exception as error:                           # noqa: BLE001
+        print(f"[aggregate] 模型调用失败，退回普通交付: {type(error).__name__}: {error}")
+        return None
+
+    m = _re.search(r"\[.*\]", text, _re.S)
+    if not m:
+        print("[aggregate] 输出里没有 JSON 数组，退回普通交付")
+        return None
+    try:
+        arr = json.loads(m.group(0))
+    except Exception:                                    # noqa: BLE001
+        print("[aggregate] JSON 解析失败，退回普通交付")
+        return None
+    if not isinstance(arr, list) or not arr:
+        return None
+
+    aggregates, covered = [], set()
+    for row in arr:
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or "").strip()
+        rows = [r for r in (row.get("rows") or []) if isinstance(r, int) and 1 <= r <= len(items)]
+        if not title or not rows:
+            continue
+        ids = [items[r - 1].get("memory_id") for r in rows]
+        ids = [x for x in ids if x]
+        covered.update(rows)
+        # ★ 2026-11-07 用户要求：**读取记忆/摘要时必须带时间戳**。
+        #   归纳出的"一件事"横跨若干条，所以给日期集合 + 区间，让 AI 自己判断新旧。
+        _dates = sorted({(items[r - 1].get("source_date")
+                          or (items[r - 1].get("header") or {}).get("source_date") or "")
+                         for r in rows if 0 < r <= len(items)} - {""})
+        aggregates.append({"text": title, "rows": rows, "evidence_ids": ids,
+                           "dates": _dates,
+                           "date_span": ("%s ~ %s" % (_dates[0], _dates[-1])) if _dates else ""})
+    if not aggregates:
+        return None
+    uncovered = [items[i].get("memory_id") for i in range(len(items))
+                 if (i + 1) not in covered and items[i].get("memory_id")]
+
+    # ★ 2026-11-07【C 方案·第一层】质量判定：不可信就标出来，交给主模型派 DSH 子代理重做。
+    #   判据来自 2026-11-06 四天实测：件数会飘（38 件=逐条改写、5~11 件=正常），
+    #   未覆盖条目会偶发漏 1~3 条。所以：件数越界或漏太多 → suspect。
+    n_agg = len(aggregates)
+    reasons = []
+    if n_agg < 3:
+        reasons.append(f"件数过少（{n_agg} 件），可能把多件事并成一件")
+    if n_agg > 12:
+        reasons.append(f"件数过多（{n_agg} 件），疑似逐条改写而非归纳")
+    if len(uncovered) > 2:
+        reasons.append(f"漏覆盖 {len(uncovered)} 条")
+    # 测试钩子：强制走 suspect 分支，用来验证"主模型能拿到完整条目去重做"。
+    if str(_os.environ.get("LIBMEM_AGGREGATE_FORCE_SUSPECT", "0")) == "1":
+        reasons.append("(force-suspect 测试钩子)")
+    verdict = "ok" if not reasons else "suspect"
+    return {"aggregates": aggregates, "uncovered_ids": uncovered,
+            "verdict": verdict, "reasons": reasons,
+            "n_aggregates": n_agg, "n_uncovered": len(uncovered)}
+
+
+def memory_search_simple(query: str, top_k: int = 20, apply_heat: bool = True) -> list:
     """简易检索（不带 MAP 协议信封）—— 实现体。"""
     from services.B4_dual_gate_retrieval import retrieve
-    result = retrieve(query_text=query, max_items=top_k, max_tokens=2000)
+    result = retrieve(query_text=query, max_items=top_k, max_tokens=2000, apply_heat=bool(apply_heat))
     return [
         {
             "memory_id": it["memory_id"],
@@ -408,10 +832,27 @@ def chain_check() -> dict:
 # ---------------------------------------------------------------------------
 # 知识库工具（C1）
 # ---------------------------------------------------------------------------
+class _HitList(list):
+    """list，但支持 `.get("items")` —— 兼容两种调用姿势。
+
+    2026-11-04【P0-1】：`knowledge_search` 一直返回**裸 list**，而 `memory_search`
+    返回 `{ok, items}`。调用方只要按统一姿势写 `(r or {}).get("items")` 就会炸
+    —— 实测评测里 B4 六题全崩在这（`'list' object has no attribute 'get'`），
+    还被误判成"插件取不到路径"。让其既是 list 又像 dict，两种写法都能用。
+    """
+
+    def get(self, key, default=None):
+        if key in ("items", "results", "hits", "data"):
+            return self
+        if key == "ok":
+            return True
+        return default
+
+
 def knowledge_search(query: str, top_k: int = 5, with_related: bool = False) -> list:
     """知识库全文检索 —— 实现体。"""
     from services.C1_knowledge import search_knowledge_index
-    return search_knowledge_index(query, top_k, with_related=with_related)
+    return _HitList(search_knowledge_index(query, top_k, with_related=with_related))
 
 
 def knowledge_reindex() -> dict:

@@ -1,0 +1,167 @@
+# 小模型（B2 温提炼）的输出协议 —— 一张表，模型按表填。
+#
+# 这是"模型协议"的唯一真相源：prompt 由这张表生成，输出也按这张表校验。
+# 改字段只改这里，不用动代码（代码见 services/B2_warm_extract/protocol.py）。
+version: 1
+
+# 数组字段里禁止出现的泛词（标引规则：泛词不作标目）
+forbid_generic_terms:
+  - ai
+  - 项目
+  - 东西
+  - 那个
+  - 这个
+  - 工具
+  - 系统
+  - 方案
+
+fields:
+  task_type:
+    type: enum
+    required: true
+    values_from: task_types.yaml      # 取值来自 task_types.yaml 的封闭集合
+    description: 这条记录属于哪类活动（回顾式看它"记录了什么"）
+
+  summary:
+    type: string
+    required: true
+    max_chars: 120
+    description: 一句话摘要（谁做了什么/得出什么结论）
+
+  topics:
+    type: array
+    items: string
+    max_items: 3
+    description: 关键词，便于检索
+
+  entities:
+    type: array
+    items: string
+    max_items: 4
+    forbid_generic: true
+    description: 核心名词 / 项目 / 技术，最多 4 个
+
+  relations:
+    type: array
+    items: string
+    max_items: 3
+    description: 因果短句，格式"主语→谓语→宾语"
+
+  temporal:
+    type: array
+    items: string
+    max_items: 2
+    description: 时间/阶段标签（版本号、月份、阶段名）
+
+  drafted:
+    type: boolean
+    description: 是否是草稿/未完成的内容
+
+
+# =============================================================================
+# ★ 2026-11-06 新增段（B 组）· 工作段摘要协议 —— 派生层 segments 用
+#
+# 这一节是**只增不改**：上面 version / forbid_generic_terms / fields 一个键都没动。
+# `services/B2_warm_extract/protocol.py::load_protocol()` 只读 version /
+# forbid_generic_terms / fields 三个键，**不读本节**，所以加入它不改变现有逐轮提炼行为。
+# 消费方：A 组的 segmenter 与 D 组的验收脚本（读本节的 template / checks / regex）。
+# 设计说明见 eval/20261106-lis-fix/B-段摘要协议.md
+# =============================================================================
+segment_summary:
+  version: 1
+  added: 2026-11-06
+  status: draft          # draft | active —— 切分与反推验过之后再由 Lead 置 active
+  scope: 派生层 segments（不是 memories，不是 warm 逐轮）
+  unit: 一条 = 一个工作段（同一天、相邻轮次间隔 ≤15 分钟、话题连续或为连接词轮）
+  length:
+    min_chars: 40
+    max_chars: 120
+  # ---- 模板：三节，顺序固定，用中文分号分隔 ----
+  template: |
+    <任务名（动宾短语，≤20字）>：<结果=成/败/部分，一句话说明>；<关键值，≥1 个具体值>
+  # ---- 三个必填槽 ----
+  slots:
+    task:
+      required: true
+      description: 这一段在做什么。**动宾短语**，宾语必须是可指认的对象
+      rules:
+        - 必须以动词开头（改/修/查/建/删/迁/测/写/接/定/验/核对/量）
+        - 必须带具体宾语（对象名、模块名、文件名、指标名）
+        - 禁止空动词：继续、接着、推进、处理、看一下、优化、改进、完善、跟进
+      good: [改默认交付条数, 修 start-bge-embed.ps1 的 BOM 问题, 核 retrieval.py 改动时间]
+      bad: [用户要求继续, 继续推进工作, 处理一下问题, 优化检索]
+    outcome:
+      required: true
+      description: 结果是什么。**先给三态之一，再一句话说结论**
+      allowed_prefix: [成, 败, 部分, 未定]
+      rules:
+        - 第一字必须是 成/败/部分/未定 之一
+        - 「成」必须带依据（测了/跑了/验证了），不能只写「完成」
+        - 「败」或「部分」必须写卡在哪（缺依赖/权限/条件不满足）
+      good: [成：补 BOM 后端口检查生效, 部分：链路通了但 heat 未接, 败：非管理员改不了任务 ACL]
+      bad: [已完成, 顺利做完, 待进一步验证]
+    value:
+      required: true
+      min_count: 1
+      description: 至少一个**具体值**，必须逐字来自段内原文（不许改写数字）
+      accepts: [数字+单位, 百分比, 版本号, 文件路径, 文件名, 配置键, id/hash, 端口]
+      rejects:
+        - 裸年份（2026）—— 单凭它不构成"具体值"
+        - 段内没有的值（禁止从别处搬）
+        - 归纳出的值（"提升了三分之一"不算，要写 33%）
+  # ---- 生成约束（给提示词用）----
+  generation:
+    one_segment_one_summary: true
+    must_absorb_decisions: true
+    absorb_note: |
+      段内若有"决策/反馈/纠错"轮（见 connector.tiers.CONTENT_DECISION / CONTENT_FEEDBACK），
+      该轮携带的结论**必须**进 outcome，其数值/路径**必须**进 value。
+      这类轮最容易被当成噪音丢掉，而它们恰恰是段里最值钱的内容。
+    forbid:
+      - 不得出现段内原文没有的值
+      - 不得把多段合并成一条
+      - 不得用"用户要求…"开头（那是逐轮摘要的写法，不是段摘要）
+      - 不得只写过程不写结果（"先查了 X 又改了 Y" 不算）
+  # ---- 机械验收（D 组直接拿去用，不需要模型判）----
+  checks:
+    has_value:
+      description: 含至少一个具体值（排除裸年份）
+      regex: '\d+(?:\.\d+)?\s*(?:%|K|k|万|ms|毫秒|秒|分钟|小时|天|GB|GiB|MB|MiB|KB|B|token|tokens|条|个|行|维|字符|字|倍|pp|点)|(?<![\w.])v?\d+\.\d+(?:\.\d+){0,2}(?![\w.])|[A-Za-z]:\\|[\w.-]+\.(?:py|md|json|jsonl|yaml|yml|js|ts|db|ini|bat|log|gguf|txt|sh)|\b\w+(?:[._]\w+){1,4}\b(?=\s*[:=])|\b[0-9a-f]{8,}\b|:\d{4,5}\b|`[^`]{2,40}`'
+      exclude: '^(?:19|20)\d{2}$'
+    length_ok:
+      min_chars: 40
+      max_chars: 120
+    outcome_ok:
+      description: 出现 成/败/部分/未定 之一（建议作为前缀）
+      regex: '[：:（(]\s*(成|败|部分|未定)(?=[；;，,。、]|$)'
+    no_empty_verb:
+      description: 任务名不是空动词
+      regex: '^(继续|接着|推进|处理|看一下|优化|改进|完善|跟进)'
+      must_not_match: true
+  # ---- 连接词判定（切分时用；三分制，不是我方 v1 的二分）----
+  connector:
+    unit: 用户那一轮的消息
+    tiers:
+      CONNECTOR:
+        description: 归并进当前段，**不单独成条记忆**；该轮的助手回复计入段内容
+        examples: [继续, 好, 嗯, 可以, 收到, 明白, 搞定了, 开始吧, 继续吧, 好了吗, 还有多久, 进度怎么样了]
+      CONTENT_DECISION:
+        description: '保留为段内事件，其决定必须进段摘要的 outcome/value'
+        examples: [做B吧, 先做一吧, 按你的意见修吧, 打开四路吧, 删除三个模型吧, 这么填]
+      CONTENT_FEEDBACK:
+        description: '保留为段内事件，其「上一轮没成」必须进段摘要（通常是「部分/败」的依据）'
+        examples: [还是浮层, 没有啊, 报错了, 没有变化, 又崩了]
+      NEWTASK:
+        description: 开新段（与上一轮实体无交集时）
+        examples: [新任务, 换一个, 另一个, 重新来, 先放下这个]
+    decision_order: 新任务 > 内容提问 > 反馈/纠错 > 决策/指示 > 进度询问 > 纯确认
+    rule: |
+      长度只是快速筛，**不是判据**。短消息里混着决策（"做B吧"）、反馈（"还是浮层"）、
+      内容提问（"为什么失败"），它们都不是噪音。真正的连接词只有两类：
+      ① 纯确认/续接（无新决定）；② 进度询问（不改任务，只是催）。
+  # ---- 验收目标（契约 §三）----
+  acceptance:
+    value_rate_min: 0.70
+    value_rate_definition: 段摘要中含 ≥1 个具体值（按 checks.has_value.regex）的比例
+    baseline_value_rate: 0.225   # 现状逐轮摘要 146/648（L1 严格口径）
+

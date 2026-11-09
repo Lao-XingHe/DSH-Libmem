@@ -43,6 +43,8 @@ DEFAULTS = {
     "authority_rewrite": False,  # L5：查询改写（**会改排序**，默认关）
     "subject_shelf": False,      # L6：主题排架（默认关，browse 仍按时间倒序）
     "enrich": True,              # 接线：search 结果里的覆盖提示 + 引文 id
+    "cross_card": True,          # 1.3.1-preview：跨卡题补检（只加不换，最多 +4 条）
+    "triage": True,              # 1.3.1-preview：规则分诊（只作提示，不改变排序）
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
