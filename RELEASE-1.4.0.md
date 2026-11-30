@@ -77,3 +77,9 @@
    （或 `session.retained_context_ids`）告知「哪些 `memory_id` 还在上下文里」；
    **拿不准就传 `null`** —— 表示本轮不去重，一条都不删。
 4. **许可证：MIT**（随便用，包括商用，保留版权声明即可）。
+
+
+## 内核版本
+
+- 插件 JS：1.4.0；Python 内核：LibMem/1.4.0（书房 OS 内核）（/health 可见）。
+- 旧版本保留在 git 历史与 tag 中，可随时回退。
