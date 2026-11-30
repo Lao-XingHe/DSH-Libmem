@@ -137,8 +137,9 @@ B3/B4 检索（本插件 → HTTP → Python 内核）
 
 **一句话**：以前是插件先判「这句话该不该查」，现在**默认每条都先查**（旧闸门被实测证伪）；
 分类只决定**怎么交付** —— 显式回忆给整段原文，其余给 top-15；同批交付宽读预算封顶与状态头绑定。
-**注入去重随版提供但默认关**：240 题同卷对照去重开 48.01% vs 1.3 式 53.76%（Δ −5.75pp，CI −11.99~−0.42），
-只有会话上下文仍保留上一轮注入内容时才建议打开（负结果与数字见下方开关表后的说明）。
+**注入去重随版提供但默认关，并且补上了「上下文前提」**：只有上一轮注入的内容**仍在上下文里**
+才允许跳过（`retained_context_ids` 由接线层每轮传入）。补前提后同卷重测 **Δ +3.48pp，
+CI [−1.82, +8.16] 含 0 = 中性**（此前「−5.75」是离线题缺上下文的错误口径，详见开关表后的说明）。
 
 **九条验收 9/9、单测 52/52**（实验台 `scratch/v1.4-test/lab-tier/`，全程 mock：不连生产服务、不启停生产桥）。
 
@@ -153,7 +154,8 @@ B3/B4 检索（本插件 → HTTP → Python 内核）
 | `recall.delivery.wide_hard_cap` | `0` | `0` = 不截断；`>0` 按时间倒序保留最近 N 字 | 设成 `>0` 才生效 |
 | `recall.wide_budget_per_session` | `2` | 每会话宽读次数封顶 | `0` = 一律不宽读；调大放宽 |
 | `recall.wide_budget_exhausted_action` | `fallback_top15` | 预算用尽后：静默降级 top-15 / `ask_user` 先问用户 | 二选一 |
-| `recall.dedupe_injected` | **`false`** | 同会话已注入过的 `memory_id` 不再重复注入（**默认关**，见下方负结果） | 改 `true` → 打开去重（省材料） |
+| `recall.dedupe_injected` | **`false`** | 同会话已注入过的 `memory_id` 不再重复注入（**默认关**，见下方前提说明） | 改 `true` → 打开去重（须同时接 `retained_context_ids`） |
+| `recall.dedupe_requires_context` | **`true`** | 去重前提：只有拿到 `retained_context_ids` 才去重，拿不到**一条不删** | 设 `false` = 旧全量去重，**仅对照实验** |
 | `recall.require_status_header` | `true` | 全查必须与状态头同批启用；非法组合强制回退并告警 | **不建议单独关** |
 | `recall.features.wide_read_fallback` | `false` | 实验台：检索不可靠时宽读兜底（3000 字预算） | 默认即关 |
 
@@ -165,13 +167,18 @@ B3/B4 检索（本插件 → HTTP → Python 内核）
     recall:
       always_query: false            # ← 这一条 = 整体回滚到 1.3.x 行为
       wide_budget_per_session: 2
-      # dedupe_injected: true        # 默认 false；仅在线多轮、上下文保留上一轮注入时才开
+      # dedupe_injected: true        # 默认 false；开之前必须先接 retained_context_ids（见 1.4.3）
 ```
 
-> ⚠️ **注入去重为什么默认关（2026-11-30 更正）**：240 题同卷对照 —— A（1.3 式 top-15）**53.76%** vs
-> B（1.4 真管线 + 去重开）**48.01%**，**Δ −5.75pp，聚类 CI [−11.99, −0.42]**。同会话去重共删 1213 条，
-> 平均材料 2267 字 → 1423 字；离线题只看到本题材料、看不到上一轮注入，去重把独立题需要的信息也删了。
-> 所以默认 `false`，能力与开关保留。
+> ⚠️ **注入去重的前提修正（2026-11-30）**：
+> **旧口径（缺前提，结论错误）** —— 240 题同卷：A（1.3 式 top-15）**53.76%** vs
+> B（1.4 真管线 + 旧「注入过就删」）**48.01%**，Δ −5.75pp，CI [−11.99, −0.42]。
+> 原因是去重删了 1213 条、材料 2267→1423 字，而离线题只看到本题材料、看不到上一轮注入的上下文。
+> 「注入过」≠「内容还在上下文里」，所以这不是去重本身的负结果。
+> **补前提后重测（正确口径）** —— 只有 `id ∈ retained_context_ids` 才跳过：同卷 60 题 A **53.86%**
+> vs 去重+上下文 **57.34%**，**Δ +3.48pp，CI [−1.82, +8.16]（含 0，中性）**，加权 240 题 **54.63**。
+> **结论**：`dedupe_injected` 默认 `false`（保守）；接线层传 `retained_context_ids` 后才可打开，
+> **拿不准就传 `null` / 不传 = 一条都不去重**（安全方向）。
 >
 > ⚠️ 行为提示：`always_query=true` 时，`recall.mode` 的 `strict` / `smart` / `eager` 三档
 > **不再影响是否自动检索**（全查对所有输入生效），只剩 `off` 与硬边界（斜杠命令、
@@ -188,17 +195,43 @@ B3/B4 检索（本插件 → HTTP → Python 内核）
 宽读预算用尽后：默认静默降级为 top-15（材料照给，**不能比只查差**）；
 `wide_budget_exhausted_action: ask_user` 则注入「是否允许」提示，让模型先问用户再宽读。
 
-### 1.4.3 回滚方法
+### 1.4.3 去重接线：`retained_context_ids`（要开去重就必读）
+
+去重只在「上一轮注入的内容**仍在上下文里**」时才允许跳过。**这是运行期数据，不是配置项**，
+每轮由注入层交给自动回忆：
+
+```js
+// 方式一：调用 note() 时传第三参（推荐）
+await gate.note(session, event, { retained_context_ids: ['记忆id1', '记忆id2'] })
+
+// 方式二：挂在 session 上（回放/实验也可写进配置 settings.retained_context_ids）
+session.retained_context_ids = ['记忆id1', '记忆id2']
+```
+
+三条分支（`dedupe_injected=true` 时）：
+
+| 拿到 `retained_context_ids`？ | 行为 | shadow 计数 |
+|---|---|---|
+| **拿到**（数组 / Set，含空集） | 只跳到 `id ∈ 集合` 的条目，集合外照常注入 | `dedupe_dropped` |
+| **没拿到** + `dedupe_requires_context=true`（默认） | **一条都不删**，只记「本来会删」的条数 | `dedupe_skipped_no_context` |
+| **没拿到** + `dedupe_requires_context=false` | 旧行为：按「本会话已注入」全量去重 | `dedupe_dropped` |
+
+> 拿不准传什么就传 `null` 或不传 —— 安全方向是**多给材料**，不是省 token。
+> `dedupe_injected=false`（默认）是总开关：关着时上面的前提根本不会被检查。
+
+### 1.4.4 回滚方法
 
 1. **行为回滚（推荐，一条配置）**：`recall.always_query: false` —— 恢复旧三段式
    （E 宽读 / Q 检索 / C 不查），注入文本与 1.3 逐字一致，可直接做 A/B。
 2. **去宽读但保留全查**：`recall.delivery.explicit_wide: false`。
-3. **关掉实验台**：`recall.features.wide_read_fallback: false`（默认已关）。
-4. **代码回滚**：从备份目录 `backups/v14-release-<时间戳>/` 把 `lib/` 拷回，
+3. **去重相关**：默认本来就不去重（`dedupe_injected=false`）；若已打开，改回 `false` 即完全关闭。
+   只想停前提校验做对照：`recall.dedupe_requires_context: false`（**仅实验**，不要上生产）。
+4. **关掉实验台**：`recall.features.wide_read_fallback: false`（默认已关）。
+5. **代码回滚**：从备份目录 `backups/v14-release-<时间戳>/` 把 `lib/` 拷回，
    或 `git revert <1.4.0 提交>`（备份与提交 hash 见发布记录）。
-5. **彻底不用插件**：插件管理页停用即可，不影响 Python 内核与已有数据。
+6. **彻底不用插件**：插件管理页停用即可，不影响 Python 内核与已有数据。
 
-### 1.4.4 脱敏与发布范围
+### 1.4.5 脱敏与发布范围
 
 - 发布树**不含** `v2/data/`（全部记忆）、`*.db`、`*.jsonl`、`*.zst`、日志、`private.yaml`；
   `.gitignore` 已补 `__pycache__/`、`*.pyc`。
