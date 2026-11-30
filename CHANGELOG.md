@@ -6,8 +6,9 @@
 ## [1.4.0] · 2026-11-30
 
 > **主题：检索默认全查。** 旧的「先判这句话该不该查」闸门按规范 S4 作废，改成
-> **任何输入都先检索，`classify` 只决定交付形态**；并同批交付三道必须一起上的护栏：
-> 宽读预算封顶、注入 id 去重、状态头绑定。
+> **任何输入都先检索，`classify` 只决定交付形态**；同批交付宽读预算封顶与状态头绑定。
+> **注入去重随本版提供，但默认关** —— 240 题同卷对照 Δ −5.75pp（见「已知负结果」），
+> 只有会话上下文仍保留上一轮注入内容时才建议打开。
 
 ### 新增
 
@@ -21,8 +22,9 @@
   超限行为由 `recall.wide_budget_exhausted_action` 决定 —— `fallback_top15`（默认，静默降级为 top-15，
   材料照给、「不能更差」）或 `ask_user`（不自动宽读，注入「是否允许」提示让模型先问用户）。
   预算只在宽读**成功**时扣，失败回退不扣。
-- **注入去重**（`recall.dedupe_injected`，默认 `true`）：同一会话已注入过的 `memory_id` 不再重复注入；
-  **只查表、不做语义判断**；去掉条数记入 shadow 的 `dedupe_dropped`。
+- **注入去重**（`recall.dedupe_injected`，默认 **`false`（关）**）：同一会话已注入过的 `memory_id`
+  不再重复注入；**只查表、不做语义判断**；去掉条数记入 shadow 的 `dedupe_dropped`。
+  能力在、开关留，但**不默认上线** —— 负结果与原因见下一节「已知负结果」。
 - **状态头绑定**（`recall.require_status_header`，默认 `true`）：`always_query=true` 与
   `require_status_header=false` 属非法组合 —— 构造时**打印明确警告并强制回退 `always_query=false`**
   （选回退不选抛错：插件构造失败会把整条自动回忆弄挂）。材料含 `[现行|CURRENT]` / `[已作废|SUPERSEDED]`
@@ -31,6 +33,22 @@
 - **shadow 诊断**：每轮至少记录 `{wide_used, wide_remaining, budget_exhausted, dedupe_dropped}`，
   **只报分布、不报准确率**（防自欺）；同轮最多一次有效检索。
 - **`lib/classify.js`**：E / Q / C 分类规则（纯函数，无外部依赖），`lib/recall.js` 通过相对路径引用。
+
+### 已知负结果（为什么「注入去重」默认关）
+
+2026-11-30 跑「1.4 真管线 vs 1.3 式」**同卷 240 题**对照（同一批题、同一检索内核）：
+
+| 臂 | 配置 | 得分 |
+|---|---|---|
+| A（1.3 式） | `always_query=false`，旧三段式 top-15 | **53.76%** |
+| B（1.4 真管线） | `always_query=true` + `dedupe_injected=true` | **48.01%** |
+
+- **Δ −5.75pp，聚类 CI [−11.99, −0.42]**（不跨 0，属可复现的负结果）。
+- **机制**：同会话去重共删掉 **1213 条**记忆，平均材料从 **2267 字 → 1423 字**；
+  离线卷只给本题材料、看不到上一轮注入的上下文，于是去重把**独立题需要的信息**一并删了。
+- **处置**：`dedupe_injected` 默认改为 **`false`**；能力与开关保留（打开可省材料、避免重复）。
+  **仅当会话上下文仍保留上一轮注入内容时**才建议打开（在线多轮场景）。
+- 其余 1.4 项（默认全查、宽读预算 2 次、状态头绑定）不受此负结果影响。
 
 ### 实验台（默认关，随本版进仓但不参与默认路径）
 
@@ -45,6 +63,7 @@
 - **一条配置回退**：`recall.always_query: false` → 恢复 1.3.x 旧三段式（E 宽读 / Q 检索 / C 不查），
   注入与 1.3 逐字一致，可直接做 A/B。
 - **只想去掉宽读、保留全查**：`recall.delivery.explicit_wide: false` → E 档退化为 top-15。
+- **想开注入去重**：`recall.dedupe_injected: true`（默认关；仅当会话上下文保留上一轮注入内容时建议开）。
 - **代码级回退**：备份目录 `backups/v14-release-<时间戳>/`（含 `lib/`、`package.json`、`README.md`、
   `CHANGELOG.md`）或 `git revert` 本次提交。
 - ⚠️ 行为提示：`always_query=true` 时 `recall.mode` 的 `strict` / `smart` / `eager` 三档**不再影响
