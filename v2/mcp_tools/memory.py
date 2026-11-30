@@ -73,6 +73,9 @@ def _unload_small_model_after_extract():
         root = base_url[:-3] if base_url.endswith("/v1") else base_url
         model = small.get("model") or "Qwen3.5-4B-Q4_K_M"
         resp = requests.post(f"{root}/models/unload", json={"model": model}, timeout=10)
+        if resp.status_code == 400:
+            # 路由对「本来就未加载」的模型返回 400 —— 不是错误，别当噪音打日志
+            return "already-unloaded"
         if resp.status_code >= 300:
             _eprint(f"[提炼] 4B 卸载返回 HTTP {resp.status_code}（不影响结果）")
             return f"http-{resp.status_code}"

@@ -1,13 +1,25 @@
 # dsh-libmem
 
+> ⚖️ **改任何东西之前先读 [CHARTER.md](./CHARTER.md)（项目定位）。**
+> 我们做的是**「AI 信息管理」**，不是「AI 图书馆」；
+> 图书馆情报学是借来的**方法**，不是**产品定义**。
+
 **一句话**：基于图书馆系统 LIS 做的长期记忆系统插件：自动回忆、语义检索、对话落盘。
+
+> **当前版本 v1.4.0（2026-11-30）** —— 检索**默认全查**：任何输入都先检索，
+> 分类只决定交付形态（显式回忆给整段原文 / 其余给 top-15），并同批上线宽读预算、
+> 注入去重、状态头绑定三道护栏。开关、回滚与对比见下一节「1.4 更新了什么」，
+> 完整变更见 [CHANGELOG.md](./CHANGELOG.md)。
+>
+> 一句话判据：**1.4 不是 2.0** —— 检索内核（召回/重排/阈值）没有重做，变的是
+> **「什么时候查、查完怎么交付、交付几次」**这一层。
 
 **为什么是 LIS**：整套东西按图书馆学的分工搭 —— 编目（记忆条目 + 表头字段）、检索（四路召回 + 重排）、
 参考咨询（拒答与反问话术）、剔旧与热度（衰减）；对应到代码就是 B1 冷库 → B2 提炼 → B3 表头引擎 →
-B4 双门检索 → B5 热度 → B6 协议 → B7 审计。
+B4 双门检索 → B5 热度 → B6 协议 → B7 审计 → **B8 目录（v1.1 新增：聚合/引文/著录/款目/排架）**。
 
 **细一点**：它是书房 OS v2 记忆插件（B1~B7 冷库/提炼/热度/审计 + C1~C3）的 DSH 原生形态 ——
-自己托管 Python 内核、注册 15 个 `libmem_*` 原生工具、按对话自动回忆、承担冷库写入侧，
+自己托管 Python 内核、注册 29 个 `libmem_*` 原生工具、按对话自动回忆、承担冷库写入侧，
 并在界面右下角挂一个「记忆」面板。
 
 > 这是一个**标准 DSH bundle**（`package.json` 里声明 `dsh.bundle.patch` → 本目录的 `cordis.patch.yml`），
@@ -121,6 +133,113 @@ B3/B4 检索（本插件 → HTTP → Python 内核）
 
 ---
 
+## 1.4 更新了什么（2026-11-30）
+
+**一句话**：以前是插件先判「这句话该不该查」，现在**默认每条都先查**（旧闸门被实测证伪）；
+分类只决定**怎么交付** —— 显式回忆给整段原文，其余给 top-15；同批交付宽读预算封顶与状态头绑定。
+**注入去重随版提供但默认关，并且补上了「上下文前提」**：只有上一轮注入的内容**仍在上下文里**
+才允许跳过（`retained_context_ids` 由接线层每轮传入）。补前提后同卷重测 **Δ +3.48pp，
+CI [−1.82, +8.16] 含 0 = 中性**（此前「−5.75」是离线题缺上下文的错误口径，详见开关表后的说明）。
+
+**九条验收 9/9、单测 52/52**（实验台 `scratch/v1.4-test/lab-tier/`，全程 mock：不连生产服务、不启停生产桥）。
+
+### 1.4.1 开关表
+
+| 配置键 | 默认 | 作用 | 怎么关 / 回退 |
+|---|---|---|---|
+| `recall.always_query` | `true` | 任何输入都先检索；分类只定交付形态 | 改 `false` → **完全回到 1.3.x 旧三段式** |
+| `recall.delivery.explicit_wide` | `true` | 显式回忆（「帮我回忆 / 查一下记录」）宽读整段会话 | 改 `false` → 退化为 top-15 |
+| `recall.delivery.question_check` | `true` | 问句档检索 | 改 `false` → 仅问句档不查（联调用） |
+| `recall.delivery.wide_max_chars` | `120000` | 传给 `memory_wide_read` 的 `max_chars` | 调小即截断 |
+| `recall.delivery.wide_hard_cap` | `0` | `0` = 不截断；`>0` 按时间倒序保留最近 N 字 | 设成 `>0` 才生效 |
+| `recall.wide_budget_per_session` | `2` | 每会话宽读次数封顶 | `0` = 一律不宽读；调大放宽 |
+| `recall.wide_budget_exhausted_action` | `fallback_top15` | 预算用尽后：静默降级 top-15 / `ask_user` 先问用户 | 二选一 |
+| `recall.dedupe_injected` | **`false`** | 同会话已注入过的 `memory_id` 不再重复注入（**默认关**，见下方前提说明） | 改 `true` → 打开去重（须同时接 `retained_context_ids`） |
+| `recall.dedupe_requires_context` | **`true`** | 去重前提：只有拿到 `retained_context_ids` 才去重，拿不到**一条不删** | 设 `false` = 旧全量去重，**仅对照实验** |
+| `recall.require_status_header` | `true` | 全查必须与状态头同批启用；非法组合强制回退并告警 | **不建议单独关** |
+| `recall.features.wide_read_fallback` | `false` | 实验台：检索不可靠时宽读兜底（3000 字预算） | 默认即关 |
+
+写进 profile patch 的样子（只写要改的键，其余走默认）：
+
+```yaml
+- id: libmem
+  config:
+    recall:
+      always_query: false            # ← 这一条 = 整体回滚到 1.3.x 行为
+      wide_budget_per_session: 2
+      # dedupe_injected: true        # 默认 false；开之前必须先接 retained_context_ids（见 1.4.3）
+```
+
+> ⚠️ **注入去重的前提修正（2026-11-30）**：
+> **旧口径（缺前提，结论错误）** —— 240 题同卷：A（1.3 式 top-15）**53.76%** vs
+> B（1.4 真管线 + 旧「注入过就删」）**48.01%**，Δ −5.75pp，CI [−11.99, −0.42]。
+> 原因是去重删了 1213 条、材料 2267→1423 字，而离线题只看到本题材料、看不到上一轮注入的上下文。
+> 「注入过」≠「内容还在上下文里」，所以这不是去重本身的负结果。
+> **补前提后重测（正确口径）** —— 只有 `id ∈ retained_context_ids` 才跳过：同卷 60 题 A **53.86%**
+> vs 去重+上下文 **57.34%**，**Δ +3.48pp，CI [−1.82, +8.16]（含 0，中性）**，加权 240 题 **54.63**。
+> **结论**：`dedupe_injected` 默认 `false`（保守）；接线层传 `retained_context_ids` 后才可打开，
+> **拿不准就传 `null` / 不传 = 一条都不去重**（安全方向）。
+>
+> ⚠️ 行为提示：`always_query=true` 时，`recall.mode` 的 `strict` / `smart` / `eager` 三档
+> **不再影响是否自动检索**（全查对所有输入生效），只剩 `off` 与硬边界（斜杠命令、
+> 「不要查记忆」）生效。字段保留只为兼容旧配置。
+
+### 1.4.2 三段式交付怎么走
+
+| 输入类型 | 判定 | 交付 |
+|---|---|---|
+| 显式回忆 | E 词表命中（「帮我回忆 / 查一下记录 / 上次那个方案」） | 宽读整段会话（不截断；受每会话 2 次预算封顶） |
+| 其余所有输入 | 问句 / 陈述 / 闲聊 / 空文本 | top-15 检索注入 |
+| 硬边界 | `enabled=false` / `mode=off` / 斜杠命令 / 明说「不要查记忆」 | 不查 |
+
+宽读预算用尽后：默认静默降级为 top-15（材料照给，**不能比只查差**）；
+`wide_budget_exhausted_action: ask_user` 则注入「是否允许」提示，让模型先问用户再宽读。
+
+### 1.4.3 去重接线：`retained_context_ids`（要开去重就必读）
+
+去重只在「上一轮注入的内容**仍在上下文里**」时才允许跳过。**这是运行期数据，不是配置项**，
+每轮由注入层交给自动回忆：
+
+```js
+// 方式一：调用 note() 时传第三参（推荐）
+await gate.note(session, event, { retained_context_ids: ['记忆id1', '记忆id2'] })
+
+// 方式二：挂在 session 上（回放/实验也可写进配置 settings.retained_context_ids）
+session.retained_context_ids = ['记忆id1', '记忆id2']
+```
+
+三条分支（`dedupe_injected=true` 时）：
+
+| 拿到 `retained_context_ids`？ | 行为 | shadow 计数 |
+|---|---|---|
+| **拿到**（数组 / Set，含空集） | 只跳到 `id ∈ 集合` 的条目，集合外照常注入 | `dedupe_dropped` |
+| **没拿到** + `dedupe_requires_context=true`（默认） | **一条都不删**，只记「本来会删」的条数 | `dedupe_skipped_no_context` |
+| **没拿到** + `dedupe_requires_context=false` | 旧行为：按「本会话已注入」全量去重 | `dedupe_dropped` |
+
+> 拿不准传什么就传 `null` 或不传 —— 安全方向是**多给材料**，不是省 token。
+> `dedupe_injected=false`（默认）是总开关：关着时上面的前提根本不会被检查。
+
+### 1.4.4 回滚方法
+
+1. **行为回滚（推荐，一条配置）**：`recall.always_query: false` —— 恢复旧三段式
+   （E 宽读 / Q 检索 / C 不查），注入文本与 1.3 逐字一致，可直接做 A/B。
+2. **去宽读但保留全查**：`recall.delivery.explicit_wide: false`。
+3. **去重相关**：默认本来就不去重（`dedupe_injected=false`）；若已打开，改回 `false` 即完全关闭。
+   只想停前提校验做对照：`recall.dedupe_requires_context: false`（**仅实验**，不要上生产）。
+4. **关掉实验台**：`recall.features.wide_read_fallback: false`（默认已关）。
+5. **代码回滚**：从备份目录 `backups/v14-release-<时间戳>/` 把 `lib/` 拷回，
+   或 `git revert <1.4.0 提交>`（备份与提交 hash 见发布记录）。
+6. **彻底不用插件**：插件管理页停用即可，不影响 Python 内核与已有数据。
+
+### 1.4.5 脱敏与发布范围
+
+- 发布树**不含** `v2/data/`（全部记忆）、`*.db`、`*.jsonl`、`*.zst`、日志、`private.yaml`；
+  `.gitignore` 已补 `__pycache__/`、`*.pyc`。
+- 发布前对候选文件做过密钥扫描（`sk-*` / `ghp_*` / `AKIA*` / 私钥 / Bearer 等），
+  唯一命中是 `v2/config.yaml` 里**已脱敏的占位串** `sk-xxx-ROTATE_ME_IMMEDIATELY`（非真实凭据）。
+
+---
+
 ## 1. 它替掉了什么
 
 | 之前 | 现在 |
@@ -144,15 +263,30 @@ dsh-libmem/
 │   ├── index.js      插件入口：name / inject / Config / apply（先读写侧，再后台起服务，再注册工具）
 │   ├── config.js     配置 schema（schemastery）+ 默认值
 │   ├── service.js    服务托管：起 / 探活 / 退避重启 / 停 / 状态落盘 / 日志尾部回读
-│   ├── client.js     HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
-│   ├── tools.js      15 个工具的定义（薄壳，全部转发给 Python 侧同名工具）
+│   ├── client.js     浏览器界面入口（五页二级界面：总览 / 检索 / 馆藏 / 运行 / 设置）
+│   ├── http.js       HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
+│   ├── tools.js      工具面定义（22 个，全部转发给 Python 侧同名工具）
+│   ├── panel.js      浮动胶囊注入 + `/libmem/*` 同源接口（status / facets / search / action）
+│   ├── models.js     本地模型控制（卸载 / 需要时自动拉起）
 │   └── write/        B1 写入侧（dsh-cold-memory-watcher 的副本，见该目录 README.md）
 ├── bin/verify-libmem.mjs   自检（副本比对 + schema 编译 + 端到端调用 + 卸载）
 ├── node_modules/@deepseek-ai/{schemastery,dsh-tools}   junction 到 profile 的共享 node_modules
+├── v2/               ★ Python 记忆内核 + 全部数据（`projectRoot` 指向它，见下方说明）
 ├── status.json       服务状态心跳（运行时生成）
 ├── watch-status.json 写入侧状态心跳（运行时生成）
 └── libmem-bridge.log 服务日志（stdout + stderr 都进这里）
 ```
+
+> **`v2/` 是什么（别被名字误导）**：它不是「插件的第二版」，而是**内层 Python 记忆内核**
+> （B1~B8 / C1~C3，78 个 .py）加**全部数据**（`v2/data/`：冷库、温层、索引、知识库），
+> 也就是 profile 里 `projectRoot` 指向的那个目录 —— 整个插件就是跑在它上面的。
+> 外层 `lib/` 是 JS 插件壳，内层 `v2/` 是 Python 内核，两层版本线相互独立：
+> 插件版本看 `package.json`（1.3.0），内核版本是 `V1.3.4`。
+> 2026-10-13 起整个「书房 OS v2」被搬进插件目录，`v2` 这个名字是那时带进来的。
+>
+> **不建议改这个目录名**：`header.db` 里 595 条 `memories.content_path` 和 158 条
+> `kb_docs.path` 存的是**绝对路径**（含 `\dsh-libmem\v2\`），改名会让 L3 原文读取和
+> 知识库文档读取全部失效，必须同步 UPDATE 数据库前缀并重建知识库索引才算完成。
 
 Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`）：
 
@@ -299,6 +433,7 @@ Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`
 | `libmem_audit_recent` | `audit_recent` | 读 |
 | `libmem_audit_verify` | `audit_verify` | 读 |
 | `libmem_status` | —（本地） | 读（插件自检） |
+| `libmem_library` | `library` | 读（**馆藏统一入口**：search 查记忆+知识库并标来源 / browse 按分类·年月·主题词浏览 / facets 标目分布） |
 
 返回值统一是**字符串**：输出会按 `output.schema` 做校验，字符串是唯一不会因为后端
 把 dict 换成 list 就炸的类型；旧 MCP 路径给模型的本来也是 JSON 文本，模型看到的东西没变。
@@ -326,6 +461,31 @@ python D:\Deepseek Harness\scratch\_verify_threshold_fallback.py
 2. 服务没起来 → `libmem-bridge.log` 尾部（插件会把尾部**贴进**启动失败的报错里）
 3. 服务在但搜不到 → `libmem_stats` 看 `sqlite_total`；新记忆要等温提炼，检查 `bridgePoller`
 4. 写入侧没记 → `watch-status.json` 的 `rootSource` / `projectRoot`；`unresolved` 就是根没解析出来
+
+### 6.1 备份 / 导出 / 导入（2026-10-24 新增）
+
+```powershell
+# 全量备份（冷库 + 温层 + header.db 一致性快照 + 配置脱敏 → 一个 zip，带 MANIFEST 校验和）
+python dsh-libmem\bin\libmem-backup.py
+python dsh-libmem\bin\libmem-backup.py --check D:\Deepseek Harness\backups\libmem-backup-xxx.zip
+
+# 导出（只读，不动库）
+python dsh-libmem\bin\libmem-export.py --format md    --out exports\            # 人读，按日期分文件
+python dsh-libmem\bin\libmem-export.py --format jsonl --out exports\all.jsonl   # 机器用，行式
+python dsh-libmem\bin\libmem-export.py --format md --days 30 --layer warm,hot --with-raw
+
+# 导入（默认 dry-run；按 user+assistant 全库去重，重复跑同一批不会产生重复条目）
+python dsh-libmem\bin\libmem-import.py --file export.json            # 先看统计
+python dsh-libmem\bin\libmem-import.py --file export.json --apply --extract
+
+# 重复体检（只读）：摘要完全相同 / 近似（bigram Jaccard）
+python dsh-libmem\bin\dedupe-report.py --threshold 0.9
+```
+
+**交付层近似去重**（2026-10-24）：`retrieval.dedupe_near: true` + `dedupe_threshold: 0.9`。
+同一批交付里，摘要相似度 ≥ 阈值的只留排在前面的那条 —— **不删库、不降权**，只是这次不占名额。
+实测：库内 854 条里有 7 组近似重复（14 条，阈值 0.9；放宽到 0.8 是 12 组 24 条）；
+检索"记忆插件 架构 整合 方案"时，原本 top-6 里两条一模一样的摘要被压成一条，名额让给下一个候选。
 
 ---
 
@@ -613,12 +773,12 @@ deepseek-flash 之后比例没动，阈值就跟着放大到 65 万。（中途�
 
 ---
 
-## 版本
+## 9. 计划与文档（2026-10-24）
 
-| 版本 | 内容 |
+| 文档 | 内容 |
 |---|---|
-| **V1.1.1** | 许可证改为 **MIT**（源码可见、可商用） |
-| **V1.1** | 加「近期加成」：`memories.last_hit_epoch` + 排序里 `+recent_bonus`（默认 0.05 / 30 天）。实测 hit@5 0.778 → 0.806、MRR 0.372 → 0.453（逐条 17 好 / 6 坏，p = 0.027）。关掉只需 `retrieval.recent_bonus: 0` |
-| V1.0 | 脱敏基线：当前线上插件（插件壳 + v2 内核），剔除全部记忆数据与运行时状态 |
+| [docs/ROADMAP-工作计划.md](docs/ROADMAP-工作计划.md) | **长期计划**：终极目标、已完成里程碑、候选池、阶段路线、纪律与决策记录 |
+| [docs/馆藏分类工作表格.md](docs/馆藏分类工作表格.md) | 给新装用户的分类维护表（也可 `libmem_library action=guide` 直接取） |
 
-细节见 [CHANGELOG.md](CHANGELOG.md)。许可证见 [LICENSE](LICENSE)（MIT）。
+**当前定位**：Libmem = 「AI 馆藏 / 个人信息库」，记忆是馆藏的一种来源。
+短期下一步：文档采集器（让知识库不再为空）→ 面板补月份/主题词入口 → 定时备份。

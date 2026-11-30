@@ -1,0 +1,150 @@
+/* ==========================================================================
+   [S1] tokens.css — 设计令牌 / 全局基线
+   --------------------------------------------------------------------------
+   实现笔记（跨技术栈复用时看这里）：
+   · 所有颜色、圆角、阴影、侧栏宽度、字体都集中在 :root 变量里；组件 CSS
+     只允许写 var(--x)，不允许出现第二处色值。换栈时把这张表翻译成主题对象。
+   · 浅色主题不是另写一套样式，而是 [data-theme="light"] 覆盖同一批变量名，
+     切主题只改 <html> 上的一个属性。任意 UI 框架用「主题对象 + 根级 Provider」
+     可等价实现。
+   · --accent-rgb 是三元组数字（不是颜色值），供 rgba(var(--accent-rgb), .12)
+     这类半透明派生使用；移植时注意保留这一层。
+   · font-variant-numeric: tabular-nums 让大数字不跳动；等宽字体用于版本号、
+     路径、毫秒数、接口名等「机器味」文本。
+   · 末尾是零业务含义的全局基线：盒模型、滚动条、工具类 (.u-*)、减少动效。
+   ========================================================================== */
+
+:root {
+  /* 深色（默认，贴合宿主 DeepSeek Harness 桌面端） */
+  --bg: #0d1116;
+  --rail: #11161c;
+  --stage: #0f141a;
+  --surface: #161c23;
+  --surface-2: #1b222b;
+  --surface-3: #222b35;
+  --surface-hover: #202933;
+
+  --line: rgba(255, 255, 255, .075);
+  --line-strong: rgba(255, 255, 255, .15);
+
+  --text: #e9eef4;
+  --text-2: #9ba7b4;
+  --text-3: #6d7a88;
+
+  --accent: #63d6bd;
+  --accent-rgb: 99, 214, 189;
+  --accent-soft: rgba(99, 214, 189, .12);
+  --accent-line: rgba(99, 214, 189, .38);
+  --accent-ink: #0b1b18;
+
+  --blue: #84a9ff;
+  --blue-rgb: 132, 169, 255;
+  --amber: #e7b87b;
+  --amber-rgb: 231, 184, 123;
+  --red: #f28185;
+  --red-rgb: 242, 129, 133;
+  --ok: #5fd39c;
+  --ok-rgb: 95, 211, 156;
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, .22);
+  --shadow: 0 14px 40px rgba(0, 0, 0, .34);
+  --glow: 0 0 0 1px rgba(var(--accent-rgb), .06), 0 10px 34px rgba(0, 0, 0, .24);
+
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-pill: 999px;
+
+  --rail-w: 224px;
+  --subnav-w: 198px;
+
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --mono: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", monospace;
+}
+
+[data-theme="light"] {
+  --bg: #eef1f5;
+  --rail: #e7ebf0;
+  --stage: #f5f7fa;
+  --surface: #ffffff;
+  --surface-2: #f6f8fa;
+  --surface-3: #edf1f5;
+  --surface-hover: #eef3f6;
+
+  --line: rgba(20, 32, 48, .09);
+  --line-strong: rgba(20, 32, 48, .17);
+
+  --text: #1a2531;
+  --text-2: #5b6878;
+  --text-3: #8693a2;
+
+  --accent: #0e8c78;
+  --accent-rgb: 14, 140, 120;
+  --accent-soft: rgba(14, 140, 120, .09);
+  --accent-line: rgba(14, 140, 120, .32);
+  --accent-ink: #ffffff;
+
+  --blue: #3b67d8;
+  --blue-rgb: 59, 103, 216;
+  --amber: #b67b22;
+  --amber-rgb: 182, 123, 34;
+  --red: #cf4f55;
+  --red-rgb: 207, 79, 85;
+  --ok: #17875c;
+  --ok-rgb: 23, 135, 92;
+
+  --shadow-sm: 0 2px 10px rgba(24, 40, 60, .07);
+  --shadow: 0 16px 40px rgba(24, 40, 60, .13);
+  --glow: 0 0 0 1px rgba(var(--accent-rgb), .05), 0 10px 30px rgba(24, 40, 60, .08);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.6 var(--font);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+svg { display: block; }
+/* 图标精灵统一继承线条样式（symbol 内部元素不自带 fill / stroke） */
+svg use {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+::selection { background: rgba(var(--accent-rgb), .28); }
+
+/* 细滚动条 */
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-track { background: transparent; }
+
+.u-mono { font-family: var(--mono); }
+.u-dim { color: var(--text-2); }
+.u-faint { color: var(--text-3); }
+.u-nums { font-variant-numeric: tabular-nums; }
+.u-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}

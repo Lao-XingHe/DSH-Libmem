@@ -1,4 +1,4 @@
-"""C2 记忆服务入口（V2）。
+﻿"""C2 记忆服务入口（V2）。
 
 三层架构：
   1. FastAPI REST（V1 兼容）— 承接旧 Electron 前端
@@ -86,7 +86,7 @@ def create_mcp_server():
 
     # ---------- 记忆工具（B4 新管道）----------
     @mcp.tool()
-    def memory_search(query: str, top_k: int = 5, depth: str = "L1") -> dict:
+    def memory_search(query: str, top_k: int = 20, depth: str = "L1") -> dict:
         """昔涟记忆检索（V2 · B4 双阶段门控）。
 
         Phase1 SQLite WHERE 过滤 → Phase2 bge-m3 余弦 + heat/count 精排 → 预算裁剪。
@@ -108,7 +108,7 @@ def create_mcp_server():
         return libmem_tools.memory_search(query, top_k=top_k, depth=depth)
 
     @mcp.tool()
-    def memory_search_simple(query: str, top_k: int = 5) -> list:
+    def memory_search_simple(query: str, top_k: int = 20) -> list:
         """简易检索（不带 MAP 协议信封，直接返回摘要列表）。
 
         适合 dsh 主 Agent 直接消费的极简场景。

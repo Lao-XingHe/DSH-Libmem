@@ -1,0 +1,100 @@
+/* ==========================================================================
+   [S4] views.css — 五个二级页面的专属布局
+   --------------------------------------------------------------------------
+   只放「某一页才有」的 spacing / 列宽，通用积木一律复用 S3。
+   五个 .pane 同处 DOM，靠 hidden 属性切换；因为 .pane 自带 display，
+   必须显式写 .pane[hidden]{display:none!important} 才能压住，否则五页会叠在一起。
+   换栈时等价写法是条件渲染（只挂载当前页），无需保留 hidden 这套。
+   ========================================================================== */
+
+.pane[hidden] { display: none !important; }
+
+/* S4.1 总览 */
+.ov-hero { margin-bottom: 14px; }
+.ov-funnel .card-head { margin-bottom: 12px; }
+.ov-split { align-items: start; }
+
+.mini-legend {
+  display: flex; align-items: center; gap: 14px;
+  color: var(--text-3); font-size: 11px; margin-top: 10px;
+}
+.mini-legend span { display: inline-flex; align-items: center; gap: 5px; }
+
+/* 检索 */
+.search-hero {
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background:
+    radial-gradient(560px 180px at 15% -40%, rgba(var(--accent-rgb), .10), transparent 70%),
+    var(--surface);
+}
+.search-hero .s-title { font-size: 14px; font-weight: 620; margin-bottom: 4px; }
+.search-hero .s-sub { color: var(--text-3); font-size: 12px; margin-bottom: 15px; }
+.result-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin: 20px 0 10px; font-size: 12px; color: var(--text-2);
+}
+.result-head .r-count b { color: var(--accent); font-weight: 650; }
+
+/* 馆藏 */
+.catalog-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, .82fr) minmax(0, 1.4fr);
+  gap: 14px;
+  align-items: start;
+}
+.cat-list { display: grid; gap: 2px; }
+.sub-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+.sub-chips button {
+  padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface-2); color: var(--text-2); font-size: 11.5px;
+}
+.sub-chips button:hover { border-color: var(--accent-line); color: var(--accent); }
+.sub-chips button.is-active {
+  border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent);
+}
+.health-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.health-item {
+  padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--surface-2);
+}
+.health-item .h-k { color: var(--text-3); font-size: 11px; }
+.health-item .h-v { margin-top: 5px; font-size: 14px; font-weight: 620; }
+.health-item .h-v.ok { color: var(--ok); }
+.health-item .h-v.warn { color: var(--amber); }
+
+/* 运行 */
+.runtime-grid { align-items: start; }
+.metric-line {
+  display: grid; grid-template-columns: 84px minmax(0, 1fr) 96px;
+  align-items: center; gap: 12px;
+  padding: 9px 0; border-top: 1px solid var(--line);
+}
+.metric-line:first-child { border-top: 0; }
+.metric-line .m-name { color: var(--text-2); font-size: 12.3px; }
+.metric-line .m-val { text-align: right; font-size: 12px; color: var(--text-2); font-family: var(--mono); }
+.metric-line .m-val.ok { color: var(--ok); }
+.metric-line .m-val.off { color: var(--text-3); }
+
+.stat-strip {
+  display: grid; grid-template-columns: repeat(4, 1fr);
+  gap: 1px; border: 1px solid var(--line); border-radius: 10px;
+  overflow: hidden; background: var(--line);
+}
+.stat-strip > div { background: var(--surface-2); padding: 11px 12px; }
+.stat-strip .s-k { color: var(--text-3); font-size: 11px; }
+.stat-strip .s-v { margin-top: 4px; font-size: 17px; font-weight: 620; }
+
+/* 设置 */
+.settings-grid { align-items: start; }
+
+@media (max-width: 1080px) {
+  .catalog-grid, .settings-grid, .runtime-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 780px) {
+  .stat-strip { grid-template-columns: repeat(2, 1fr); }
+  .health-grid { grid-template-columns: 1fr; }
+  .metric-line { grid-template-columns: 74px minmax(0, 1fr) 82px; }
+}
