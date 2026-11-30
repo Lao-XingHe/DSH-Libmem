@@ -1,4 +1,4 @@
-"""LibMem 工具实现的**单一真源**。
+﻿"""LibMem 工具实现的**单一真源**。
 
 为什么要有这个文件
 ------------------
@@ -36,7 +36,7 @@ for _p in (_V2, _SERVICES):
         sys.path.insert(0, _p)
 
 #: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；改名时只改这一处。
-SERVICE_VERSION = "LibMem/1.3.1-preview（书房 OS 内核）"
+SERVICE_VERSION = "LibMem/1.4.0（书房 OS 内核）"
 
 
 # ---------------------------------------------------------------------------
