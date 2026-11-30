@@ -1,13 +1,18 @@
 # dsh-libmem
 
+> ⚖️ **改任何东西之前先读 [CHARTER.md](./CHARTER.md)（项目定位）。**
+> 我们做的是**「AI 信息管理」**，不是「AI 图书馆」；
+> 图书馆情报学是借来的**方法**，不是**产品定义**。
+
 **一句话**：基于图书馆系统 LIS 做的长期记忆系统插件：自动回忆、语义检索、对话落盘。
 
-> **当前版本 v1.1.0（2026-11-01）** —— 从「只会按相似度捞 top-k」扩到「能聚合、能追谱系、能出著录」
-> 的馆藏系统。六大能力（L1~L6）全部带开关、可回滚；默认路径**没有变**，详细变更见
-> [CHANGELOG.md](./CHANGELOG.md)。
+> **当前版本 v1.4.0（2026-11-30）** —— 检索**默认全查**：任何输入都先检索，
+> 分类只决定交付形态（显式回忆给整段原文 / 其余给 top-15），并同批上线宽读预算、
+> 注入去重、状态头绑定三道护栏。开关、回滚与对比见下一节「1.4 更新了什么」，
+> 完整变更见 [CHANGELOG.md](./CHANGELOG.md)。
 >
-> 一句话判据：**1.1 不是 2.0** —— 检索内核一行没动（想改它的 L5 被实测证伪），
-> 变的是围绕它的**四种操作**和**一层知识组织**。
+> 一句话判据：**1.4 不是 2.0** —— 检索内核（召回/重排/阈值）没有重做，变的是
+> **「什么时候查、查完怎么交付、交付几次」**这一层。
 
 **为什么是 LIS**：整套东西按图书馆学的分工搭 —— 编目（记忆条目 + 表头字段）、检索（四路召回 + 重排）、
 参考咨询（拒答与反问话术）、剔旧与热度（衰减）；对应到代码就是 B1 冷库 → B2 提炼 → B3 表头引擎 →
@@ -128,6 +133,74 @@ B3/B4 检索（本插件 → HTTP → Python 内核）
 
 ---
 
+## 1.4 更新了什么（2026-11-30）
+
+**一句话**：以前是插件先判「这句话该不该查」，现在**默认每条都先查**（旧闸门被实测证伪）；
+分类只决定**怎么交付** —— 显式回忆给整段原文，其余给 top-15；同时加了三道护栏：
+宽读预算封顶、注入去重、状态头绑定。
+
+**九条验收 9/9、单测 52/52**（实验台 `scratch/v1.4-test/lab-tier/`，全程 mock：不连生产服务、不启停生产桥）。
+
+### 1.4.1 开关表
+
+| 配置键 | 默认 | 作用 | 怎么关 / 回退 |
+|---|---|---|---|
+| `recall.always_query` | `true` | 任何输入都先检索；分类只定交付形态 | 改 `false` → **完全回到 1.3.x 旧三段式** |
+| `recall.delivery.explicit_wide` | `true` | 显式回忆（「帮我回忆 / 查一下记录」）宽读整段会话 | 改 `false` → 退化为 top-15 |
+| `recall.delivery.question_check` | `true` | 问句档检索 | 改 `false` → 仅问句档不查（联调用） |
+| `recall.delivery.wide_max_chars` | `120000` | 传给 `memory_wide_read` 的 `max_chars` | 调小即截断 |
+| `recall.delivery.wide_hard_cap` | `0` | `0` = 不截断；`>0` 按时间倒序保留最近 N 字 | 设成 `>0` 才生效 |
+| `recall.wide_budget_per_session` | `2` | 每会话宽读次数封顶 | `0` = 一律不宽读；调大放宽 |
+| `recall.wide_budget_exhausted_action` | `fallback_top15` | 预算用尽后：静默降级 top-15 / `ask_user` 先问用户 | 二选一 |
+| `recall.dedupe_injected` | `true` | 同会话已注入过的 `memory_id` 不再重复注入 | 改 `false` → 恢复重复注入 |
+| `recall.require_status_header` | `true` | 全查必须与状态头同批启用；非法组合强制回退并告警 | **不建议单独关** |
+| `recall.features.wide_read_fallback` | `false` | 实验台：检索不可靠时宽读兜底（3000 字预算） | 默认即关 |
+
+写进 profile patch 的样子（只写要改的键，其余走默认）：
+
+```yaml
+- id: libmem
+  config:
+    recall:
+      always_query: false            # ← 这一条 = 整体回滚到 1.3.x 行为
+      wide_budget_per_session: 2
+      dedupe_injected: true
+```
+
+> ⚠️ 行为提示：`always_query=true` 时，`recall.mode` 的 `strict` / `smart` / `eager` 三档
+> **不再影响是否自动检索**（全查对所有输入生效），只剩 `off` 与硬边界（斜杠命令、
+> 「不要查记忆」）生效。字段保留只为兼容旧配置。
+
+### 1.4.2 三段式交付怎么走
+
+| 输入类型 | 判定 | 交付 |
+|---|---|---|
+| 显式回忆 | E 词表命中（「帮我回忆 / 查一下记录 / 上次那个方案」） | 宽读整段会话（不截断；受每会话 2 次预算封顶） |
+| 其余所有输入 | 问句 / 陈述 / 闲聊 / 空文本 | top-15 检索注入 |
+| 硬边界 | `enabled=false` / `mode=off` / 斜杠命令 / 明说「不要查记忆」 | 不查 |
+
+宽读预算用尽后：默认静默降级为 top-15（材料照给，**不能比只查差**）；
+`wide_budget_exhausted_action: ask_user` 则注入「是否允许」提示，让模型先问用户再宽读。
+
+### 1.4.3 回滚方法
+
+1. **行为回滚（推荐，一条配置）**：`recall.always_query: false` —— 恢复旧三段式
+   （E 宽读 / Q 检索 / C 不查），注入文本与 1.3 逐字一致，可直接做 A/B。
+2. **去宽读但保留全查**：`recall.delivery.explicit_wide: false`。
+3. **关掉实验台**：`recall.features.wide_read_fallback: false`（默认已关）。
+4. **代码回滚**：从备份目录 `backups/v14-release-<时间戳>/` 把 `lib/` 拷回，
+   或 `git revert <1.4.0 提交>`（备份与提交 hash 见发布记录）。
+5. **彻底不用插件**：插件管理页停用即可，不影响 Python 内核与已有数据。
+
+### 1.4.4 脱敏与发布范围
+
+- 发布树**不含** `v2/data/`（全部记忆）、`*.db`、`*.jsonl`、`*.zst`、日志、`private.yaml`；
+  `.gitignore` 已补 `__pycache__/`、`*.pyc`。
+- 发布前对候选文件做过密钥扫描（`sk-*` / `ghp_*` / `AKIA*` / 私钥 / Bearer 等），
+  唯一命中是 `v2/config.yaml` 里**已脱敏的占位串** `sk-xxx-ROTATE_ME_IMMEDIATELY`（非真实凭据）。
+
+---
+
 ## 1. 它替掉了什么
 
 | 之前 | 现在 |
@@ -151,15 +224,30 @@ dsh-libmem/
 │   ├── index.js      插件入口：name / inject / Config / apply（先读写侧，再后台起服务，再注册工具）
 │   ├── config.js     配置 schema（schemastery）+ 默认值
 │   ├── service.js    服务托管：起 / 探活 / 退避重启 / 停 / 状态落盘 / 日志尾部回读
-│   ├── client.js     HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
-│   ├── tools.js      15 个工具的定义（薄壳，全部转发给 Python 侧同名工具）
+│   ├── client.js     浏览器界面入口（五页二级界面：总览 / 检索 / 馆藏 / 运行 / 设置）
+│   ├── http.js       HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
+│   ├── tools.js      工具面定义（22 个，全部转发给 Python 侧同名工具）
+│   ├── panel.js      浮动胶囊注入 + `/libmem/*` 同源接口（status / facets / search / action）
+│   ├── models.js     本地模型控制（卸载 / 需要时自动拉起）
 │   └── write/        B1 写入侧（dsh-cold-memory-watcher 的副本，见该目录 README.md）
 ├── bin/verify-libmem.mjs   自检（副本比对 + schema 编译 + 端到端调用 + 卸载）
 ├── node_modules/@deepseek-ai/{schemastery,dsh-tools}   junction 到 profile 的共享 node_modules
+├── v2/               ★ Python 记忆内核 + 全部数据（`projectRoot` 指向它，见下方说明）
 ├── status.json       服务状态心跳（运行时生成）
 ├── watch-status.json 写入侧状态心跳（运行时生成）
 └── libmem-bridge.log 服务日志（stdout + stderr 都进这里）
 ```
+
+> **`v2/` 是什么（别被名字误导）**：它不是「插件的第二版」，而是**内层 Python 记忆内核**
+> （B1~B8 / C1~C3，78 个 .py）加**全部数据**（`v2/data/`：冷库、温层、索引、知识库），
+> 也就是 profile 里 `projectRoot` 指向的那个目录 —— 整个插件就是跑在它上面的。
+> 外层 `lib/` 是 JS 插件壳，内层 `v2/` 是 Python 内核，两层版本线相互独立：
+> 插件版本看 `package.json`（1.3.0），内核版本是 `V1.3.4`。
+> 2026-10-13 起整个「书房 OS v2」被搬进插件目录，`v2` 这个名字是那时带进来的。
+>
+> **不建议改这个目录名**：`header.db` 里 595 条 `memories.content_path` 和 158 条
+> `kb_docs.path` 存的是**绝对路径**（含 `\dsh-libmem\v2\`），改名会让 L3 原文读取和
+> 知识库文档读取全部失效，必须同步 UPDATE 数据库前缀并重建知识库索引才算完成。
 
 Python 侧只新增两个文件（都在 `dsh-libmem/v2/services/C2_mcp_server/`）：
 

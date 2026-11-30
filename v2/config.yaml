@@ -37,7 +37,10 @@ llm:
     enable_thinking: false
     max_history_messages: 50
     max_retries: 2
-    model: Qwen3.5-4B-Q4_K_M
+    # ★ 2026-11-06：4B -> 9B。实测同价（676 vs 658 token），但 9B 能写出规则原话，
+    # 4B 只会输出「<话题结束；部分>」这类畸形标签（同一提示词）。代价：每轮慢 2.5 倍（后台，不感知）。
+    # 回滚：把下一行改回 Qwen3.5-4B-Q4_K_M。
+    model: Qwen3.5-9B-Q4_K_M
     model_path: ''
     n_ctx: 4096
     n_gpu_layers: -1
@@ -317,3 +320,16 @@ b6_map_protocol:
   #   disabled           = 同上（语义上表示这条兜底路径关掉）
   # 不接云端的原因与取舍见 services/B6_map_protocol/protocol.py: _degrade_response
   flash_routing: local_degrade
+
+
+# ==== 1.3.1-preview 新增：交付分诊开关 ====
+# 关掉某项 = 行为回到 1.3.0。也可以用环境变量 LIBMEM_DISABLE=cross_card,triage 立刻止血。
+features:
+  # 跨卡题补检：保底结果不丢，按子问题各补几条（最多 +4），合并去重。
+  # 实测（30 题一周考卷）：跨卡题核心覆盖 86.7% -> 90.0%，token +16%。
+  cross_card: true
+  # 规则分诊：给结果附 triage 字段（题型/是否跨卡），只作提示、不改排序。
+  triage: true
+  # 判否提示：材料与问题用词对不上时，附一行「可能没有这条记录」的提示。
+  # 阈值 0.20（实测正常题 3% 误报）；要调阈值用环境变量 LIBMEM_NOANSWER_COV。
+  no_answer_hint: true

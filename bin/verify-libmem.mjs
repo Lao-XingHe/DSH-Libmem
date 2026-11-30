@@ -271,20 +271,31 @@ async function main () {
     '写入侧 projectRoot 兜底生效（没被空串覆盖）', mountLine.trim())
   check(writeStatus?.pairsWritten === 0, '写入侧未产生任何落盘（验证期零副作用）')
 
+  // 工具名单不再写死：直接从 TOOL_SPECS 推。
+  // （写死过一次 —— 后来加 library / export / collocate / citations / state / catalog，
+  //   这里就成了"永远失败的断言"，等于把自检关掉了。2026-11-09 修。）
+  const toolsMod = await import(pathToFileURL(path.join(PACKAGE, 'lib', 'tools.js')).href)
   const expectedNames = [
-    'libmem_search', 'libmem_search_simple', 'libmem_drilldown', 'libmem_feedback',
-    'libmem_write', 'libmem_extract', 'libmem_stats',
-    // ★ 2026-10-12：按时间列清单（"这几天我干了什么"）—— 见 tools.js 里 recent 的说明
-    'libmem_recent',
-    // ★ 2026-10-12（P2）：整链体检 —— 冷库/温层/索引三层对账，只读
-    'libmem_chain',
-    'libmem_knowledge_search', 'libmem_knowledge_reindex', 'libmem_knowledge_stats',
-    'libmem_knowledge_read', 'libmem_audit_recent', 'libmem_audit_verify', 'libmem_status',
+    ...toolsMod.TOOL_SPECS.map((s) => `libmem_${s.suffix}`),
+    'libmem_status',
   ].sort()
   const actual = [...tools.keys()].sort()
   check(actual.length === expectedNames.length, `注册了 ${actual.length} 个工具（期望 ${expectedNames.length}）`,
     actual.filter((n) => !expectedNames.includes(n)).join(','))
   check(JSON.stringify(actual) === JSON.stringify(expectedNames), '工具名单逐个吻合')
+
+  // ★ 2026-11-09（工具面板 A 档）：config.tools.{only,deny} 的纯函数先单测，不依赖 ctx。
+  const allSpecs = toolsMod.resolveToolSpecs({ prefix: 'libmem' })
+  check(allSpecs.specs.length === toolsMod.TOOL_SPECS.length && allSpecs.withStatus,
+    `默认不裁剪（${allSpecs.specs.length + (allSpecs.withStatus ? 1 : 0)} 个工具）`)
+  const subset = toolsMod.resolveToolSpecs({ deny: ['catalog', 'libmem_collocate'], prefix: 'libmem' })
+  check(subset.specs.length === toolsMod.TOOL_SPECS.length - 2 &&
+    !subset.specs.some((s) => s.suffix === 'catalog') &&
+    !subset.specs.some((s) => s.suffix === 'collocate'),
+  'config.tools.deny 生效（后缀与全名都认）')
+  const onlyMode = toolsMod.resolveToolSpecs({ only: ['search'], prefix: 'libmem' })
+  check(onlyMode.specs.length === 1 && onlyMode.specs[0].suffix === 'search' && !onlyMode.withStatus,
+    'config.tools.only 生效（status 不在 only 里就不注册）')
 
   for (const def of tools.values()) {
     if (def.parameters?.type !== 'object') { check(false, `${def.name} 入参 schema 根不是 object`); continue }
@@ -582,7 +593,14 @@ async function main () {
   check(table2.length === 1, '宿主重复收集不会推第二条（去重）')
 
   const paths = [...routes.keys()].sort()
-  check(paths.length === 4, `注册了 4 条面板路由`, paths.join(' | '))
+  // ★ 2026-11-05：路由不是固定 4 条了（二级页面要 facets）。断言"必需的那几条都在"，
+  //   而不是钉死条数 —— 否则每加一条接口都要改自检。
+  const requiredRoutes = [
+    'exact /libmem/action', 'exact /libmem/panel.js',
+    'exact /libmem/search', 'exact /libmem/status',
+  ]
+  check(requiredRoutes.every((p) => routes.has(p)),
+    `注册了必需的面板路由（共 ${paths.length} 条）`, paths.join(' | '))
 
   const statusRoute = routes.get('exact /libmem/status')
   const r1 = fakeRes()
@@ -612,6 +630,15 @@ async function main () {
   let panelSearch = {}
   try { panelSearch = JSON.parse(r4.body) } catch {}
   check(r4.statusCode === 200 && !panelSearch.error, 'GET /libmem/search 可用', `${(panelSearch.items ?? []).length} 条`)
+
+  // 馆藏分布（五页界面的「馆藏」页依赖它）
+  const r4b = fakeRes()
+  await routes.get('exact /libmem/facets').handler(fakeReq({ url: '/libmem/facets' }), r4b)
+  let panelFacets = {}
+  try { panelFacets = JSON.parse(r4b.body) } catch {}
+  check(r4b.statusCode === 200 && Array.isArray(panelFacets.classes),
+    'GET /libmem/facets 可用',
+    `${(panelFacets.classes ?? []).length} 个类目 / ${panelFacets.items_total ?? '?'} 条`)
 
   const r5 = fakeRes()
   await routes.get('exact /libmem/action').handler(fakeReq({ method: 'GET' }), r5)

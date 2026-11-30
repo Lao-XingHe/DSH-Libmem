@@ -1,4 +1,4 @@
-"""B4 双阶段门控检索管道
+﻿"""B4 双阶段门控检索管道
 
 规格：《书房 OS 迁入 dsh · 执行任务清单 P1-2》
 
@@ -19,7 +19,7 @@ Phase2 向量精排：候选集内取 Top-K=20 → score = sim + α·heat + β·
 
 验收：端到端 300ms 内返回（桥模型耗时除外）；召回较纯向量提升 ≥30%
 """
-import time, hashlib, math, json, uuid, requests, threading, sys, re
+import time, hashlib, math, json, uuid, requests, threading, sys, re, os
 import concurrent.futures as _futures
 from collections import OrderedDict as _OrderedDict
 from operator import mul as _mul
@@ -28,12 +28,33 @@ from typing import Optional
 from . import embed_cache
 
 
+# ---------- 向量化后端（numpy，可选加速器）----------
+# ★ 2026-11-05：Phase2 语义打分从「纯 Python 逐条点积」改成「numpy 矩阵化」。
+# 代价前提：numpy 是**可选加速器，不是依赖**。这个插件是常驻服务，缺 numpy /
+# 维度不一致 / 计算抛异常时必须自动退回纯 Python 旧逻辑 ——
+# 「检索慢一点」可以接受，「崩掉或返回空」不行（详见 `_phase2_batch_cosine`）。
+# 回滚 / A/B 对照：环境变量 `LIBMEM_PHASE2_NUMPY=0` 强制走旧路径（重启后生效）。
+try:                                            # noqa: SIM105
+    import numpy as _np                         # type: ignore
+except Exception:                               # noqa: BLE001 - 缺 numpy 是允许的部署形态
+    _np = None
+
+_PHASE2_NUMPY_ENABLED = (_np is not None
+                         and os.environ.get("LIBMEM_PHASE2_NUMPY", "1") != "0")
+
+
 # ---------- 权重参数（可配置） ----------
 # 2026-09-23 从 0.3/0.2 压到 0.1/0.1；2026-09-24 复核注释与参数不一致：
 # 0.1+0.1=0.2，注释原写「≤0.1」不对。0.2 上限是合理的 —— boost 吃掉 0.2 后
 # 最多能盖过 0.19 的相似度差，但 sim≥0.2 的真正相关条目不会被热度反超。
 # （实测 0.3/0.2 时 boost=0.5 能吃掉 0.4 的相似度差，才是真问题）
-_ALPHA = 0.1    # heat 权重
+_ALPHA = 0.0    # heat 权重 —— ★ 2026-11-05 从 0.1 降为 0（**热度降格**）
+# 为什么归零：heat 打满只贡献 0.1，而 `_RECENCY_WINDOW_BASE=0.35`、重排分才是主项；
+# 实测 heat=9 的加成只有 0.1×(9/50)=0.018，**跨不过一格**（`verify-heat-ranking` 早就在报失败）。
+# 它挂在那里的实际效果只有一个：老条目 heat 45~70、新条目 1~6，同分时**老的必胜**，
+# 于是「[冷] 记一下吧」这类泛条目反复挤进结果。
+# 现在 heat 只承担三件事：① 破平；② 冷热分层（B5）；③ 审计记录。
+# 回滚：把 0.0 改回 0.1 即可。
 _BETA = 0.1     # count 权重
 
 # ---------- ★ V1.1：近期加成（图书馆的「在架活跃度 / 滞架时间」）----------
@@ -114,6 +135,14 @@ _RE_EN_RECENT = re.compile(
     r'\b(recent(?:ly)?|these\s+days|last\s+few\s+days|latest)\b', re.I)
 _RE_EN_WINDOW = re.compile(
     r'\b(?:last|past|recent)\s+(\d+)\s+(day|week|month|year)s?\b', re.I)
+# ★ 2026-11-06：**绝对日期**（"2026-10-24" / "10月24日" / "10-24"）。
+#   病灶：T7 时间题进入率只有 .533 —— 问"10-24 那天做了什么"时，下面所有正则一条都不匹配，
+#   于是被判成"非时间查询"、回落到纯相关性排序，返回 05 月的记录（实测差半年）。
+#   实测证据：eval/20261106-lis-fix/eval-qbank/t7-routing-debug.md
+_RE_ABS_YMD = re.compile(r'(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?')
+_RE_ABS_MD = re.compile(r'(?<![\d.])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]')
+# 裸 "10-24"：只收"至少一侧是两位数"的写法，避开 "步骤1-2" / "1-2条" 这类区间
+_RE_ABS_DASH = re.compile(r'(?<![\d./-])(\d{1,2})[-/](\d{1,2})(?![\d./-])')
 # ★ 2026-10-12：**锚定式相对词 → 天数**。这一档是"检测 4 条用例里挂掉 3 条"补的：
 #   `前天` / `上个月` / `昨天` 这些**语义上就是时间窗口**（"前天"= 最近 1 天），
 #   但它们不含"最近/近/这"这三个字，早先的正则一条都匹配不到 ——
@@ -136,6 +165,7 @@ _REL_SPAN_WORDS = (
 _REL_DAY_WORDS = tuple(sorted(_REL_DAY_WORDS, key=lambda kv: -len(kv[0])))
 _REL_SPAN_WORDS = tuple(sorted(_REL_SPAN_WORDS, key=lambda kv: -len(kv[0])))
 
+
 # Phase2 池的**下限**（不是上限）。实际池 = max(它, final_topk, mmr_pool)：
 # 20 这个数字当年是"只交付 20 条"的硬编码上限，2026-09-26 改成下限。
 # 老语义的害处见 retrieve() 里 phase2_topk 的注释（静默截断让"池子多大才够"
@@ -144,6 +174,29 @@ _REL_SPAN_WORDS = tuple(sorted(_REL_SPAN_WORDS, key=lambda kv: -len(kv[0])))
 # Phase2 池的绝对上限，防大库上无界放大内存。当前候选量（5,871 行库 ≈ 1.5k 候选）
 # 远低于它，正常调用碰不到；碰到会在 rank_stats["pool_capped"] 里报出来。
 _PHASE2_POOL_MAX = 2000
+
+# ★ 2026-11-05：**小库不截断**的阈值。
+#   Phase1 的 1000 上限是给「万条级库」准备的省时手段，不是给「千条级库」的。
+#   实测（20 道真题、本库 998 条）：把上限压到 100，top-10 少掉 12%（有的题丢 3~4 条）。
+#   本库 998 条时 cap_bound=false、全部进精排；一旦越过 1000，
+#   低热度且措辞不重合的记忆就会开始被静默截掉（FTS 只补词面命中的，补不了纯改写）。
+#   所以：库不超过这个值时，直接把上限放到全库条数 —— 少一次「库刚过千就开始丢记忆」的坑。
+#   5000 以上仍然靠上限 + FTS，再往上该上 ANN（见 ROADMAP P1-5）。
+_NO_TRUNC_MAX = 5000
+
+# ---------- ★ 2026-11-05 阶段 2：四路候选生成的参数（路1 语义在本文件实现）----------
+# 每路 top-k：四路并集约 400~800 条进融合池，**与库大小无关** —— 这才是阶段 2 的目的：
+# 让「候选池 = 1000 上限」从检索路径里彻底消失（见 HANDOFF §1/§3）。
+# config 键 `retrieval.cand_per_route`（读取入口：`cand_per_route()`）。
+_CAND_N = 200
+# 融合池安全阀（**不是**召回上限）：只防某一路异常返回全库（例如索引坏了返回全表）。
+# config 键 `retrieval.cand_pool_max`（读取入口：`cand_pool_max()`）。
+_CAND_POOL_MAX = 1000
+# 语义路「全库向量矩阵」的规模上限：超过就**跳过这一路**（返回 None），留给阶段 3 的 ANN。
+# 为什么是 5 万：5 万 × 1024 维 float64 ≈ 410MB，建矩阵/常驻内存都会开始线性咬人；
+# 到那个规模该换 sqlite-vec / FAISS HNSW（HANDOFF §9），接口不变、调用方不返工。
+_FULLVEC_MAX_ROWS = 50000
+
 _TOPK_FINAL = 5
 _MIN_SIM_THRESHOLD = 0.15   # 低于此值视为"无有效匹配"，不进入 Final Top-N
 
@@ -482,6 +535,49 @@ def _dot(a: list, b: list) -> float:
     return sum(map(_mul, a, b))
 
 
+def _phase2_batch_cosine(query_vec: list, query_norm: float,
+                         vecs: list) -> Optional[list[float]]:
+    """一次矩阵乘法算完 n 条候选的余弦，等价于逐条 `_dot / (na*nb)`。
+
+    返回 `None` = **调用方必须回退纯 Python 旧逻辑**（不是"结果为空"，两者语义不同；
+    调用方据此逐条走 `_dot` 老路，不抛错、不丢条目）。触发回退的情形：
+      · numpy 未安装 / 被 `LIBMEM_PHASE2_NUMPY=0` 关掉；
+      · 向量参差不齐或维度与 query 不符（`asarray` 会抛，或 shape 对不上）；
+      · 点积/模长出现 NaN/Inf（宁可走能如实传播 NaN 的旧路径）；
+      · 任何意料之外的异常 —— 加速器坏了绝不许把检索拖垮。
+
+    数值等价性（为什么 top-k 不会抖）：
+      候选向量来自 embed_cache，落盘格式是 float32（`array('f')`），float32 → float64
+      **精确无损**；query 向量本来就是 float64。所以 float64 矩阵乘的点积与
+      `sum(map(mul, ...))` 只差求和顺序（相对误差 ~1e-16 量级），而 `_sim` 会
+      `round(sim, 4)`、排序键 `_score` 也 round 到 4 位 —— 两条路径逐条相同。
+
+    为什么用 float64 而不是 float32：float32 尾数只有 24 位，点积在 1024 维上
+    的累积误差可达 ~1e-6，靠近 top-k 边界时会真的改变排序；float64 的误差比
+    round(4) 的量化台阶小 10 个数量级，等价性是可证的，不是"大概率"。
+    """
+    if not _PHASE2_NUMPY_ENABLED or _np is None or not vecs:
+        return None
+    try:
+        q = _np.asarray(query_vec, dtype=_np.float64)
+        if q.ndim != 1:
+            return None
+        mat = _np.asarray(vecs, dtype=_np.float64)
+        if mat.ndim != 2 or mat.shape[0] != len(vecs) or mat.shape[1] != q.shape[0]:
+            return None
+        dots = mat @ q                                   # 全部候选的点积，一次 BLAS
+        cnorms = _np.sqrt(_np.einsum('ij,ij->i', mat, mat))   # 对应旧 `_vec_norm(v)`
+        denom = cnorms * float(query_norm)
+        sims = _np.zeros_like(dots)                      # 旧语义：分母为 0 → sim=0.0
+        with _np.errstate(divide='ignore', invalid='ignore'):
+            _np.divide(dots, denom, out=sims, where=(denom != 0.0))
+        if not bool(_np.all(_np.isfinite(sims))):
+            return None
+        return sims.tolist()
+    except Exception:                                    # noqa: BLE001 - 回退，不外抛
+        return None
+
+
 # ---------- 进程内候选向量缓存（文本感知 + LRU） ----------
 # A4 根因：原键只用 memory_id，重提炼后 summary/core_entities 变了但进程内还拿旧向量。
 # 现在键是 (memory_id, text_hash)，命中时比对 hash，不一致自动重算。
@@ -557,6 +653,12 @@ def invalidate_candidate_cache(mid: str | None = None) -> None:
         _candidate_vecs.clear()
         with _norms_lock:
             _VEC_NORMS.clear()
+        # ★ 阶段 2：语义路的全库向量矩阵同样含全库向量，一起丢
+        #   （正常由 `(count_total(), write_epoch())` 自动失效；这里是重索引后的显式保险）
+        try:
+            invalidate_fullvec_cache()
+        except Exception:                      # noqa: BLE001 - 定义在后面，极端导入顺序下不致命
+            pass
     else:
         _candidate_vecs.invalidate(mid)
         with _norms_lock:
@@ -861,6 +963,60 @@ def _cn_number(text: str) -> Optional[int]:
     return None
 
 
+def _abs_date_from_query(text: str, anchor_iso: str):
+    """从查询里抠**绝对日期** → `(date, raw)`；抠不到或非法返回 None。
+
+    支持三种写法（按精确度优先）：`2026-10-24` / `10月24日` / `10-24`。
+    最后一种要求**至少一侧是两位数**（"10-24" 收，"1-2" 不收），
+    否则 `步骤1-2` / `1-2 条` 这类区间会被误当日期 —— 这是本函数唯一的误判面。
+    """
+    import datetime as _dt
+    try:
+        anchor = _dt.date.fromisoformat(str(anchor_iso)[:10])
+    except (TypeError, ValueError):
+        anchor = _dt.date.today()
+    t = text or ''
+
+    m = _RE_ABS_YMD.search(t)
+    if m:
+        try:
+            return _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))), m.group(0)
+        except ValueError:
+            return None
+    m = _RE_ABS_MD.search(t)
+    if m:
+        mo, dy = int(m.group(1)), int(m.group(2))
+        try:
+            d = _dt.date(anchor.year, mo, dy)
+        except ValueError:
+            return None
+        if d > anchor:                      # "12月30日" 在一月被问 → 指去年那一天
+            try:
+                d = _dt.date(anchor.year - 1, mo, dy)
+            except ValueError:
+                return None
+        return d, m.group(0)
+    m = _RE_ABS_DASH.search(t)
+    if m:
+        a, b = m.group(1), m.group(2)
+        if not (len(a) == 2 or len(b) == 2):
+            return None                     # 两侧都是个位数 → 更像区间，不当日期
+        mo, dy = int(a), int(b)
+        if not (1 <= mo <= 12 and 1 <= dy <= 31):
+            return None
+        try:
+            d = _dt.date(anchor.year, mo, dy)
+        except ValueError:
+            return None
+        if d > anchor:
+            try:
+                d = _dt.date(anchor.year - 1, mo, dy)
+            except ValueError:
+                return None
+        return d, m.group(0)
+    return None
+
+
 def query_time_window(query_text: str, cfg: Optional[dict] = None,
                       today: Optional[str] = None) -> Optional[dict]:
     """识别查询里的**时间窗口**：这是不是"最近/这几天/N 天前"这类问法。
@@ -893,6 +1049,19 @@ def query_time_window(query_text: str, cfg: Optional[dict] = None,
 
     def hit(days: int, reason: str, raw: str) -> dict:
         return {'days': max(1, int(days)), 'anchor': anchor, 'reason': reason, 'raw': raw}
+
+    # ⓿ 绝对日期（"2026-10-24"/"10月24日"/"10-24"）—— 优先级最高：用户说得越具体越该听他的。
+    #   带 `lo`/`hi`：`recency_scores` 会**精确**只抬那一天（±1 天容忍跨零点落盘），
+    #   而不是像 `days` 那样从那天一路抬到今天。`days` 仍然给，供诊断与旧调用方使用。
+    _abs = _abs_date_from_query(t, anchor)
+    if _abs:
+        _d, _raw = _abs
+        try:
+            _span = max(1, (_dt.date.fromisoformat(anchor) - _d).days + 1)
+        except ValueError:
+            _span = 1
+        return {'days': _span, 'anchor': anchor, 'reason': f'abs-date({_raw})', 'raw': _raw,
+                'lo': _d.isoformat(), 'hi': (_d + _dt.timedelta(days=1)).isoformat()}
 
     # ① 精确的"N 天/周/月/年" —— 优先级最高（用户说得越具体，越该听他的）
     m = _RE_CN_UNIT.search(t)
@@ -963,12 +1132,34 @@ def recency_scores(candidates: list, window: dict,
         return {}
     import datetime as _dt
     days = int(window.get('days') or 0)
-    if days <= 0:
+    # ★ 2026-11-06：绝对日期窗口用 `lo`/`hi` 精确定位到"那一天"。
+    #   没有 lo/hi 时行为与以前**逐字一致**（`0 <= (today-d).days < days`）。
+    _lo_s, _hi_s = window.get('lo'), window.get('hi')
+    if days <= 0 and not (_lo_s or _hi_s):
         return {}
     try:
         today = _dt.date.fromisoformat(window['anchor'])
     except (KeyError, TypeError, ValueError):
         today = _dt.date.today()
+
+    def _parse_iso(s):
+        if not s:
+            return None
+        try:
+            return _dt.date.fromisoformat(str(s)[:10])
+        except (TypeError, ValueError):
+            return None
+
+    lo_d, hi_d = _parse_iso(_lo_s), _parse_iso(_hi_s)
+    # ★ 2026-11-06：`lo/hi` 模式下**不加"最新一天"成簇加成** ——
+    #   绝对日期只问那一天，若还按"窗口内最新一天 +bonus"算，
+    #   跨零点容忍带进来的次日（10-25）会反超目标日（10-24），实际表现就是"问 24 号给 25 号"。
+    precise = lo_d is not None or hi_d is not None
+
+    def in_window(d: '_dt.date') -> bool:
+        if lo_d is not None or hi_d is not None:
+            return ((lo_d is None or d >= lo_d) and (hi_d is None or d <= hi_d))
+        return 0 <= (today - d).days < days
 
     def date_of(row: dict) -> Optional[_dt.date]:
         raw = str(row.get('source_date') or '')[:10]
@@ -986,7 +1177,7 @@ def recency_scores(candidates: list, window: dict,
     cluster = bool(c.get('cluster', _RECENCY_CLUSTER))
 
     dated = [(row.get('memory_id'), date_of(row)) for row in candidates]
-    inside = [d for _, d in dated if d is not None and 0 <= (today - d).days < days]
+    inside = [d for _, d in dated if d is not None and in_window(d)]
     newest = max(inside) if inside else None
 
     scores: dict = {}
@@ -998,12 +1189,19 @@ def recency_scores(candidates: list, window: dict,
             # 未来日期（库里有脏数据或时区差一天）：按"今天"对待，别让它负分掉队
             scores[mid] = inside_base + (today_bonus if cluster and newest and d >= newest else 0.0)
             continue
-        if age < days:
+        if in_window(d):
             scores[mid] = inside_base
-            if cluster and newest is not None and d >= newest:
+            if cluster and not precise and newest is not None and d >= newest:
                 scores[mid] += today_bonus
         else:
-            scores[mid] = max(floor, -(age - days + 1) * decay)
+            # 距窗口最近边界的天数：有 lo/hi 按边界算，否则按 `days` 算（旧行为）
+            if lo_d is not None and d < lo_d:
+                gap = (lo_d - d).days
+            elif hi_d is not None and d > hi_d:
+                gap = (d - hi_d).days
+            else:
+                gap = age - days + 1
+            scores[mid] = max(floor, -gap * decay)
     return scores
 
 
@@ -1018,6 +1216,9 @@ def _describe_recency(window: Optional[dict], scores: dict, candidates: list) ->
         'anchor': window.get('anchor'),
         'reason': window.get('reason'),
         'raw': window.get('raw'),
+        # ★ 2026-11-06：绝对日期窗口的诊断字段（精确到哪一天）
+        'lo': window.get('lo'),
+        'hi': window.get('hi'),
         'candidates': len(candidates),
         'dated': len(scores),
         'inside_window': inside,
@@ -1084,18 +1285,42 @@ def phase2_rank(query_text: str, candidates: list[dict],
     query_fallback = None   # 懒算：只在遇到维度不一致时才用
 
     # 给每条候选打分
-    scored = []
-    degraded = 0
+    #
+    # ★ 2026-11-05 向量化（性能）：先把「维度一致」的候选向量收成一批，一次矩阵乘
+    # 算出全部余弦 —— 999 条 1024 维从 ~440ms 降到 ~10ms。
+    # 旧路径（逐条 `_dot`）**原样保留**为回退：`_phase2_batch_cosine` 返回 None 时
+    # 逐条走下面 else 分支的老代码，两条路径的 sim 语义逐条相同（见该函数 docstring）。
+    # 这次改动只换"怎么算"：候选顺序、缓存键、维度不一致的降级判定、heat/count/
+    # recency 加权、阈值、排序、返回结构**全部没动**。
+    prep: list = []          # 与 candidates 同序的候选向量
+    batch_idx: list = []     # 维度一致、可以进矩阵的行下标
     for r in candidates:
         mid = r["memory_id"]
-        text = _candidate_text(r)
-        text_hash = embed_cache.make_key(text)
-        cand_vec = _candidate_vecs.get(mid, text_hash)
+        cand_vec = _candidate_vecs.get(mid, embed_cache.make_key(_candidate_text(r)))
+        prep.append(cand_vec)
+        if cand_vec is not None and len(cand_vec) == len(query_vec):
+            batch_idx.append(len(prep) - 1)
+
+    _batch_sims = None
+    if batch_idx:
+        _batch_sims = _phase2_batch_cosine(
+            query_vec, query_norm, [prep[i] for i in batch_idx])
+    # None 就整批回退（不是空结果）—— 逐条分支里的 `_dot` 老代码照常可用
+    _sim_by_idx = dict(zip(batch_idx, _batch_sims)) if _batch_sims is not None else {}
+
+    scored = []
+    degraded = 0
+    for idx, r in enumerate(candidates):
+        mid = r["memory_id"]
+        cand_vec = prep[idx]
 
         degraded_row = False
         if cand_vec is not None and len(cand_vec) == len(query_vec):
-            nb = _candidate_norm(mid, cand_vec)
-            sim = (_dot(query_vec, cand_vec) / (query_norm * nb)) if (query_norm and nb) else 0.0
+            if _batch_sims is not None:
+                sim = _sim_by_idx[idx]          # numpy 批量路径（与下面等价）
+            else:
+                nb = _candidate_norm(mid, cand_vec)
+                sim = (_dot(query_vec, cand_vec) / (query_norm * nb)) if (query_norm and nb) else 0.0
         else:
             # 维度不一致（典型：query 走 bge-m3 1024 维，候选只有 384 维 hash 兜底）。
             # 旧实现直接判 0 分，会被 _MIN_SIM_THRESHOLD 全量过滤 → 表现为"检索无结果"。
@@ -1635,6 +1860,7 @@ def rerank_top(query_text: str, ranked: list, pool: int,
 
 _ROUTE_CACHE: dict = {}
 _LEGACY_WARNED = False           # `routes_legacy` 的告警只喊一次（见 retrieve）
+_ROUTES_EMPTY_WARNED = False     # 「四路全空 → 退回旧 Phase1」的告警只喊一次
 
 # ---------- ★ 语言：在边界判**一次**，所有路读同一张策略表（V1.3.4 步骤 1）----------
 #
@@ -1674,6 +1900,295 @@ def invalidate_route_cache() -> None:
     需要手工失效的场景：**别的进程**直接改了 header.db。
     """
     _ROUTE_CACHE.clear()
+
+
+# ---------- ★ 2026-11-05 阶段 2：路1「语义」独立名次表（全库向量矩阵 → top-k） ----------
+#
+# 它与 `phase2_rank`（精排）**不是同一件事**，别混：
+#   · `phase2_rank` 在**调用方给的候选子集**上算余弦，再叠 heat/count/recency、截 top_k
+#     —— 它答"这批候选里谁该排前面"；
+#   · 本路在**全库**上算余弦，只按余弦降序出 k 个 id —— 它答"全库里哪 k 条最像"。
+#     不参与 heat / 阈值 / 过滤 / 排序（那些是精排与调用方的事，契约 §1.6）。
+# 阶段 2 的候选生成 = 四路各出 top-k → RRF 融合；`semantic_rank_table()` 就是其中语义那一路。
+#
+# 为什么用全库矩阵：1003×1024 float64 的一次 matmul 实测 **0.2ms**（BLAS），
+# 而同样规模逐条 Python 点积约 300ms（阶段 1 的老路）。矩阵按 `(行数, 写纪元)` 缓存，
+# 稳态每次查询只剩 `count(*)`（~0.1ms）+ 一次 matmul。
+#
+# ⚠️ 缺 numpy 时**直接返回 None**（"这一路跳过"），绝不在这里写纯 Python 全库循环：
+#    那是"静默变慢"（契约 §1.5），比少一路更糟。
+# ⚠️ 库 > `_FULLVEC_MAX_ROWS` 时同样返回 None，ANN 是阶段 3 的事（TODO 见该常量）。
+_FULLVEC_LOCK = threading.Lock()   # 建矩阵时串行（防并发查询把冷建重复做 N 遍）
+_FULLVEC_CACHE: dict = {}          # {'snap': _build_fullvec_matrix() 的返回值}
+
+
+def invalidate_fullvec_cache() -> None:
+    """丢掉语义路的全库向量矩阵缓存（下一次调用会重新扫表建矩阵）。
+
+    正常由缓存的键 `(count_total(), write_epoch())` 自动失效；需要手工清的场景与
+    `invalidate_route_cache()` 相同：**别的进程**直接改了 header.db（本进程的写纪元看不到）。
+    """
+    with _FULLVEC_LOCK:
+        _FULLVEC_CACHE.clear()
+
+
+def cand_per_route() -> int:
+    """每路 top-k（config: `retrieval.cand_per_route`，默认 `_CAND_N`=200）"""
+    return _cfg_int('cand_per_route', _CAND_N)
+
+
+def cand_pool_max() -> int:
+    """融合池安全阀（config: `retrieval.cand_pool_max`，默认 `_CAND_POOL_MAX`=1000）"""
+    return _cfg_int('cand_pool_max', _CAND_POOL_MAX)
+
+
+def _fullvec_key() -> tuple:
+    """矩阵缓存键 = `(库行数, 写纪元)` —— 与 `_route_objects()` 同口径。
+
+    为什么两个都要：`count(*)` 只在增删时变，而**内容更新**（重新提炼导致
+    summary/core_entities 变了）不改行数 —— 只看行数会让矩阵静默陈旧；
+    只看写纪元则跨进程不可见（`write_epoch` 只计本进程经 B3 的写入）。
+    """
+    from services.B3_header_engine import count_total, write_epoch
+    return (int(count_total()), int(write_epoch()))
+
+
+def _vec_f64(v):
+    """任意向量容器 → float64 ndarray（矩阵行）。
+
+    `embed_cache.get_vectors()` 返回 `array('f')`（落盘原样 float32），
+    HTTP 路径返回 `list[float]`。float32 → float64 是**精确无损**的，
+    所以统一成 float64 —— 与 `_phase2_batch_cosine` 的精度口径一致（那里有完整论证）。
+    """
+    typecode = getattr(v, 'typecode', None)
+    if typecode == 'f':
+        return _np.frombuffer(v, dtype=_np.float32).astype(_np.float64)
+    if typecode == 'd':
+        return _np.frombuffer(v, dtype=_np.float64).astype(_np.float64, copy=True)
+    return _np.asarray(v, dtype=_np.float64)
+
+
+def _build_fullvec_matrix(key: tuple) -> Optional[dict]:
+    """扫全表 → 取/补向量 → 归一化成 float64 单位矩阵。建不起来返回 None。
+
+    返回快照 dict：`{key, ids, mat, n, dim, rows, excluded, build_ms}`
+      · `ids` 与 `mat` 的**行一一对应**，行序 = `ORDER BY rowid`（固定行序是确定性的前提：
+        同分条目按行序破平，否则每次扫描顺序不同会让名次抖动）；
+      · `mat` 的每一行**已按模长归一**（"模长归一在矩阵列上做一次"，契约 §1.4）——
+        查询时只剩一次 matmul + 一次除以 query 模长。
+    """
+    from services.B3_header_engine import get_conn
+    t0 = time.time()
+
+    # ① 全库取行：文本一律走 `_candidate_text()`（全流程唯一入口，别自己拼 summary+entities）
+    rows: list[dict] = []
+    conn = get_conn()
+    try:
+        for r in conn.execute(
+                "SELECT memory_id, summary, core_entities FROM memories ORDER BY rowid"):
+            d = dict(r)
+            try:
+                d["core_entities"] = json.loads(d.get("core_entities") or "[]")
+            except Exception:                 # noqa: BLE001 - 脏 JSON 当空，不让一条坏行废掉矩阵
+                d["core_entities"] = []
+            if not isinstance(d["core_entities"], list):
+                d["core_entities"] = []
+            if d.get("memory_id"):
+                rows.append(d)
+    finally:
+        conn.close()
+    if not rows:
+        return None
+
+    keys = [embed_cache.make_key(_candidate_text(r)) for r in rows]
+
+    # ② 向量来源：**只走已有的** `embed_cache.get_vectors()` 批量取（实测 1000 条 ~6ms）
+    vecmap: dict = {}
+    try:
+        vecmap = embed_cache.get_vectors(keys) if embed_cache.enabled() else {}
+    except Exception:                         # noqa: BLE001 - 落盘缓存坏了不该让整路失败
+        vecmap = {}
+
+    # ③ 缺向量的行交给现有 `_embed_candidates()` 补齐（进程缓存→落盘→批量 HTTP→hash 兜底，
+    #    复用，**不在这里另写 HTTP 调用**），补完从进程内缓存读回。
+    todo = [(r, k) for r, k in zip(rows, keys) if k not in vecmap]
+    if todo:
+        try:
+            _embed_candidates([r for r, _ in todo])
+        except Exception:                     # noqa: BLE001 - 补不齐就少几条，整路不废
+            pass
+        for r, k in todo:
+            v = _candidate_vecs.get(r["memory_id"], k)
+            if v is not None:
+                vecmap[k] = v
+
+    # ④ 维度对齐：以 **1024**（bge-m3 真模型维）为准；维度不一致会让 `matmul` 抛异常，
+    #    所以 384 维 hash 兜底的行**排除出矩阵**并计入 stats['fullvec']['excluded']。
+    #    例外：库里一条 1024 都没有（嵌入服务从未成功，全是兜底）→ 退用出现最多的维度，
+    #    否则这一路在那种部署下会**永久**返回 None（比"少几维"更糟）。
+    dim_counts: dict = {}
+    for k in keys:
+        v = vecmap.get(k)
+        if v is not None and len(v):
+            dim_counts[len(v)] = dim_counts.get(len(v), 0) + 1
+    if not dim_counts:
+        return None
+    dim = 1024 if 1024 in dim_counts else max(dim_counts, key=dim_counts.get)
+
+    ids: list[str] = []
+    arrs: list = []
+    excluded = 0
+    for r, k in zip(rows, keys):
+        v = vecmap.get(k)
+        if v is None or len(v) != dim:
+            excluded += 1
+            continue
+        ids.append(r["memory_id"])
+        arrs.append(_vec_f64(v))
+    if not arrs:
+        return None
+
+    mat = _np.vstack(arrs)                                        # (n, dim) float64
+    norms = _np.sqrt(_np.einsum('ij,ij->i', mat, mat))            # 对应旧 `_vec_norm(row)`
+    unit = _np.zeros_like(mat)
+    with _np.errstate(divide='ignore', invalid='ignore'):
+        # 零模长行（空文本）归一后整行为 0 → 与任何 query 的余弦都是 0，排最后，不抛错
+        _np.divide(mat, norms[:, None], out=unit, where=(norms > 0)[:, None])
+    del mat, arrs
+
+    return {
+        'key': key,
+        'ids': ids,
+        'mat': unit,
+        'n': len(ids),
+        'dim': int(dim),
+        'rows': len(rows),
+        'excluded': int(excluded),
+        'build_ms': round((time.time() - t0) * 1000, 1),
+    }
+
+
+def semantic_rank_table(query_text: str, k: int = _CAND_N,
+                        query_vec: Optional[list] = None,
+                        stats: Optional[dict] = None) -> Optional[list[str]]:
+    """全库向量矩阵 matmul → top-k memory_id 名次表（按余弦降序）。
+
+    Args:
+        query_text: 查询原文（`query_vec` 为 None 时用它算 query 向量）。
+        k: 取多少条（默认 `_CAND_N`=200；config `retrieval.cand_per_route` 由调用方读）。
+        query_vec: 调用方已经算好的 query 向量（省一次嵌入；维度必须与库内一致）。
+        stats: 诊断字典（写 `stats['semantic']` 与 `stats['fullvec']`）。
+
+    Returns:
+        list[str] —— 长度 = min(k, 库内可用向量条数)，**不含重复 id**；
+        None      —— 本路不可用（numpy 缺失 / 库超大 / 矩阵建不起来 / query 维度不符）。
+                     ⚠️ None 的语义是「这一路跳过」，不是「没有候选」（空列表才是）。
+    """
+    t0 = time.time()
+    try:
+        k = int(k if k is not None else _CAND_N)
+    except Exception:                          # noqa: BLE001
+        k = _CAND_N
+    row: dict = {'ok': False, 'k': k, 'n': 0, 'top_sim': None, 'min_sim': None, 'ms': 0.0}
+    if stats is not None:
+        stats['semantic'] = row
+
+    if k <= 0:
+        row.update(ok=True, ms=0.0)            # 长度 = min(k, n) = 0
+        return []
+
+    # ① 能力门：numpy 缺失 → 这一路跳过。**不写纯 Python 全库循环**（见文件头注释）。
+    if not _PHASE2_NUMPY_ENABLED or _np is None:
+        row['error'] = 'numpy_unavailable'
+        row['ms'] = round((time.time() - t0) * 1000, 2)
+        return None
+
+    q_text = query_text or ''
+    if not q_text.strip() and query_vec is None:
+        row.update(ok=True, error='empty_query')   # 空查询：这一路**没有候选**（≠ 不可用）
+        row['ms'] = round((time.time() - t0) * 1000, 2)
+        return []
+
+    try:
+        key = _fullvec_key()
+        # ② 库超大：跳过（ANN 是阶段 3 的事，这里不自己实现）
+        if key[0] > _FULLVEC_MAX_ROWS:
+            row['error'] = 'library_too_large'
+            row['rows'] = key[0]
+            row['ms'] = round((time.time() - t0) * 1000, 2)
+            return None
+
+        # ③ 缓存：键相同 → **不重扫全表**（契约 §1.3）；未命中才建，且建的时候串行
+        snap = _FULLVEC_CACHE.get('snap')
+        cache_hit = bool(snap) and snap.get('key') == key
+        if not cache_hit:
+            with _FULLVEC_LOCK:
+                snap = _FULLVEC_CACHE.get('snap')      # 双检：等锁期间别的查询建好了
+                cache_hit = bool(snap) and snap.get('key') == key
+                if not cache_hit:
+                    snap = _build_fullvec_matrix(key)
+                    if snap is None:
+                        row['error'] = 'matrix_unavailable'
+                        row['ms'] = round((time.time() - t0) * 1000, 2)
+                        return None
+                    _FULLVEC_CACHE['snap'] = snap
+
+        # ④ query 向量 + 一次 matmul
+        qv = query_vec if query_vec is not None else _embed_text(q_text)
+        q = _np.asarray(qv, dtype=_np.float64)
+        if q.ndim != 1 or q.shape[0] != snap['dim']:
+            row['error'] = 'query_dim_mismatch'
+            row['dim'] = int(snap['dim'])
+            row['query_dim'] = int(q.shape[0]) if q.ndim == 1 else -1
+            row['ms'] = round((time.time() - t0) * 1000, 2)
+            return None
+        qnorm = float(_np.sqrt(_np.dot(q, q)))     # 等价于 `_vec_norm(query_vec)`
+        if qnorm == 0.0:
+            row.update(ok=True, error='zero_query_norm')
+            row['ms'] = round((time.time() - t0) * 1000, 2)
+            return []
+
+        sims = snap['mat'] @ q                     # 行已归一 → 点积 / qnorm 即余弦
+        if qnorm != 1.0:
+            sims /= qnorm
+
+        n = int(snap['n'])
+        kk = min(k, n)
+        if kk <= 0:
+            row.update(ok=True, ms=round((time.time() - t0) * 1000, 2))
+            return []
+        # 稳定排序 + 固定行序 → 同 query 连跑两次**逐位相同**（确定性验收项）
+        order = _np.argsort(-sims, kind='stable')[:kk]
+        ids_snap = snap['ids']
+        out: list[str] = []
+        seen: set = set()
+        for i in order.tolist():
+            mid = ids_snap[int(i)]
+            if mid in seen:                        # memory_id 是主键，理论不会重；这里兜底
+                continue
+            seen.add(mid)
+            out.append(mid)
+
+        row.update({
+            'ok': True, 'k': k, 'n': len(out), 'available': n,
+            'top_sim': round(float(sims[order[0]]), 4),
+            'min_sim': round(float(sims[order[kk - 1]]), 4),
+            'cache': 'hit' if cache_hit else 'miss',
+            'dim': int(snap['dim']), 'total': int(snap['rows']),
+            'excluded': int(snap['excluded']), 'build_ms': snap.get('build_ms'),
+            'ms': round((time.time() - t0) * 1000, 2),
+        })
+        if stats is not None:
+            stats['fullvec'] = {
+                'rows': int(snap['rows']), 'excluded': int(snap['excluded']),
+                'dim': int(snap['dim']), 'cache': 'hit' if cache_hit else 'miss',
+                'build_ms': snap.get('build_ms'),
+            }
+        return out
+    except Exception as error:                     # noqa: BLE001 - 加速路坏了绝不许拖垮检索
+        row['error'] = f'{type(error).__name__}: {error}'
+        row['ms'] = round((time.time() - t0) * 1000, 2)
+        return None
 
 
 def enabled_routes() -> set:
@@ -1764,11 +2279,72 @@ def _route_objects():
     return ent, tm
 
 
+def _row_passes_filters(row: dict, filters: Optional[dict]) -> bool:
+    """判断一条**融合带进来的行**是否满足调用方的显式过滤条件。
+
+    ★ 为什么需要它（2026-11-06 修 bug，有实测复现）
+    --------------------------------------------------
+    `fuse_routes()` 的四路里，**只有词法路**接了 `filters`（它转发给 `fts_search` / `raw_search`）；
+    **实体路与时间路根本不接受过滤条件**（`EntityRoute.rank()` 只吃 memory_id，`TimeRoute.rank()`
+    只吃日期，见 `routes.py` 的签名）。于是它们经 RRF 带进 `fused` 的 id 可以落在过滤集之外，
+    而 `get_by_ids()` 会把整行照样取回来 —— **一旦取回，下游就再也分不出它是不是集外的**。
+
+    实测复现（真库 1006 条）：`task_types=['验证'] + layer='hot'`（允许集只有 12 条）时，
+    旧路径交付里混进 **2 条集外条目**；沙箱环境下 `layer='cold'` 漏 2 条 warm、
+    `session_ids` 组合用例漏 3 条（T3/T4 的两份独立记录）。
+
+    修法为什么放在**物化时**而不是别处：
+      · 不在各路内部加过滤 —— 那要在 `routes.py` 复制一遍过滤语义，与"过滤契约只有一处实现"
+        （B3 `_filter_where` / `phase1_filter`）的原则冲突，迟早不一致；
+      · 不预先算全量允许集（`phase1_filter(limit=count()+1)`）—— 那是一次额外全表扫描（~14ms），
+        而**只有被带进来的那几十条**需要判断，成本低两个数量级；
+      · `allowed_ids`（新路径专用）是"物化前裁名次"，这里管的是**没有 allowed_ids 的旧路径**
+        以及"传入的 id 本身合法但行内容不符"的兜底。两者口径一致，互不冲突。
+
+    口径与 `phase1_filter` 完全一致（这是唯一的过滤语义来源）：
+      `task_types` → `task_type IN`；`time_buckets` → `time_bucket IN`；
+      `layer` → `layer =`；`session_ids` → `session_id IN`；
+      `core_entity_any` → `core_entities` 数组**任一命中**（与 B3 `_entity_ok` 同语义）。
+
+    Args:
+        row: `get_by_ids()` 返回的整行 dict（`core_entities` 已解析成 list）。
+        filters: `retrieve()` 传下来的过滤字典；空/全 None 时**一律放行**（返回 True）。
+
+    Returns: True = 这条可以进候选；False = 应被丢弃。
+    """
+    if not filters:
+        return True
+    task_types = filters.get('task_types')
+    if task_types and row.get('task_type') not in task_types:
+        return False
+    time_buckets = filters.get('time_buckets')
+    if time_buckets and row.get('time_bucket') not in time_buckets:
+        return False
+    layer = filters.get('layer')
+    if layer and row.get('layer') != layer:
+        return False
+    session_ids = filters.get('session_ids')
+    if session_ids and row.get('session_id') not in session_ids:
+        return False
+    entity_any = filters.get('core_entity_any')
+    if entity_any:
+        ents = row.get('core_entities')
+        if isinstance(ents, str):                 # 防御：万一上游没解析成 list
+            try:
+                ents = json.loads(ents or '[]')
+            except Exception:                     # noqa: BLE001
+                ents = []
+        if not (set(ents or []) & set(entity_any)):
+            return False
+    return True
+
+
 def fuse_routes(query_text: str, ranked: list, filters: Optional[dict] = None,
                 stats: Optional[dict] = None,
                 routes: Optional[set] = None, legacy: bool = False,
                 q_lang: Optional[str] = None,
-                lang_gate: bool = True, time_order: bool = True) -> list:
+                lang_gate: bool = True, time_order: bool = True,
+                allowed_ids: Optional[set] = None) -> list:
     """四路名次表 → RRF 等权融合 → **物化成候选 dict 列表**（顺序 = 融合名次）。
 
     Args:
@@ -1784,6 +2360,14 @@ def fuse_routes(query_text: str, ranked: list, filters: Optional[dict] = None,
         lang_gate: `True`（默认）= 按 `ROUTE_LANG[q_lang]` 决定每路是否参与。
             `False` = **绕过策略表**（各路按 `routes`/config 原样参与、词法一律打原文表），
             供"门控值多少分"的**同运行内配对**使用 —— 这种开关必须显式可配。
+        allowed_ids: **显式过滤允许集**（`phase1_filter` 全量跑出来的 memory_id 集合）。
+            ★ 2026-11-05 加，理由：`filters` 只传给了**词法路**（`fts_search(raw_search)`）——
+            实体路（`rank()`）和时间路（`rank()`）根本不接 filters，于是它们经 RRF 带进
+            `fused` 的 id 可以落在过滤集之外，物化时 `get_by_ids()` 照样把整行取回来。
+            这就是旧路径实测到的「`layer='cold'` 漏 2 条 warm」的既有 bug。
+            本参数在**物化之前**把 `fused` 裁到允许集内（保序），于是"过滤集外的 id"在这里
+            就不可能被交付。`None`（默认）= **不裁剪**，旧行为逐字不变（回退路径必须一致）。
+            ⚠️ 只在**两段融合**的第二段（`routes_only=True` 的 `retrieve`）会传它。
 
     Returns: 候选 dict 列表，顺序即融合名次。
     """
@@ -1796,17 +2380,10 @@ def fuse_routes(query_text: str, ranked: list, filters: Optional[dict] = None,
     # ★ 语言：只用入口传来的那一个值；没传才自己判（向后兼容）。**不再二次判断**。
     if q_lang is None:
         q_lang = query_lang(query_text)
-    want = enabled_routes() if routes is None else set(routes)
-    # 语言门控：按策略表把该语言下不参与的路摘掉
-    dropped: list = []
-    if lang_gate:
-        for r in list(want):
-            if r in ROUTE_LANG and ROUTE_LANG[r].get(q_lang) is False:
-                want.discard(r)
-                dropped.append(r)
-    lex_table = None if lang_gate else 'raw'
-    if lang_gate and 'lexical' in want:
-        lex_table = ROUTE_LANG['lexical'][q_lang]
+    # 语言门控与词法表选择**与 `build_candidates_from_routes` 共用同一份实现**
+    # （`_split_routes`）：门控值写在两处迟早不一致（V1.3.4 当初就是这么修的）。
+    want, dropped, lex_table = _split_routes(
+        enabled_routes() if routes is None else routes, q_lang, lang_gate)
 
     vec_ids = [it.get('memory_id') for it in ranked[:VEC_N] if it.get('memory_id')]
     ent_ids: list = []
@@ -1861,18 +2438,48 @@ def fuse_routes(query_text: str, ranked: list, filters: Optional[dict] = None,
 
     lists = [x for x in (vec_ids, ent_ids, time_ids, lex_ids) if x]
     if not lists:
+        # 没有可融合的名次表 → 原样返回。但显式过滤仍是硬约束：`ranked` 必须落在允许集内
+        # （正常情况它本来就来自已裁剪的候选池；这里只是不把"没名次表"当成放行理由）。
+        if allowed_ids is not None:
+            return [it for it in ranked if it.get('memory_id') in allowed_ids]
         return ranked
     fused = rrf_fuse(lists, k=RRF_K) if len(lists) > 1 else lists[0]
+
+    # ★ 显式过滤硬约束（两段融合的第二段用）：**物化之前**把 RRF 名次裁到允许集内。
+    #   为什么必须在物化之前：`get_by_ids()` 对集外 id 照样取回整行，一旦取回就再也
+    #   区分不出"这条是过滤集外的"了（旧路径 `layer='cold'` 漏 2 条 warm 就是这么发生的）。
+    dropped_by_allowed = 0
+    if allowed_ids is not None:
+        _before = len(fused)
+        fused = [m for m in fused if m in allowed_ids]
+        dropped_by_allowed = _before - len(fused)
+        if not fused:
+            # 允许集内一条都没有 → 不许退化成"不过滤"，原样把 ranked 裁一遍交出去
+            if stats is not None:
+                stats['routes'] = {'enabled': True, 'allowed': len(allowed_ids),
+                                   'dropped_by_allowed': dropped_by_allowed,
+                                   'fused': 0, 'brought_in': 0}
+            return [it for it in ranked if it.get('memory_id') in allowed_ids]
 
     # ---- 物化：融合可能带进 Phase1 候选池**之外**的条目（路3/路4 尤其）
     by_id = {it.get('memory_id'): it for it in ranked}
     missing = [m for m in fused if m and m not in by_id]
     brought = 0
+    dropped_by_filter = 0
     if missing:
         try:
             for row in (get_by_ids(missing) or []):
                 d = dict(row)
                 mid = d.get('memory_id')
+                # ★ 2026-11-06 修 bug：融合带进来的条目**必须再过一遍显式过滤**。
+                #   实体路/时间路不接 filters（见 `_row_passes_filters` 的说明），
+                #   它们带进来的 id 可以落在过滤集之外；`get_by_ids` 不管这个，照样取回整行。
+                #   实测：`task_types=['验证']+layer='hot'` 时旧路径混进 2 条集外条目。
+                #   放在**加进 `by_id` 之前**裁：`out` 的列表推导只保留 `by_id` 里有的 key，
+                #   所以这里 `continue` 掉的条目不会出现在交付里（顺序也不受影响）。
+                if mid and not _row_passes_filters(d, filters):
+                    dropped_by_filter += 1
+                    continue
                 if mid:
                     # 路2/3/4 独有的条目没有 Phase2 的语义分。给 `_score = 0`：
                     # 融合后**不按 `_score` 排序**（`top = ranked[:final_topk]` 是
@@ -1896,8 +2503,343 @@ def fuse_routes(query_text: str, ranked: list, filters: Optional[dict] = None,
             'n_vec': len(vec_ids), 'n_ent': len(ent_ids),
             'n_time': len(time_ids), 'n_lex': len(lex_ids),
             'fused': len(out), 'brought_in': brought,
+            # ★ 2026-11-06：被显式过滤丢掉的"融合带进来的条目"条数。
+            #   只在**真的丢了**时才加这个键：否则所有正常调用（无过滤）的
+            #   `stats['routes']` 都会多出一个恒 0 的字段，破坏"旧路径 stats 逐字不变"
+            #   的可核验性（T4 会逐题比 stats）。
+            **({'dropped_by_filter': dropped_by_filter} if dropped_by_filter else {}),
         }
+        # 只在调用方真的传了允许集时才加这两个键 —— 否则旧路径的 `stats['routes']`
+        # 会多出字段，破坏"`routes_only=False` 逐字不变"（T4 会逐题比 stats）。
+        if allowed_ids is not None:
+            stats['routes']['allowed'] = len(allowed_ids)
+            stats['routes']['dropped_by_allowed'] = dropped_by_allowed
     return out
+
+
+# ---------- ★ 2026-11-05 阶段 2·T3：四路独立候选 → RRF 融合池 ----------
+#
+# 为什么要有这一块（一句话）：把「候选从哪来」从 `SELECT ... ORDER BY heat DESC LIMIT n`
+# 换成「四个索引各出 top-k → RRF 融合」。这样候选量由**每路的 k** 决定，与库行数无关，
+# 于是「1000 条上限」这个概念可以从检索路径里消失（设计文档 §二 三条铁律）。
+#
+# 位置在 Phase2 **之前**：旧架构里四路融合只发生在 Phase2 之后（`fuse_routes` 拿 Phase2
+# 的 top5 当种子去"扩展"），它只能补救、不能决定候选 —— 本函数补的就是"决定候选"这一半。
+#
+# ★ 2026-11-05 改判：**两段融合**（各自职责不同，都要保留）
+#   · 第一段（本函数）：决定「谁进候选池」—— 治"按热度截断 1000 条"那个病；
+#   · 第二段（`retrieve` 里 phase2 之后那次 `fuse_routes`）：决定「交付顺序」——
+#     让结构路（实体/时间/词法）真的发声，因为 RRF 只看名次、免疫分数尺度不同。
+#   最初按契约 §3.2 只做第一段，同进程三臂实测 top-10 保留 76.7%；两段都做 93.3%
+#   （"旧 vs 旧"噪声底 97.3%）。根因：只做第一段时，进池后的名次全由 Phase2 的余弦
+#   决定、rerank 又只吃 Phase2 的 top-30，结构路带进来的条目永远排 30 名外（实测 0/30 题）。
+#
+# ⚠️ 这里只负责「产出一份候选池」，**不参与** heat / 阈值 / 排序 —— 那些仍是 Phase2 的事。
+#    每路只查自己的索引，不读别的路的输出（铁律 1；唯一例外是时间路的**破平键**：
+#    窗口内顺序继承语义相关性，那是"排序提示"而不是"候选来源"，见 `order_with`）。
+
+# 显式过滤的五个维度（与 `B3.sqlite_store._filter_where` 同口径）。
+# 只要任一非空，本函数就必须**先求出允许集再裁剪名次表** —— 否则四路会绕过
+# `phase1_filter` 把调用方明确排除掉的记忆重新塞进候选池。这是本仓历史上
+# 反复踩的「过滤被旁路」（契约 §3.5，T4 会专门打这个用例）。
+_EXPLICIT_FILTER_KEYS = ('task_types', 'time_buckets', 'layer',
+                         'core_entity_any', 'session_ids')
+
+
+def _split_routes(want: set, q_lang: str, lang_gate: bool) -> tuple:
+    """按 `ROUTE_LANG` 语言门控表摘掉该语言下不参与的路。返回 `(want, dropped, lex_table)`。
+
+    抽出来是为了让 `fuse_routes`（旧路径）与 `build_candidates_from_routes`（新路径）
+    **共用同一份门控语义** —— 门控值写在两处迟早不一致（V1.3.4 当初就是这么修的）。
+    """
+    want = set(want)
+    dropped: list = []
+    if lang_gate:
+        for r in list(want):
+            if r in ROUTE_LANG and ROUTE_LANG[r].get(q_lang) is False:
+                want.discard(r)
+                dropped.append(r)
+    lex_table = None if lang_gate else 'raw'
+    if lang_gate and 'lexical' in want:
+        lex_table = ROUTE_LANG['lexical'][q_lang]
+    return want, dropped, lex_table
+
+
+def build_candidates_from_routes(
+    query_text: str, *, filters: Optional[dict] = None,
+    stats: Optional[dict] = None, q_lang: Optional[str] = None,
+    routes: Optional[set] = None, legacy: bool = False,
+    lang_gate: Optional[bool] = None, time_order: Optional[bool] = None,
+) -> tuple[list[dict], dict]:
+    """四路各出名次表 → 裁剪到显式过滤 → RRF 融合 → 物化成候选 dict 列表。
+
+    契约 §3 的对外唯一入口。调用方（`retrieve`）拿到空列表时必须退回旧 Phase1。
+
+    Args:
+        query_text: 查询原文。
+        filters: 调用方的显式过滤条件（键同 `phase1_filter`）。**只要任一非空**就
+            先求允许集再按允许集保序裁剪四路名次表（硬约束）。
+        stats: 诊断字典；非 None 时写入 `stats['phase1_routes']` 与
+            `stats['semantic']` / `stats['fullvec']`（语义路的缓存/建矩阵读数）。
+        q_lang: 查询语言；None = 自己判一次（**仅向后兼容**，正规路径由 `retrieve` 传入）。
+        routes: 参与的路名集合；None = 听 config（`enabled_routes()`）。
+        legacy: 还原 V1.3.4 修复前的各路行为（原文词法表 / 实体路不传查询 / 时间路锚点弃权），
+            与 `fuse_routes` 的 `legacy` 同义，供同运行内配对。
+        lang_gate: None = 听 config `retrieval.routes_lang_gate`。
+        time_order: None = 听 config `retrieval.routes_time_order`。
+
+    Returns: `(candidates, info)`
+        candidates: 与 `phase1_filter` 输出**同形**的行 dict（`core_entities` 已解析），
+            顺序 = 融合名次。**空列表 = 四路全空**（或过滤裁剪后为空）→ 调用方退回旧路径。
+        info: `sema/lex/ent/time`（各 n）、`fused`、`pool`、`allowed`、
+            `route_skipped`、`fallback`、`ms`（另有 `k/pool_max/route_ms/only/...` 诊断）。
+    """
+    t0 = time.time()
+    k = cand_per_route()
+    pool_max = cand_pool_max()
+    filters = {key: (filters or {}).get(key) for key in _EXPLICIT_FILTER_KEYS
+               if (filters or {}).get(key)}
+    if q_lang is None:
+        q_lang = query_lang(query_text)
+    if lang_gate is None:
+        lang_gate = _cfg_bool('routes_lang_gate', True)
+    if time_order is None:
+        time_order = _cfg_bool('routes_time_order', True)
+
+    want, dropped, lex_table = _split_routes(
+        enabled_routes() if routes is None else routes, q_lang, lang_gate)
+
+    info: dict = {
+        'k': int(k), 'pool_max': int(pool_max), 'q_lang': q_lang,
+        'want': sorted(want), 'dropped_by_lang': sorted(dropped),
+        'lang_gate': bool(lang_gate), 'time_order': bool(time_order),
+        'legacy': bool(legacy), 'lex_table': None,
+        'sema': 0, 'lex': 0, 'ent': 0, 'time': 0,
+        'fused': 0, 'pool': 0, 'allowed': None, 'fallback': None,
+        'route_skipped': [], 'route_ms': {}, 'only': {},
+        'ms': 0.0,
+    }
+
+    def _note_error(name: str, error: Exception) -> None:
+        info.setdefault('route_errors', {})[name] = f'{type(error).__name__}: {error}'
+
+    sem_ids: list[str] = []
+    lex_ids: list[str] = []
+    ent_ids: list[str] = []
+    time_ids: list[str] = []
+
+    # ---- 路1 语义：全库矩阵 top-k ----
+    # `None` 的语义是「这一路跳过」（numpy 缺失 / 库超大），**不是**「没有候选」——
+    # 所以这里分开记 `route_skipped`，绝不当成空表去和别的路平均。
+    if 'semantic' in want:
+        t = time.time()
+        try:
+            got = semantic_rank_table(query_text, k=k, stats=stats)
+        except Exception as error:                     # noqa: BLE001
+            got = None
+            _note_error('semantic', error)
+        if got is None:
+            info['route_skipped'].append('semantic')
+        else:
+            sem_ids = [m for m in got if m]
+        info['route_ms']['sema'] = round((time.time() - t) * 1000, 1)
+
+    # ---- 路2 实体 / 路4 时间：共用一个 `_route_objects()`（按 (行数,写纪元) 缓存）----
+    if want & {'entity', 'time'}:
+        ent_route = time_route = None
+        try:
+            ent_route, time_route = _route_objects()
+        except Exception as error:                     # noqa: BLE001 - 少两路不能拖垮检索
+            _note_error('route_objects', error)
+        if 'entity' in want:
+            t = time.time()
+            if ent_route is None:
+                info['route_skipped'].append('entity')
+            else:
+                try:
+                    # 补充实体：由 retrieval 侧抽好传进去（T2 明确要求，避免 routes→retrieval
+                    # 循环导入）。`min_hits=1`：查询侧实体通常只有 1~2 个，默认 2 会让
+                    # 单实体查询**整路空**（T2 实测）。
+                    extra = extract_query_entities(query_text) or None
+                    ent_ids = ent_route.rank_query(query_text, top_n=k, min_hits=1,
+                                                   extra_entities=extra)
+                except Exception as error:             # noqa: BLE001
+                    _note_error('entity', error)
+            info['route_ms']['ent'] = round((time.time() - t) * 1000, 1)
+        if 'time' in want:
+            t = time.time()
+            if time_route is None:
+                info['route_skipped'].append('time')
+            else:
+                try:
+                    # ★ 破平键：窗口内顺序**继承语义相关性**（契约 §3.6）。
+                    #   时间路只负责"划定范围"，不自己发明顺序 —— 实测破平键
+                    #   对召回 0 影响、F1 −0.030（V1.3.4 步骤 2 的结论）。
+                    #   语义路被跳过时 `_ord` 为空 → 退回 memory_id 兜底（可复现）。
+                    _ord = ({mid: i for i, mid in enumerate(sem_ids)}
+                            if time_order else None)
+                    # `legacy=True` → `anchor=''` = 明确弃权（修复前"没锚点就不解析"）
+                    time_ids = time_route.rank(query_text, top_n=k,
+                                               anchor='' if legacy else None,
+                                               order_with=_ord)
+                except Exception as error:             # noqa: BLE001
+                    _note_error('time', error)
+            info['route_ms']['time'] = round((time.time() - t) * 1000, 1)
+
+    # ---- 路3 词法：FTS5 BM25 top-k（按查询语言选表，不可用就整路跳过）----
+    if 'lexical' in want:
+        t = time.time()
+        lex_fn, lex_tag = pick_lexical(query_text, legacy=legacy, table=lex_table)
+        info['lex_table'] = lex_tag
+        if lex_fn is None:
+            info['route_skipped'].append('lexical')
+        else:
+            try:
+                # ⚠️ 过滤条件**原样传进去**：与 `phase1_filter`/`fts_search` 同一套契约。
+                #    下面还有一道"按允许集裁剪"，两道都留着 —— 第一道省查询，第二道
+                #    才是硬保证（过滤契约只有一处实现，不能指望每路都记得传）。
+                lex_ids = lex_fn(query_text, k=k, **filters)
+            except Exception as error:                 # noqa: BLE001
+                _note_error('lexical', error)
+        info['route_ms']['lex'] = round((time.time() - t) * 1000, 1)
+
+    # ---- 显式过滤是**硬约束**：先求允许集，再把四路名次表按允许集保序裁剪 ----
+    # 无显式过滤时**不做**这步（省一次全表查询，`count_total()+1` 只为不在上限处截断）。
+    has_explicit = bool(filters)
+    if has_explicit:
+        try:
+            from services.B3_header_engine import count_total
+            allowed = {r.get('memory_id')
+                       for r in phase1_filter(limit=int(count_total()) + 1, **filters)}
+            allowed.discard(None)
+            info['allowed'] = len(allowed)
+            # ★ 私有键：供 `retrieve()` 在两段融合的**第二段**当硬约束传下去。
+            #   用 list 不用 set：万一有人把 info 直接 json.dump（诊断/落盘），set 会炸；
+            #   调用方读完就 pop 掉，所以它不会出现在 `rank_stats['phase1_routes']` 里。
+            info['_allowed_ids'] = sorted(allowed)
+            sem_ids = [m for m in sem_ids if m in allowed]
+            lex_ids = [m for m in lex_ids if m in allowed]
+            ent_ids = [m for m in ent_ids if m in allowed]
+            time_ids = [m for m in time_ids if m in allowed]
+        except Exception as error:                     # noqa: BLE001
+            # 裁剪这一步失败 → **宁可整池作废**（返回空 → 调用方退回旧 Phase1，
+            # 旧路径的过滤写在 SQL 里，一定生效）。绝不能"裁剪失败就放行"，
+            # 那正是过滤被旁路的典型形态，而且不报错。
+            _note_error('filter_clip', error)
+            info['filter_clip_failed'] = True
+            sem_ids, lex_ids, ent_ids, time_ids = [], [], [], []
+
+    info.update(sema=len(sem_ids), lex=len(lex_ids),
+                ent=len(ent_ids), time=len(time_ids))
+
+    # 逐路的"独有贡献"：只被这一路带进来的 id 数（诊断用，阈值交互那件事要读它）
+    sets = {'sema': set(sem_ids), 'lex': set(lex_ids),
+            'ent': set(ent_ids), 'time': set(time_ids)}
+    for name, ids in sets.items():
+        others: set = set()
+        for other, other_ids in sets.items():
+            if other != name:
+                others |= other_ids
+        info['only'][name] = len(ids - others)
+    info['unique_non_sema'] = len((sets['lex'] | sets['ent'] | sets['time'])
+                                  - sets['sema'])
+
+    lists = [x for x in (sem_ids, lex_ids, ent_ids, time_ids) if x]
+    if not lists:
+        # 四路全空（或全被显式过滤裁空）→ 调用方负责退回旧 Phase1 + 告警。
+        # **不许**在这里返回全表兜底：那样过滤就可能被旁路。
+        info['fallback'] = 'routes_empty'
+        info['ms'] = round((time.time() - t0) * 1000, 1)
+        if stats is not None:
+            stats['phase1_routes'] = info
+        return [], info
+
+    from services.B4_dual_gate_retrieval.routes import rrf_fuse, RRF_K
+    # 只有一路有候选时不必过 RRF（单列表的 RRF 名次与输入逐位相同，见 `rrf_fuse`）
+    fused = rrf_fuse(lists, k=RRF_K) if len(lists) > 1 else list(lists[0])
+    info['fused'] = len(fused)
+    pool = fused[:max(1, int(pool_max))]
+
+    # ---- 物化：融合名次 → 整行 dict（顺序**必须**保持融合名次）----
+    candidates: list[dict] = []
+    try:
+        from services.B3_header_engine import get_by_ids
+        by_id = {}
+        for row in (get_by_ids(pool) or []):
+            d = dict(row)
+            mid = d.get('memory_id')
+            if mid:
+                by_id[mid] = d
+        candidates = [by_id[m] for m in pool if m in by_id]
+        if len(candidates) != len(pool):
+            info['materialize_missing'] = len(pool) - len(candidates)
+    except Exception as error:                         # noqa: BLE001
+        _note_error('materialize', error)
+
+    info['pool'] = len(candidates)
+    info['ms'] = round((time.time() - t0) * 1000, 1)
+    if stats is not None:
+        stats['phase1_routes'] = info
+    return candidates, info
+
+
+def _phase1_legacy_candidates(
+    query_text: str, *, filters: Optional[dict] = None,
+    phase1_limit: int = 1000, fts_prefilter: bool = True, fts_k: int = 2000,
+) -> tuple[list[dict], dict]:
+    """**改动前**的 Phase1 候选生成：SQL 过滤 ∪ FTS5 相关性预筛。
+
+    抽成函数是为了让 `routes_only=False`（一键回旧行为）和
+    「四路全空 → 退回旧路径」**走同一段代码** —— 复制一份迟早两边行为分叉。
+    代码体与原 `retrieve()` 里的 Phase1 逐行一致，只把 `t_p1/ms` 交给调用方计。
+    """
+    filters = filters or {}
+    candidates = phase1_filter(
+        task_types=filters.get('task_types'),
+        time_buckets=filters.get('time_buckets'),
+        layer=filters.get('layer'),
+        core_entity_any=filters.get('core_entity_any'),
+        limit=phase1_limit,
+        session_ids=filters.get('session_ids'),
+    )
+    phase1_stats = {"sql": len(candidates),
+                    "phase1_limit": phase1_limit,
+                    # 护栏：SQL 候选**正好等于上限**说明截断发生了。
+                    # 这不是错，但必须可见 —— 2026-09-26 的教训就是这个截断
+                    # 一声不吭地把 83% 的记忆排除掉了（recall 55% → 9.2%）。
+                    "cap_bound": len(candidates) >= phase1_limit,
+                    "fts": 0, "fts_added": 0,
+                    "merged": len(candidates), "fts_on": bool(fts_prefilter),
+                    "fts_k": fts_k}
+    # 最危险的组合：上限被顶满 **且** FTS 关着 → 候选完全由热度截断决定。
+    if phase1_stats["cap_bound"] and not fts_prefilter:
+        print(f"[B4] ⚠️ Phase1 候选被上限顶满（{phase1_limit}）且 FTS 预筛关闭 —— "
+              f"召回正在被截断决定，建议开 `retrieval.fts_prefilter`",
+              file=sys.stderr)
+    if fts_prefilter:
+        try:
+            from services.B3_header_engine import fts_search, get_by_ids
+            # ⚠️ 必须把**同一套过滤条件**传进去：否则 FTS 会把调用方明确排除掉的记忆
+            # 塞回候选（2026-09-26 被 verify-b6 的「空结果」用例抓到）。
+            fts_ids = fts_search(query_text, k=fts_k,
+                                 task_types=filters.get('task_types'),
+                                 time_buckets=filters.get('time_buckets'),
+                                 layer=filters.get('layer'),
+                                 core_entity_any=filters.get('core_entity_any'),
+                                 # ★ 2026-10-01：`session_ids` **必须一起传** ——
+                                 #   漏了它，FTS 就把**别题的会话**塞回候选。
+                                 session_ids=filters.get('session_ids'))
+            phase1_stats["fts"] = len(fts_ids)
+            if fts_ids:
+                have = {c.get("memory_id") for c in candidates}
+                extra_ids = [i for i in fts_ids if i not in have]
+                if extra_ids:
+                    candidates = candidates + get_by_ids(extra_ids)
+                    phase1_stats["fts_added"] = len(extra_ids)
+            phase1_stats["merged"] = len(candidates)
+        except Exception as error:  # noqa: BLE001 - 预筛坏掉绝不能拖垮检索
+            phase1_stats["fts_error"] = f"{type(error).__name__}: {error}"
+    return candidates, phase1_stats
 
 
 # ---------- 端到端主流程 ----------
@@ -2097,6 +3039,14 @@ def retrieve(
     apply_heat: bool = True,
     trace_id: Optional[str] = None,
     phase0_auto_extract: bool = False,
+    # ★ 2026-11-05 阶段 2：候选生成是否走「四路独立名次表 → RRF 融合池」。
+    #   `None` = 听 config `retrieval.routes_only`（**默认 True**，阶段 2 目标架构）。
+    #   `True`  = **两段融合**：① 候选由四路 RRF 融合池决定（`build_candidates_from_routes`）
+    #             ② Phase2 之后**再跑一次** `fuse_routes` 决定交付顺序（让结构路发声，
+    #                同进程三臂实测 top-10 保留 76.7% → 93.3%）。
+    #   `False` = **逐字回到改动前行为**（`phase1_filter` 全表截断 ∪ FTS 预筛，
+    #             四路融合只在 Phase2 之后由 `fuse_routes` 跑一次）。这是阶段 2 唯一的总回退开关。
+    routes_only: Optional[bool] = None,
 ) -> dict:
     """端到端检索管道。
 
@@ -2203,6 +3153,13 @@ def retrieve(
     # V1.3 增量 1：四路融合 + 重排读哪份文本。**默认关**（见模块内那一块的说明）。
     if route_fuse is None:
         route_fuse = _cfg_bool("routes_enabled", False)
+    # ★ 2026-11-05 阶段 2：候选生成走不走四路融合池（默认开）。
+    #   ⚠️ 与上面的 `route_fuse` 是**两件事**：`route_fuse` 管的是"Phase2 之后要不要
+    #   再融合一次"（旧架构），`routes_only` 管的是"候选池由谁决定"。
+    #   `routes_only=True` 时融合已经发生在候选生成之前，那一次**必须跳过**
+    #   （同一信号投两票），见后面 `legacy_fuse_skipped`。
+    if routes_only is None:
+        routes_only = _cfg_bool("routes_only", True)
     if rerank_doc is None:
         rerank_doc = _cfg_str("rerank_doc", "auto")
     # 哪几路参与融合：`None` = 听 config（`retrieval.routes`）。
@@ -2244,7 +3201,28 @@ def retrieve(
     # 若不管这一条，在不支持 FTS5 的环境上会静默掉到 8.3% 召回 —— 那正是本模块
     # 一路在防的"静默失效"。想强制某个值就在 config 里写 `retrieval.phase1_limit`。
     if phase1_limit is None:
+        # 先看 config 里有没有**显式**写 phase1_limit：写了就尊重用户，不做自适应。
+        _explicit = False
+        try:
+            from services.shared.config.loader import get_config
+            _explicit = ((get_config() or {}).get("retrieval", {}) or {}).get("phase1_limit") is not None
+        except Exception:
+            _explicit = False
         phase1_limit = _cfg_int("phase1_limit", 1000 if _fts_ready() else 10000)
+        # ★ 2026-11-05：小库不截断。库 ≤ _NO_TRUNC_MAX 时把上限抬到全库条数，
+        #   让「1000 条」这条线不再变成「记忆会不会丢」的分水岭。
+        #   +1 是给 cap_bound 判定留余量（len(candidates) >= limit 才算顶满）。
+        #   ★ 阶段 2：这条补丁**只属于旧路径**（`routes_only=False` 或四路全空退回时）。
+        #     新架构的候选池由每路 k 决定，`phase1_limit` 根本不参与 —— 还去算它
+        #     就是白扫一次全表（契约 §3.4）。
+        if not _explicit and not routes_only:
+            try:
+                from services.B3_header_engine import count_total as _count_total
+                _n = _count_total()
+                if 0 < _n <= _NO_TRUNC_MAX and phase1_limit < _n:
+                    phase1_limit = _n + 1
+            except Exception:
+                pass
     # MMR 多样性开关：默认 1.0 = 关闭（纯按相关性），需要开放域聚合时调小
     if mmr_lambda is None:
         mmr_lambda = _cfg_float("mmr_lambda", 1.0)
@@ -2298,62 +3276,63 @@ def retrieve(
     else:
         phase0_stats = {"mode": "off"}
 
-    # Phase1：候选 = ① SQL 过滤 ∪ ② FTS5 相关性预筛（2026-09-26）
+    # Phase1：候选从哪来 —— 阶段 2 起有两条路（`retrieval.routes_only`，默认 True）：
     #
-    # 为什么是**并集**：FTS 只可能"多给候选"，不可能把向量通道已经找到的好结果挤掉；
-    # 反过来若取交集，一个 FTS 没命中的词就会把整条 SQL 候选砍掉，风险大得多。
-    # FTS 不可用 / 没命中 / 抛异常 → 自动退化成 ①，行为与改动前**完全一致**。
+    #   ① `routes_only=True`（新）：四路各出 top-k 名次表 → 显式过滤裁剪 → RRF 融合 → 候选池。
+    #      候选量由**每路的 k**（`retrieval.cand_per_route`，默认 200）决定，与库行数无关，
+    #      于是「1000 条上限」不再参与召回决定（设计文档 §二 铁律 3）。
+    #      ⚠️ 四路全空时**必须退回旧路径**（②）并告警：绝不返回空结果 ——
+    #         "检索没找到"与"候选生成坏了"在日志上长得一模一样，是本章最怕的故障形态。
+    #   ② `routes_only=False`（旧，逐字保留）：SQL 过滤 ∪ FTS5 预筛，上限 `phase1_limit`。
+    _filters = {'task_types': auto_task_types,
+                'time_buckets': auto_time_buckets,
+                'layer': auto_layer,
+                'core_entity_any': auto_entity_any,
+                'session_ids': session_ids}
     t_p1 = time.time()
-    candidates = phase1_filter(
-        task_types=auto_task_types,
-        time_buckets=auto_time_buckets,
-        layer=auto_layer,
-        core_entity_any=auto_entity_any,
-        limit=phase1_limit,
-        session_ids=session_ids,
-    )
-    phase1_stats = {"sql": len(candidates),
-                    "phase1_limit": phase1_limit,
-                    # 护栏：SQL 候选**正好等于上限**说明截断发生了。
-                    # 这不是错，但必须可见 —— 2026-09-26 的教训就是这个截断
-                    # 一声不吭地把 83% 的记忆排除掉了（recall 55% → 9.2%）。
-                    # 单看这个标记就能判断"现在是靠上限硬扛还是靠 FTS 补足"。
-                    "cap_bound": len(candidates) >= phase1_limit,
-                    "fts": 0, "fts_added": 0,
-                    "merged": len(candidates), "fts_on": bool(fts_prefilter),
-                    "fts_k": fts_k}
-    # 最危险的组合：上限被顶满 **且** FTS 关着 → 候选完全由热度截断决定。
-    # 这里明确喊一声（只进 stats 和 stderr，不影响检索）。
-    if phase1_stats["cap_bound"] and not fts_prefilter:
-        print(f"[B4] ⚠️ Phase1 候选被上限顶满（{phase1_limit}）且 FTS 预筛关闭 —— "
-              f"召回正在被截断决定，建议开 `retrieval.fts_prefilter`",
-              file=sys.stderr)
-    if fts_prefilter:
-        try:
-            from services.B3_header_engine import fts_search, get_by_ids
-            # ⚠️ 必须把**同一套过滤条件**传进去：否则 FTS 会把调用方明确排除掉的记忆
-            # 塞回候选（2026-09-26 被 verify-b6 的「空结果」用例抓到）。
-            fts_ids = fts_search(query_text, k=fts_k,
-                                 task_types=auto_task_types,
-                                 time_buckets=auto_time_buckets,
-                                 layer=auto_layer,
-                                 core_entity_any=auto_entity_any,
-                                 # ★ 2026-10-01：`session_ids` **必须一起传** ——
-                                 #   这条注释上面写的就是这个教训，而我加 `session_ids`
-                                 #   时正好又犯了一次：漏了它，FTS 就把**别题的会话**
-                                 #   塞回候选（实测 15 条里混进 3 条，
-                                 #   被 `verify_session_filter.py` 抓到）。
-                                 session_ids=session_ids)
-            phase1_stats["fts"] = len(fts_ids)
-            if fts_ids:
-                have = {c.get("memory_id") for c in candidates}
-                extra_ids = [i for i in fts_ids if i not in have]
-                if extra_ids:
-                    candidates = candidates + get_by_ids(extra_ids)
-                    phase1_stats["fts_added"] = len(extra_ids)
-            phase1_stats["merged"] = len(candidates)
-        except Exception as error:  # noqa: BLE001 - 预筛坏掉绝不能拖垮检索
-            phase1_stats["fts_error"] = f"{type(error).__name__}: {error}"
+    rank_stats: dict = {}
+    if routes_only:
+        candidates, _routes_info = build_candidates_from_routes(
+            query_text, filters=_filters, stats=rank_stats, q_lang=_q_lang,
+            routes=_want_routes, legacy=routes_legacy,
+            lang_gate=routes_lang_gate, time_order=routes_time_order)
+        if candidates:
+            phase1_stats = {"sql": len(candidates),
+                            "phase1_limit": None,
+                            # 新路径没有"截断"概念：池子由 k 决定，`cap_bound` 恒 False。
+                            # 但 pool 顶到安全阀（`cand_pool_max`）说明某路异常给了太多，
+                            # 那种情况要可见 —— 见下面的 `pool_capped`。
+                            "cap_bound": False,
+                            "fts": _routes_info.get('lex', 0), "fts_added": 0,
+                            "merged": len(candidates), "fts_on": bool(fts_prefilter),
+                            "fts_k": fts_k,
+                            "routes_only": True}
+            if len(candidates) >= int(_routes_info.get('pool_max') or 0) > 0:
+                phase1_stats['pool_capped'] = _routes_info.get('pool_max')
+                print(f"[B4] ⚠️ 融合池顶到安全阀（{_routes_info.get('pool_max')}）—— "
+                      f"某一路可能异常返回了过多候选，检查 rank_stats['phase1_routes']",
+                      file=sys.stderr)
+        else:
+            # ---- 四路全空 → 退回旧 Phase1（契约 §3.2 硬约束 1）----
+            # 只喊一次：这是每次检索都会走的路径，逐次打印会把日志淹掉
+            global _ROUTES_EMPTY_WARNED
+            if not _ROUTES_EMPTY_WARNED:
+                _ROUTES_EMPTY_WARNED = True
+                print('[B4] ⚠️ 四路候选全空（%s），已退回旧 Phase1 全表路径；'
+                      '若持续出现请检查各索引（FTS/倒排/向量矩阵）是否可用'
+                      % (_routes_info.get('route_skipped') or '过滤裁剪后为空'),
+                      file=sys.stderr)
+            _routes_info['fallback'] = 'routes_empty'
+            candidates, phase1_stats = _phase1_legacy_candidates(
+                query_text, filters=_filters, phase1_limit=phase1_limit,
+                fts_prefilter=fts_prefilter, fts_k=fts_k)
+            phase1_stats['routes_only'] = True
+            phase1_stats['routes_fallback'] = 'routes_empty'
+    else:
+        candidates, phase1_stats = _phase1_legacy_candidates(
+            query_text, filters=_filters, phase1_limit=phase1_limit,
+            fts_prefilter=fts_prefilter, fts_k=fts_k)
+        phase1_stats['routes_only'] = False
     phase1_stats["ms"] = round((time.time() - t_p1) * 1000, 1)
     total_filtered = len(candidates)
 
@@ -2361,7 +3340,7 @@ def retrieve(
     embed_stats = _embed_candidates(candidates)
 
     # Phase2
-    rank_stats = {}
+    # （`rank_stats` 在 Phase1 之前就建好了：新路径要把 `phase1_routes` 逐路贡献写进去）
     # Phase2 池大小 = max(配置的池下限, 调用方要的条数, MMR 需要的池)。
     # 排序本来就对全部候选算完了，多返回只是少截一次，**不额外花钱**
     # （实测 5,871 行库上 ranked 1166 条仍只要 55ms）。
@@ -2504,11 +3483,65 @@ def retrieve(
         except Exception as error:  # noqa: BLE001 - 扩展失败绝不能拖垮检索
             rank_stats["prf_error"] = f"{type(error).__name__}: {error}"
 
-    # ---- 四路融合（V1.3 增量 1，默认关）----
+    # ---- 四路融合（V1.3 增量 1）----
     # 插在 Phase2 之后、cross-encoder 之前：这样最后那一环重排看到的是**融合后的池**
     # （架构图写的正是"四路 → RRF → top-30 → cross-encoder → top-15"）。
     # ⚠️ 融合会带进 Phase1 候选池之外的条目，所以这里**必须把过滤条件原样传给路4**。
-    if route_fuse and ranked:
+    #
+    # ★★ 2026-11-05 改判（Lead 同进程三臂实测）：`routes_only=True` 时**要跑第二段**，
+    #    即"候选层融合（`build_candidates_from_routes`）+ 交付层融合（这里）"**两段都保留**。
+    #
+    #    我最初的实现按契约 §3.2 把这一段跳过了（理由：同一信号投两票）。实测证明那是错的：
+    #      A 旧路径 top-10 保留 参照 / B 只做候选层融合 76.7% / **C 两段都做 93.3%**，
+    #      而"旧 vs 旧"的同进程噪声底是 97.3% ⇒ C 基本贴住天花板。
+    #    根因（也是我自己先量出来的）：候选层融合只决定"谁进池"，进池后名次由 Phase2 的
+    #      余弦决定、rerank 只吃 Phase2 的 top-30 —— 于是**结构路（实体/时间/词法）对交付顺序
+    #      彻底不发声**（实测：融合独有条目 0/30 题进入 Phase2 top-30）。
+    #      而 `routes.py` 模块头写明的设计意图正是"RRF 只看名次、免疫分数尺度不同"——
+    #      结构路命中的文档余弦天然偏低，只有名次融合才能把它们抬上来。
+    #    ⇒ 两段各司其职：**第一段定候选（治"1000 条上限"），第二段定交付顺序（让结构路发声）**。
+    #
+    # ⚠️ 必须同时下传 `allowed_ids`：实体路/时间路不接 `filters`，第二段物化会把过滤集外的
+    #    id 拉回来 —— 那就是旧路径 `layer='cold'` 漏 2 条 warm 的既有 bug（两段融合会把它带回来）。
+    #    `allowed_ids` 在 `fused` 物化**之前**裁剪，`None` 时行为与改动前逐字相同。
+    _allowed_ids = None
+    if routes_only and _routes_info is not None:
+        _raw_allowed = _routes_info.pop('_allowed_ids', None)
+        if _raw_allowed:
+            _allowed_ids = set(_raw_allowed)
+    if routes_only:
+        if route_fuse and ranked:
+            try:
+                ranked = fuse_routes(
+                    query_text, ranked,
+                    filters={'task_types': auto_task_types,
+                             'time_buckets': auto_time_buckets,
+                             'layer': auto_layer,
+                             'core_entity_any': auto_entity_any,
+                             # ★ 必须一起传：否则词法路（路4）会**绕过** session 限定，
+                             #   在全库 24,000 条里按词法命中塞进别题的会话 ——
+                             #   这正是 `_filter_where` 抽出来时防的那类"显式过滤被旁路"。
+                             'session_ids': session_ids},
+                    stats=rank_stats, routes=_want_routes, legacy=routes_legacy,
+                    q_lang=_q_lang, lang_gate=routes_lang_gate,
+                    time_order=routes_time_order,
+                    allowed_ids=_allowed_ids)
+                total_ranked = len(ranked)
+                # 用能说清「两段融合」的字段，不留会误导人的旧标记
+                # （原来这里写的是 `legacy_fuse_skipped=True`，现在语义已反了）
+                rank_stats['fuse_stage'] = 'two_pass'
+                rank_stats['fuse_after_phase2'] = True
+            except Exception as error:             # noqa: BLE001 - 旁路增强绝不拖垮检索
+                rank_stats['routes_error'] = f'{type(error).__name__}: {error}'
+                rank_stats['fuse_stage'] = 'two_pass_failed'
+                rank_stats['fuse_after_phase2'] = False
+        else:
+            # `routes_enabled=false`（或 phase2 交空）→ 只有候选层那一次融合。
+            # 这不是"跳过"，是配置关掉了第二段；标记要说清楚，别让人误读成旧行为。
+            rank_stats['fuse_stage'] = 'candidate_only'
+            rank_stats['fuse_after_phase2'] = False
+    elif route_fuse and ranked:
+        # ★ 旧路径：**逐字保留**（`allowed_ids` 不传 = 不裁剪 = 与改动前完全一致）
         try:
             ranked = fuse_routes(
                 query_text, ranked,

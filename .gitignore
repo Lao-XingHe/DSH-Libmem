@@ -32,3 +32,15 @@ authority/private.yaml
 *.bak
 *.bak-*
 
+# ==== 2026-11-30（v1.4.0 发布）：补漏 ====
+# Python 字节码缓存 / 编译产物（内核 v2 与本机脚本都会生成）。
+# 注：历史提交里已跟踪的 *.pyc 不删（只加忽略，不删历史）。
+__pycache__/
+*.pyc
+
+# 本地改文件前留的 *.before-* 备份（如 recall.js.before-k5），一次性的，不是源码。
+*.before-*
+
+# WorkBuddy 本机工作笔记（不属于发布树）。
+.workbuddy/
+

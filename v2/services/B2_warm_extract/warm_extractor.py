@@ -201,9 +201,15 @@ def extract_warm_from_date(date_str: str, llm) -> int:
     total = len(entries)
     for i, entry in enumerate(entries):
         user = entry.get("user", ""); assistant = entry.get("assistant", "")
-        if len(user) < 10:
+        # ★ 2026-11-06 修：原先只看 `len(user) < 10` 就整轮跳过，实测造成**实质内容丢失**——
+        #   用户说"继续/搞定了"（2~9 字），助手回了 2,000~8,000 字，整轮永久不入库、
+        #   检索永远说"没有记录"。实测：冷库 686 条里 101 条没进温层，其中 82 条(81%)
+        #   是这条规则拦下的，57 条属于"用户短 + 助手 ≥500 字"，正文合计 12.7 万字符。
+        #   修法：**只在"用户短且助手也短"时才跳过**（寒暄/确认类），有实质内容就提炼。
+        #   证据：eval/20261106-lis-fix/work/lead/quantify_loss.py
+        if len(user) < 10 and len(assistant) < 400:
             if i % 50 == 0:
-                _eprint(f"  [{i+1}/{total}] 跳过（用户消息过短）")
+                _eprint(f"  [{i+1}/{total}] 跳过（用户与助手都很短）")
             continue
         if _is_error_response(assistant):
             if i % 20 == 0:
@@ -248,6 +254,17 @@ def extract_warm_from_date(date_str: str, llm) -> int:
                         note=f'{date_str}')
     except Exception:                       # noqa: BLE001
         pass
+    # ★ 2026-11-06（A 组 · 工作段改造）：提炼完某天 → 重算该天的**工作段**（派生层）。
+    #   为什么挂在这里：段的原料是「当天冷库轮次 + 温层 entities」，而这两样在本函数返回时才是齐的。
+    #   三条纪律：① 派生层（只写 segments.db，不删不改任何原有数据）；
+    #            ② 失败绝不影响提炼结果（所以整套包在 try 里，异常只打日志）；
+    #            ③ 可整体推倒重算（segmenter.recompute_segments / drop_segments）。
+    try:
+        from services.B2_warm_extract.segmenter import recompute_segments
+        _seg = recompute_segments(date_str)
+        _eprint(f"  [工作段] {date_str}: 重算 {_seg.get('segments', 0)} 段")
+    except Exception as _e:                 # noqa: BLE001
+        _eprint(f"  [工作段] 重算失败（不影响提炼）：{_e}")
     return new_count
 
 def load_all_warm_entries() -> list:

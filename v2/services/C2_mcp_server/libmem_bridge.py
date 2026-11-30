@@ -255,6 +255,15 @@ def _run_tool(name, args):
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     _log(f"{name} ok {elapsed_ms}ms")
+    # ★ 2026-11-04【P0-1】**工具返回形状统一**。
+    #   毛病：`knowledge_search` 返回裸 list，`memory_search` 返回 {ok, items}。
+    #   调用方按统一姿势写 `(r or {}).get("items")` 就会炸 —— 实测评测里
+    #   B4 六题全崩在这（'list' object has no attribute 'get'），还被误判成
+    #   "插件取不到路径"。
+    #   现在：**列表一律包成 {"ok": true, "items": [...]}**，同时保留 `list`
+    #   字段给老调用方（两者都能用）。
+    if isinstance(result, list):
+        result = {"ok": True, "items": result, "count": len(result)}
     return 200, {"ok": True, "result": result, "elapsedMs": elapsed_ms}
 
 

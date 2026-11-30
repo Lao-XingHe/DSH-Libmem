@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>记忆 · 二级界面设计稿 | LibMem v1.3</title>
+<!--
+  ============================================================================
+  SOURCE / 源码版 —— LibMem v1.3「记忆」二级界面 · 效果稿
+  ----------------------------------------------------------------------------
+  · 本目录是可读、可维护的源码，用相对路径引用 css/ 与 js/。
+    根目录的 ../memory-ui-v1.3.html 是 build.py 内联打包后的单文件交付版，
+    两者内容一致；改完源码运行 `python build.py` 重新生成。
+  · ⚠️ 这只是「效果参考」。HTML 是展示载体，插件本身不是浏览器：
+    实现方要还原的是视觉规范 / 信息架构 / 交互行为，不要把本页嵌进 WebView，
+    也不要照搬 DOM 结构、示例数字或演示用的接口写法。详见 ../HANDOFF.md。
+  · 与生产代码完全隔离：不参与构建、不注册任何宿主插槽、不发网络请求。
+
+  结构索引（组件边界用 [C*] 标注）：
+    [C0] SVG 图标精灵          [C1] 标题栏        ┐
+    [C2] 一级侧栏              宿主外壳，仅作比例参照，实现时忽略
+    [C3] 顶栏（面包屑 + 工具）  [C4] 页头（标题 / 徽章 / 状态）
+    [C5] 二级菜单 subnav（5 项，纵向；窄屏转横向）
+    [C6] 内容区：5 个 .pane，每个 .pane 就是一个独立组件边界
+         [C6.1] 总览 [C6.2] 检索 [C6.3] 馆藏 [C6.4] 运行 [C6.5] 设置
+    [C7] 页脚   [C8] 设计说明抽屉   [C9] toast
+  ============================================================================
+-->
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/layout.css">
+<link rel="stylesheet" href="css/components.css">
+<link rel="stylesheet" href="css/views.css">
+</head>
+<body>
+
+<!-- [C0] SVG 图标精灵：symbol + use，零外部资源 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21h-4v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3v-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.5V3h4v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.5 1h.1v4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-13.7-5.7L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 13.7 5.7L20 16"/><path d="M20 20v-4h-4"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-plugin" viewBox="0 0 24 24"><path d="m12 2 3 3 4-.5L18.5 9l2.5 3-2.5 3 .5 4.5-4-.5-3 3-3-3-4 .5L5.5 15 3 12l2.5-3L5 4.5l4 .5 3-3z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 19V5M4 19h16"/><path d="M8 15l4-5 3 3 5-7"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 8.7 8 11 4.6-2.3 8-6 8-11V5l-8-3z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2 20h20L12 3z"/><path d="M12 9v5M12 17h.01"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+
+  <!-- [C1] 标题栏（宿主外壳，实现时忽略） -->
+  <div class="titlebar">
+    <div class="tb-left"><span class="tb-appmark"></span><span>应用</span><b>编辑</b></div>
+    <div class="tb-right">
+      <button class="tb-btn" aria-label="最小化">—</button>
+      <button class="tb-btn" aria-label="最大化">□</button>
+      <button class="tb-btn" aria-label="关闭">✕</button>
+    </div>
+  </div>
+
+  <!-- [C2] 一级侧栏（宿主外壳，仅作比例参照，实现时忽略） -->
+  <aside class="rail">
+    <div class="brand">
+      <span class="brand-mark"><svg width="14" height="14" style="fill:none;stroke:currentColor;stroke-width:2"><path d="M4 12c4-6 8 6 16-4"/></svg></span>
+      <span>deepseek<small>HARNESS</small></span>
+    </div>
+    <button class="new-chat"><svg class="ico" width="14" height="14"><use href="#i-plus"/></svg><span>新会话</span></button>
+    <nav class="nav-group">
+      <button class="nav-item"><svg class="ico" width="16" height="16"><use href="#i-plugin"/></svg><span>插件</span></button>
+      <button class="nav-item"><svg class="ico" width="16" height="16"><use href="#i-clock"/></svg><span>自动化任务</span></button>
+      <button class="nav-item is-active"><svg class="ico" width="16" height="16"><use href="#i-book"/></svg><span>记忆</span></button>
+      <button class="nav-item"><svg class="ico" width="16" height="16"><use href="#i-chart"/></svg><span>OCG 余量查询</span></button>
+      <button class="nav-item"><svg class="ico" width="16" height="16"><use href="#i-more"/></svg><span>更多</span></button>
+    </nav>
+    <div class="rail-label"><span>工作区</span><span class="rail-tools"><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-search"/></svg><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-folder"/></svg></span></div>
+    <div class="workspace-list">
+      <div class="ws-folder"><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.6"><use href="#i-folder"/></svg>qwen 模型</div>
+      <div class="ws-folder"><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.6"><use href="#i-folder"/></svg>画图</div>
+      <div class="ws-folder"><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.6"><use href="#i-folder"/></svg>日常</div>
+      <div class="ws-item"><span>联网搜索与 DS 额度使用</span><span class="ago">7 分钟</span></div>
+      <div class="ws-item"><span>测试记忆系统检索速度</span><span class="ago">3 小时</span></div>
+      <div class="ws-item"><span>接入 DeepSeek Harness API</span><span class="ago">5 小时</span></div>
+      <div class="ws-item"><span>完善 Gitee README 机制说明</span><span class="ago">8 天</span></div>
+      <div class="ws-item"><span>整理记忆插件无关文件</span><span class="ago">1 分钟</span></div>
+    </div>
+    <div class="rail-foot"><span class="avatar"></span><span>本地工作区 · 已连接</span></div>
+  </aside>
+
+  <!-- [C3] 舞台：顶栏 + 页头 + 内容区 + 页脚 -->
+  <div class="stage">
+
+    <!-- [C3] 顶栏：面包屑 + 刷新 / 主题 / 说明 -->
+    <header class="topbar">
+      <div class="crumbs"><span>应用</span><span class="sep">/</span><strong>记忆</strong><span class="sep">/</span><span id="crumb-current">总览</span></div>
+      <div class="top-actions">
+        <span class="chip mono" id="stamp">上次更新 18:10:13</span>
+        <button class="icon-btn" id="btn-refresh" title="刷新（演示）"><svg width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.8"><use href="#i-refresh"/></svg></button>
+        <button class="icon-btn" id="btn-theme" title="切换深浅主题"><svg width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.8"><use href="#i-sun"/></svg></button>
+        <button class="icon-btn" id="btn-notes" title="设计说明"><svg width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.8"><use href="#i-info"/></svg></button>
+      </div>
+    </header>
+
+    <!-- [C4] 页头：标题 + 版本徽章 + 服务状态 -->
+    <div class="page-head">
+      <div class="head-line">
+        <h1>记忆</h1>
+        <span class="head-badge">LibMem v1.3</span>
+        <span class="health-pill"><span class="dot ok pulse"></span>服务在线</span>
+      </div>
+      <p class="head-sub">基于图书馆学 LIS 的长期记忆系统 <em>—— 冷库 / 温提炼 / 检索 / 编目</em></p>
+    </div>
+
+    <div class="page-body">
+
+      <!-- [C5] 二级菜单：data-view 的值对应 .pane-<name> -->
+      <nav class="subnav" aria-label="记忆二级菜单">
+        <div class="subnav-title">记忆工作台</div>
+        <div class="subnav-list" id="subnav">
+          <button class="subnav-item is-active" data-view="overview">
+            <svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-activity"/></svg>
+            <span class="sub-label">总览</span><span class="count">01</span>
+          </button>
+          <button class="subnav-item" data-view="search">
+            <svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-search"/></svg>
+            <span class="sub-label">检索</span><span class="count">02</span>
+          </button>
+          <button class="subnav-item" data-view="catalog">
+            <svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-layers"/></svg>
+            <span class="sub-label">馆藏</span><span class="count">03</span>
+          </button>
+          <button class="subnav-item" data-view="runtime">
+            <svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-database"/></svg>
+            <span class="sub-label">运行</span><span class="count">04</span>
+          </button>
+          <button class="subnav-item" data-view="settings">
+            <svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-settings"/></svg>
+            <span class="sub-label">设置</span><span class="count">05</span>
+          </button>
+        </div>
+        <div class="subnav-note">
+          <div class="k">内核链路</div>
+          <div class="v">冷库 → 温提炼 → 双门检索 → 编目<br>四个环节均在线</div>
+          <div class="dotline"><i></i><i></i><i></i><i></i></div>
+        </div>
+      </nav>
+
+      <!-- [C6] 内容区：下面 5 个 .pane 各是一个独立组件边界 -->
+      <main class="view" id="view">
+        <div class="view-inner">
+
+          <!-- [C6.1] 总览：KPI → 决策漏斗 → 最近判断 / 链路健康 -->
+          <section class="pane" id="pane-overview">
+            <div class="section-label">此刻</div>
+            <div class="grid grid-4 ov-hero">
+              <div class="kpi is-ok">
+                <div class="kpi-label"><span class="dot ok pulse"></span>服务状态</div>
+                <div class="kpi-value">在线</div>
+                <div class="kpi-sub">spawned · <b>22 个</b>工具已注册</div>
+              </div>
+              <div class="kpi">
+                <div class="kpi-label"><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-layers"/></svg>馆藏条数</div>
+                <div class="kpi-value">1,284</div>
+                <div class="kpi-sub">8 个一级类 · 未细分 <b>9.4%</b></div>
+              </div>
+              <div class="kpi is-accent">
+                <div class="kpi-label">嵌入延迟 · bge-m3</div>
+                <div class="kpi-value">78<small>ms</small></div>
+                <div class="bar" style="margin-top:10px"><i style="width:42%"></i></div>
+              </div>
+              <div class="kpi">
+                <div class="kpi-label">重排延迟 · reranker</div>
+                <div class="kpi-value">19<small>ms</small></div>
+                <div class="bar is-blue" style="margin-top:10px"><i style="width:18%"></i></div>
+              </div>
+            </div>
+
+            <div class="card ov-funnel" style="margin-bottom:14px">
+              <div class="card-head">
+                <div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-zap"/></svg>自动回忆 · 决策漏斗</div>
+                <div style="display:flex;gap:7px;flex-wrap:wrap">
+                  <span class="chip accent">自动判断 · smart</span>
+                  <span class="chip ok">纪律 开</span>
+                </div>
+              </div>
+              <div class="funnel">
+                <div class="funnel-step"><div class="f-label">判断</div><div class="f-value">2</div><div class="f-sub">点名 0</div></div>
+                <div class="funnel-step"><div class="f-label">翻记忆</div><div class="f-value accent">1</div><div class="f-sub">回溯 1 · 问句 0</div></div>
+                <div class="funnel-step"><div class="f-label">注入</div><div class="f-value blue">38</div><div class="f-sub">累计条数</div></div>
+                <div class="funnel-step"><div class="f-label">采用</div><div class="f-value muted">0</div><div class="f-sub">待回报</div></div>
+                <div class="funnel-step"><div class="f-label">失败</div><div class="f-value muted">0</div><div class="f-sub">检索护栏正常</div></div>
+              </div>
+              <div class="card-foot">档位为 <span class="u-mono">smart</span>：点名与回溯词、问句、长消息都翻；寒暄与斜杠命令不翻。</div>
+            </div>
+
+            <div class="grid grid-2 ov-split">
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-clock"/></svg>最近判断</div><span class="card-hint">本会话</span></div>
+                <div class="timeline">
+                  <div class="tl-item is-active">
+                    <span class="tl-dot"></span>
+                    <div class="tl-time">18:10:13</div>
+                    <div class="tl-main"><strong>不翻</strong> <span class="u-dim">· no-signal · 39 字</span></div>
+                  </div>
+                  <div class="tl-item">
+                    <span class="tl-dot"></span>
+                    <div class="tl-time">18:09:44</div>
+                    <div class="tl-main"><strong>翻</strong> <span class="u-dim">· 回溯词「上次」· 命中 5 条</span></div>
+                  </div>
+                  <div class="tl-item">
+                    <span class="tl-dot"></span>
+                    <div class="tl-time">18:08:02</div>
+                    <div class="tl-main"><strong>注入 5 条</strong> <span class="u-dim">· 带出处，要求用了就回报</span></div>
+                  </div>
+                </div>
+                <div class="quote"><span class="q-label">最近翻到</span>你可以联网搜索吗？可以调用本地 vds 的 key 做搜索吗？我用上了 opencode 的套餐有价值 100 美元的 DS 额度，多…</div>
+              </div>
+
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-activity"/></svg>链路健康</div><span class="chip ok">近 24h 无异常</span></div>
+                <div class="chain">
+                  <div class="chain-node"><div class="cn-top"><span class="dot ok"></span>冷库</div><div class="cn-val">1,284</div><div class="cn-sub">条原始记忆</div></div>
+                  <div class="chain-node"><div class="cn-top"><span class="dot ok"></span>温提炼</div><div class="cn-val">128</div><div class="cn-sub">已写轮数</div></div>
+                  <div class="chain-node"><div class="cn-top"><span class="dot ok"></span>检索</div><div class="cn-val">78<small class="u-dim" style="font-size:11px"> ms</small></div><div class="cn-sub">嵌入耗时</div></div>
+                  <div class="chain-node"><div class="cn-top"><span class="dot ok"></span>编目</div><div class="cn-val">8</div><div class="cn-sub">一级类目</div></div>
+                </div>
+                <svg class="spark" viewBox="0 0 400 62" preserveAspectRatio="none" aria-label="近 24 小时注入趋势">
+                  <line class="gridline" x1="0" y1="15" x2="400" y2="15"/>
+                  <line class="gridline" x1="0" y1="38" x2="400" y2="38"/>
+                  <line class="gridline" x1="0" y1="60" x2="400" y2="60"/>
+                  <path class="area" d="M0 48 L34 44 L68 50 L102 34 L136 38 L170 22 L204 30 L238 18 L272 26 L306 12 L340 20 L374 9 L400 14 L400 62 L0 62 Z"/>
+                  <path class="line" d="M0 48 L34 44 L68 50 L102 34 L136 38 L170 22 L204 30 L238 18 L272 26 L306 12 L340 20 L374 9 L400 14"/>
+                  <circle class="peak" cx="374" cy="9" r="3"/>
+                </svg>
+                <div class="mini-legend"><span><span class="dot ok"></span>注入条数 / 小时</span><span class="u-faint">峰值 14 · 均值 8</span></div>
+              </div>
+            </div>
+
+            <div class="pathbar" style="margin-top:14px">
+              <svg width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-folder"/></svg>
+              <span class="p-text" id="data-path">D:\Deepseek Harness\dsh-libmem\v2</span>
+              <button class="btn ghost sm" id="btn-copy"><svg width="13" height="13" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-copy"/></svg>复制</button>
+            </div>
+          </section>
+
+          <!-- [C6.2] 检索：试搜框 + 示例词 + 命中卡列表 -->
+          <section class="pane" id="pane-search" hidden>
+            <div class="search-hero">
+              <div class="s-title">试搜一句</div>
+              <div class="s-sub">一次查记忆 + 知识库，命中会标出来源与日期 · 对应 <span class="u-mono">/libmem/search</span></div>
+              <div class="search-box">
+                <svg width="18" height="18" style="fill:none;stroke:currentColor;stroke-width:1.8"><use href="#i-search"/></svg>
+                <input id="search-input" type="text" placeholder="输入一句话，回车检索记忆…" autocomplete="off">
+                <span class="kbd">Ctrl K</span>
+                <button class="btn primary sm" id="btn-search">检索</button>
+              </div>
+              <div class="suggest">
+                <span class="label">试试</span>
+                <button data-q="流云太极 无极">流云太极 无极</button>
+                <button data-q="LibMem 记忆">LibMem 记忆</button>
+                <button data-q="联网搜索 额度">联网搜索 额度</button>
+                <button data-q="上次 检索速度">上次 检索速度</button>
+              </div>
+            </div>
+
+            <div class="result-head">
+              <span class="r-count">命中 <b id="hit-count">3</b> 条 · 耗时 <span class="u-mono">84 ms</span></span>
+              <span style="display:flex;gap:7px"><span class="chip">记忆 + 知识库</span><span class="chip blue">双门检索</span></span>
+            </div>
+            <div id="hit-list"></div>
+            <div class="empty" id="hit-empty" hidden>
+              <svg class="ico" width="26" height="26" style="fill:none;stroke:currentColor;stroke-width:1.5"><use href="#i-search"/></svg>
+              没有命中。换个说法，或者只留一个关键词试试呢。
+            </div>
+            <div class="callout accent" style="margin-top:16px">
+              <svg class="ico" width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-shield"/></svg>
+              <div>检索护栏：模型服务不可用时检索会退化成噪声分，但<b>不会返回空</b>；结果里同时给出 <span class="u-mono">enrichment</span>（该对象的全集条数 / 引文边），提醒「你看到的只是冰山一角」。</div>
+            </div>
+          </section>
+
+          <!-- [C6.3] 馆藏：概览 + 分类分布 / 二级筛选 / 条目 + 目录健康 -->
+          <section class="pane" id="pane-catalog" hidden>
+            <div class="section-label">馆藏总览</div>
+            <div class="grid grid-3" style="margin-bottom:14px">
+              <div class="kpi"><div class="kpi-label">总条数</div><div class="kpi-value">1,284</div><div class="kpi-sub">冷库 + 知识库款目</div></div>
+              <div class="kpi"><div class="kpi-label">一级类目</div><div class="kpi-value">8</div><div class="kpi-sub">含「其他」兜底类</div></div>
+              <div class="kpi is-ok"><div class="kpi-label">未细分比例</div><div class="kpi-value">9.4<small>%</small></div><div class="kpi-sub">健康值 ≤ 15%</div></div>
+            </div>
+
+            <div class="catalog-grid">
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-layers"/></svg>分类分布</div><span class="card-hint">点击翻目录</span></div>
+                <div class="cat-list" id="cat-list"></div>
+              </div>
+              <div class="card">
+                <div class="card-head">
+                  <div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-book"/></svg><span id="cat-title">软件与代码</span> · 最近条目</div>
+                  <span class="card-hint" id="cat-count">412 条</span>
+                </div>
+                <div class="sub-chips" id="sub-chips"></div>
+                <div id="entry-list"></div>
+                <div class="card-foot">二级类目来自通用骨架 + 馆藏高频词；三级不做，再往下用「主题词 + 时间」浏览。</div>
+              </div>
+            </div>
+
+            <div class="section-label">目录健康</div>
+            <div class="health-grid">
+              <div class="health-item"><div class="h-k">未细分比例</div><div class="h-v ok">9.4% · 健康</div></div>
+              <div class="health-item"><div class="h-k">单一大类占比</div><div class="h-v ok">32.1% · 健康</div></div>
+              <div class="health-item"><div class="h-k">每类二级数</div><div class="h-v ok">3~8 个 · 健康</div></div>
+            </div>
+            <div class="callout" style="margin-top:14px">
+              <svg class="ico" width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-alert"/></svg>
+              <div>目录每半年复审一次（做梦模式让 4B 提方案、人工确认）；<span class="u-mono">其他</span> 占比超过 15% 说明词表覆盖不足。</div>
+            </div>
+          </section>
+
+          <!-- [C6.4] 运行：服务 / 模型 / 写入侧 / 运维操作 -->
+          <section class="pane" id="pane-runtime" hidden>
+            <div class="grid grid-2 runtime-grid" style="margin-bottom:14px">
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-activity"/></svg>服务</div><span class="chip ok"><span class="dot ok"></span>健康</span></div>
+                <div class="kv">
+                  <div class="k">状态</div><div class="v">在线 · <span class="u-mono">spawned</span></div>
+                  <div class="k">PID</div><div class="v mono">13688</div>
+                  <div class="k">版本</div><div class="v mono">LibMem/1.3</div>
+                  <div class="k">调用 / 失败</div><div class="v">6 次 / <span style="color:var(--ok)">0</span> 次</div>
+                  <div class="k">重启</div><div class="v">0 次</div>
+                  <div class="k">冷库轮询</div><div class="v">已启动 · <span class="u-mono">cold vault poller</span></div>
+                </div>
+                <div class="pathbar" style="margin-top:14px">
+                  <svg width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-folder"/></svg>
+                  <span class="p-text">D:\Deepseek Harness\dsh-libmem\v2\data\cold_vault</span>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-zap"/></svg>模型服务</div><span class="card-hint">真探活</span></div>
+                <div class="metric-line"><span class="m-name">嵌入 bge-m3</span><div class="bar is-ok"><i style="width:42%"></i></div><span class="m-val ok">ok · 78 ms</span></div>
+                <div class="metric-line"><span class="m-name">重排 reranker</span><div class="bar is-blue"><i style="width:18%"></i></div><span class="m-val ok">ok · 19 ms</span></div>
+                <div class="metric-line"><span class="m-name">本地 4B</span><div class="bar"><i style="width:0%"></i></div><span class="m-val off">未加载</span></div>
+                <div class="setting-row" style="margin-top:10px">
+                  <div><div class="s-title">需要时自动拉起</div><div class="s-desc">卸载后第一次检索 / 提炼自动把模型拉回来（约 2 秒）</div></div>
+                  <button class="switch" role="switch" aria-checked="true" data-switch="autoload" aria-label="需要时自动拉起"></button>
+                </div>
+                <div class="btn-row" style="margin-top:12px">
+                  <button class="btn danger sm" data-demo="卸载模型">卸载模型</button>
+                  <button class="btn ghost sm" data-demo="拉起模型">拉起模型</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card" style="margin-bottom:14px">
+              <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-database"/></svg>写入侧 · 冷库</div><span class="card-hint">会话落盘</span></div>
+              <div class="stat-strip">
+                <div><div class="s-k">已写</div><div class="s-v">128 <small class="u-dim" style="font-size:11px">轮</small></div></div>
+                <div><div class="s-k">跳过</div><div class="s-v">4</div></div>
+                <div><div class="s-k">失败</div><div class="s-v">0</div></div>
+                <div><div class="s-k">轮询文件</div><div class="s-v">3</div></div>
+              </div>
+              <div class="card-foot">最近落盘 <span class="u-mono">18:09:58 · qwen 模型 / 测试记忆系统检索速度</span></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-refresh"/></svg>运维操作</div><span class="chip amber">有副作用 · 需同源栅栏</span></div>
+              <div class="btn-row">
+                <button class="btn sm" data-demo="温提炼">温提炼</button>
+                <button class="btn sm" data-demo="重建知识库索引">重建知识库索引</button>
+                <button class="btn ghost sm" data-demo="刷新状态">刷新状态</button>
+              </div>
+              <div class="callout" style="margin-top:14px">
+                <svg class="ico" width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-shield"/></svg>
+                <div>生产里这些动作走 <span class="u-mono">/libmem/action</span>，只接受回环 Host + 同源 Origin；设计稿里的按钮只做演示，不会真的执行。</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- [C6.5] 设置：四档回忆卡 + 开关 + 只读信息 -->
+          <section class="pane" id="pane-settings" hidden>
+            <div class="card" style="margin-bottom:14px">
+              <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-zap"/></svg>自动回忆档位</div><span class="chip accent">当前 smart</span></div>
+              <div class="mode-grid" id="mode-grid"></div>
+              <div class="callout accent" style="margin-top:14px">
+                <svg class="ico" width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-info"/></svg>
+                <div>切换立即生效，重启后回到 <span class="u-mono">cordis.patch.yml</span> 的配置值。四档文案直接取自 <span class="u-mono">lib/recall.js</span> 的 <span class="u-mono">RECALL_MODES</span>，界面不再自己编。</div>
+              </div>
+            </div>
+
+            <div class="grid grid-2 settings-grid">
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-settings"/></svg>运行期开关</div></div>
+                <div class="setting-row">
+                  <div><div class="s-title">记忆纪律</div><div class="s-desc">要求读块 / 引用出处 / 用了就回报</div></div>
+                  <button class="switch" role="switch" aria-checked="true" data-switch="discipline" aria-label="记忆纪律"></button>
+                </div>
+                <div class="setting-row">
+                  <div><div class="s-title">模型自动拉起</div><div class="s-desc">卸载后按需把 bge 与 4B 拉回显存</div></div>
+                  <button class="switch" role="switch" aria-checked="true" data-switch="autoload2" aria-label="模型自动拉起"></button>
+                </div>
+                <div class="setting-row">
+                  <div><div class="s-title">状态自动刷新</div><div class="s-desc">每 15 秒拉一次 status 与 facets</div></div>
+                  <button class="switch" role="switch" aria-checked="true" data-switch="poll" aria-label="状态自动刷新"></button>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-head"><div class="card-title"><svg class="ico" width="16" height="16" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-info"/></svg>只读信息</div></div>
+                <div class="kv">
+                  <div class="k">内核版本</div><div class="v mono">LibMem v1.3</div>
+                  <div class="k">配置来源</div><div class="v mono">cordis.patch.yml → recall.mode</div>
+                  <div class="k">数据根目录</div><div class="v mono">D:\Deepseek Harness\dsh-libmem\v2\data</div>
+                  <div class="k">接口前缀</div><div class="v mono">/libmem/status · /libmem/facets<br>/libmem/search · /libmem/action</div>
+                  <div class="k">工具数</div><div class="v">22 个（MCP 注册）</div>
+                </div>
+              </div>
+            </div>
+            <div class="callout" style="margin-top:14px">
+              <svg class="ico" width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.7"><use href="#i-alert"/></svg>
+              <div>当前生产页面的设置页刻意「只呈现、不误触」——避免不小心关掉自动回忆。设计稿把档位做成可点的卡片，是为评估视觉；真接入时建议保留二次确认。</div>
+            </div>
+          </section>
+
+        </div>
+      </main>
+    </div>
+
+    <!-- [C7] 页脚：隔离声明 -->
+    <footer class="foot">
+      <span><span class="foot-tag">效果参考稿</span> 示例数据 · 纯静态预览 · 不参与插件构建</span>
+      <span>给实现方的拆解见 <span class="u-mono">HANDOFF.md</span></span>
+    </footer>
+  </div>
+</div>
+
+<!-- [C8] 设计说明抽屉 -->
+<div class="drawer-mask" id="drawer-mask"></div>
+<aside class="drawer" id="drawer" aria-label="设计说明">
+  <div class="drawer-head">
+    <h2>设计说明</h2>
+    <button class="icon-btn" id="btn-drawer-close" aria-label="关闭"><svg width="15" height="15" style="fill:none;stroke:currentColor;stroke-width:1.8"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="drawer-body">
+    <h3>先看原来哪里别扭</h3>
+    <ul>
+      <li>三个小标签像按钮，撑不起「二级菜单」的层级感；</li>
+      <li>概览把服务、模型、回忆三块全堆成 <code>label : value</code>，字迹一样大，找不到重点；</li>
+      <li>编目只有两个数字 + 一列文字，设置页几乎空的；</li>
+      <li>老面板里好用的「试搜一句 / 翻目录 / 四档切换 / 显存控制」，新页面没接出来。</li>
+    </ul>
+
+    <h3>这版怎么改</h3>
+    <ul>
+      <li><b>纵向二级菜单</b>：总览 / 检索 / 馆藏 / 运行 / 设置，与宿主一级侧栏形成明确两级；窄屏自动变横向；</li>
+      <li><b>先给结论再给细节</b>：概览顶部四个大数字，自动回忆改成「判断 → 翻 → 注入 → 采用 → 失败」漏斗；</li>
+      <li><b>把能力接出来</b>：检索页放试搜与命中卡，馆藏页放类目条 + 二级类筛选 + 条目，运行页放热操作；</li>
+      <li><b>设置用真实文案</b>：四档说明直接来自 <code>RECALL_MODES</code>，不另编一套；</li>
+      <li><b>视觉</b>：墨底 + 青瓷强调色、克制的分层与 1px 细线、大数字用等宽数字、状态色只用于状态。右上角可切浅色。</li>
+    </ul>
+
+    <h3>菜单 ↔ 内容分工</h3>
+    <ul>
+      <li><b>总览</b>：服务 / 馆藏 / 模型耗时一眼看完，再往下看自动回忆的过程与链路健康；</li>
+      <li><b>检索</b>：试搜一句，命中卡给出日期、来源、类型、出处与相关度；</li>
+      <li><b>馆藏</b>：一级类分布条 → 二级类筛选 → 条目列表，末尾给目录健康；</li>
+      <li><b>运行</b>：服务状态、模型显存、写入侧统计、有副作用的运维操作；</li>
+      <li><b>设置</b>：四档自动回忆、运行期开关、只读信息。</li>
+    </ul>
+
+    <h3>这个效果是怎么做出来的</h3>
+    <ul>
+      <li>先定<b>设计令牌</b>：颜色 / 圆角 / 字体 / 状态色集中在 <code>:root</code>，浅色主题只覆盖同名变量；</li>
+      <li>再搭<b>两列骨架</b>：左二级菜单、右独立滚动内容区，页头固定、页脚不参与滚动；</li>
+      <li><b>积木化</b>：卡片 / KPI / 标签 / 按钮 / 开关 / 进度条复用，每页只写自己的间距；</li>
+      <li><b>数据驱动</b>：四档卡、类目条、命中卡都由示例数据生成，不手写每一条；</li>
+      <li><b>状态只有四个</b>：当前页 / 主题 / 一级类 / 二级类，变化就重绘对应容器；</li>
+      <li>完整拆解与跨技术栈对应表见同目录 <code>HANDOFF.md</code>。</li>
+    </ul>
+
+    <div class="notice">
+      <b>这是效果参考，不是要上线的网页</b><br>
+      目标插件不是浏览器应用：请不要把这张页面嵌进 WebView、不要照搬 DOM 或演示用的接口写法，也不要把示例数字当成真实数据。请用插件自己的技术栈还原<b>视觉规范 / 信息架构 / 交互行为</b>。本稿不发任何网络请求、不参与构建、不改任何生产文件。
+    </div>
+  </div>
+</aside>
+
+<!-- [C9] 轻提示 -->
+<div class="toast" id="toast" role="status"></div>
+
+<script src="js/mock-data.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
