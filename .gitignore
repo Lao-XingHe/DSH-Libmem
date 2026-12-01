@@ -8,6 +8,8 @@ node_modules/
 status.json
 watch-status.json
 poll-state.json
+# 2026-12-01：面板「开关记忆」的持久状态（本机是否关掉记忆；跟机器走，不是源码）
+memory-switch.json
 libmem-bridge.log
 libmem-bridge.err.log
 libmem-bridge.out.log
