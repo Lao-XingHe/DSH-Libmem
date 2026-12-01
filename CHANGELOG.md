@@ -3,6 +3,34 @@
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.1] · 2026-12-01
+
+> **主题：记忆条目台账化。** 二级菜单新增第 6 页「条目」：按日期分组、可按会话段翻、
+> 每条一个删除按钮。删除是**跨五层真删**（冷库原文 / 温层 / 索引 / 分段 / 向量缓存）——
+> 只删索引不删源，下一次提炼会把它原样建回来。
+
+### 新增
+
+- **「条目」页**（第 6 页）：日期区间（近 7 天 / 近 30 天 / 全部）+ 摘要关键词过滤；
+  每条显示创建时间（本地 HH:MM）、任务类型、类目、所属会话段、memory_id。
+- **「按会话」视图**：用 `segments.db` 的 `semantic_v4` 分段（788 段，覆盖 9-21 之后），
+  点一段列出该段全部条目。⚠️ **不是** DSH 会话 ID —— `memories.session_id` 至今全空，
+  要真会话得先在写入侧加字段并从会话日志回填。
+- **跨层删除** `memory_delete`：冷库原文行 → 温层行（`file_lock` + 原子写）→ header.db
+  （memories / 两张 FTS / 原文 meta / items / descriptions / mem_terms / citations /
+  succession）→ segments.db（分段成员 + 段内向量）→ embed_cache。返回每层删了几行，
+  并写一条 B7 `delete` 审计。
+- 新接口：`GET /libmem/entries`、`GET /libmem/sessions`；`POST /libmem/action` 新增
+  `delete_entry`（`delete_source` 默认 `true`）。
+
+### 说明
+
+- 4~8 月那批是 v1 迁来的行，冷库里没有对应原文 —— 删除只删记忆层，返回的 `warnings`
+  里会写明，不会谎报"原文已删"。
+- 界面确认框会写明"不可恢复"；确认在界面做（`window.confirm`），工具层直调**不再**二次确认。
+- 冒烟：`scratch/ui_smoke.mjs`（最小 React 替身渲染真数据）+ 删除链路在 `data` 副本里
+  验过 6 层全清（`scratch/delete_probe.py`）。
+
 ## [1.4.0] · 2026-11-30
 
 > **主题：检索默认全查。** 旧的「先判这句话该不该查」闸门按规范 S4 作废，改成

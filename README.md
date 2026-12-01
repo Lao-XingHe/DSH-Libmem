@@ -263,10 +263,10 @@ dsh-libmem/
 │   ├── index.js      插件入口：name / inject / Config / apply（先读写侧，再后台起服务，再注册工具）
 │   ├── config.js     配置 schema（schemastery）+ 默认值
 │   ├── service.js    服务托管：起 / 探活 / 退避重启 / 停 / 状态落盘 / 日志尾部回读
-│   ├── client.js     浏览器界面入口（五页二级界面：总览 / 检索 / 馆藏 / 运行 / 设置）
+│   ├── client.js     浏览器界面入口（六页二级界面：总览 / 检索 / 条目 / 馆藏 / 运行 / 设置）
 │   ├── http.js       HTTP 客户端（fetch + 超时 + 中断 + 错误分类）
 │   ├── tools.js      工具面定义（22 个，全部转发给 Python 侧同名工具）
-│   ├── panel.js      浮动胶囊注入 + `/libmem/*` 同源接口（status / facets / search / action）
+│   ├── panel.js      浮动胶囊注入 + `/libmem/*` 同源接口（status / facets / search / entries / sessions / action）
 │   ├── models.js     本地模型控制（卸载 / 需要时自动拉起）
 │   └── write/        B1 写入侧（dsh-cold-memory-watcher 的副本，见该目录 README.md）
 ├── bin/verify-libmem.mjs   自检（副本比对 + schema 编译 + 端到端调用 + 卸载）
@@ -607,7 +607,8 @@ python dsh-libmem\bin\dedupe-report.py --threshold 0.9
 记忆块每轮都变。混成一段会让每轮都重写前缀（成本直接上去）。
 
 它写死三条要求（照生图判断的教训：**禁止 + 给理由**，软话没用）：
-1. 块里有相关内容 → **当事实依据直接用**，带上出处（日期 / `memory_id`）；
+1. 块里有相关内容 → **当事实依据直接用**，出处写日期或一句话指代就够
+   （`memory_id` 只在取原文/回报时用，且收在回答末尾单独一行 —— 正文中间不夹 id）；
 2. 块里没有或不相关 → **不要硬凑**：不假装"我记得"，不拿摘要脑补原文，该说没有就说，
    然后换说法再 `libmem_search`，要细节用 `libmem_drilldown(depth=L2/L3)`；
 3. **真用上了就 `libmem_feedback` 回报 `memory_id`** —— 那是 count 唯一的来源。

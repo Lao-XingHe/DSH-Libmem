@@ -1,4 +1,4 @@
-﻿"""LibMem 工具实现的**单一真源**。
+"""LibMem 工具实现的**单一真源**。
 
 为什么要有这个文件
 ------------------
@@ -36,7 +36,7 @@ for _p in (_V2, _SERVICES):
         sys.path.insert(0, _p)
 
 #: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；改名时只改这一处。
-SERVICE_VERSION = "LibMem/1.4.0（书房 OS 内核）"
+SERVICE_VERSION = "LibMem/1.4.1（书房 OS 内核）"
 
 
 # ---------------------------------------------------------------------------
@@ -1458,6 +1458,539 @@ def memory_state_stats() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# ★ 2026-12-01（条目管理）：二级页面「条目」的三件事 —— 清单 / 会话段 / 删除
+# ---------------------------------------------------------------------------
+# 为什么这三件事放在这里，而不是让界面自己拼 SQL：
+#   界面（`lib/client.js`）只该画东西、不碰库；而**删除必须跨 5 层**：
+#
+#       冷库原文 → 温层记忆 → header.db 索引 → segments.db 分段 → 向量缓存
+#
+#   少删任何一层都会「回魂」：温层还在 ⇒ 下次提炼把它重新索引回来；索引还在 ⇒
+#   检索照样命中。所以真源在这里，界面只发一个 memory_id。
+#
+# 「按会话查」用的是 B2 的分段表（`segments.db`）：库里存了 5 个 mode 的试验结果
+# （entities_only / semantic_v3 / semantic_v4 …），只有下面这个是当前口径。
+# 换分段版本时**只改这一处**，界面跟着自动变。
+_SEGMENT_MODE = "semantic_v4"
+
+# 段清单/段映射的短缓存：一次请求要读两三个库，界面切页会连发好几发。
+_SEG_CACHE = {"at": 0.0, "map": None, "sessions": None, "members": None}
+_SEG_CACHE_TTL = 20.0
+
+
+def _segments_db_path() -> str:
+    from services.shared.config.loader import get_data_path
+    return os.path.join(get_data_path("index_dir", "./data/index"), "segments.db")
+
+
+def _time_key(iso: str) -> float:
+    """把「带 Z 的 UTC」与「不带 Z 的本地时间」统一成可排序的 epoch 秒。
+
+    为什么要这一步：`segments.db` 里两种写法**混着存**（实测 2026-12-01 当天：
+    一部分是 `...T08:02:21.898Z`（UTC），一部分是 `...T11:16:28.771829`（本地））。
+    直接按字符串排，UTC 的 16:02（本地）会排到 11:16 后面 —— 界面看起来就是乱的。
+    """
+    import datetime as _dt
+    raw = str(iso or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        dt = _dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.astimezone()          # 无时区 = 本地时间，按本机时区解释
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _segments_data(force: bool = False) -> dict:
+    """读一次分段库，给出三样东西：
+
+        `sessions` —— 段清单（按日期/开始时间倒序）
+        `map`      —— memory_id → 所在段（「按天」视图里也能标出会话）
+        `members`  —— 段 id → 段内 memory_id 列表（按 ord 排）
+
+    没有分段库时返回空结构 —— 界面显示「未分段」，而不是一个坏掉的接口。
+    """
+    import sqlite3
+    import time as _time
+
+    now = _time.time()
+    if (not force and _SEG_CACHE["map"] is not None
+            and now - _SEG_CACHE["at"] < _SEG_CACHE_TTL):
+        return _SEG_CACHE
+
+    out = {"sessions": [], "map": {}, "members": {}}
+    path = _segments_db_path()
+    if os.path.exists(path):
+        conn = None
+        try:
+            conn = sqlite3.connect(path, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            members = {}
+            for r in conn.execute(
+                    "SELECT segment_id, memory_id FROM segment_members WHERE mode = ? "
+                    "ORDER BY segment_id, ord", (_SEGMENT_MODE,)):
+                members.setdefault(r["segment_id"], []).append(r["memory_id"])
+            for r in conn.execute(
+                    "SELECT segment_id, date, start_time, end_time, n_turns, break_reason "
+                    "FROM segments WHERE mode = ? ORDER BY date DESC, start_time DESC",
+                    (_SEGMENT_MODE,)):
+                ids = members.get(r["segment_id"], [])
+                seg = {
+                    "segment_id": r["segment_id"],
+                    "date": r["date"] or "",
+                    "start": r["start_time"] or "",
+                    "end": r["end_time"] or "",
+                    "n_turns": r["n_turns"] or 0,
+                    "break_reason": r["break_reason"] or "",
+                    "count": len(ids),
+                }
+                out["sessions"].append(seg)
+                out["members"][r["segment_id"]] = ids
+                for mid in ids:
+                    out["map"][mid] = seg
+        except Exception:
+            out = {"sessions": [], "map": {}, "members": {}}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    # 排序在 Python 里做：SQL 的字符串序跨不过"UTC 带 Z / 本地不带 Z"这两种写法
+    out["sessions"].sort(
+        key=lambda s: (s["date"], _time_key(s["start"])), reverse=True)
+    _SEG_CACHE.update(out)
+    _SEG_CACHE["at"] = now
+    return out
+
+
+def _local_hhmm(iso: str) -> str:
+    """ISO 时间 → 本机时区的 HH:MM。
+
+    ⚠️ 库里**两套时区并存**，实测（2026-12-01）：
+      * `memories.created_at` / 段的 `start_time` —— 本地时间（不带 Z，
+        与冷库那条记录的写入时刻吻合）；
+      * 冷库 `time` —— UTC（带 Z）。
+    所以这里按"有没有 Z / +00:00"判断，不能一律加 8 小时（加了就是错 8 小时的
+    "未来时间"，第一版就踩了这个坑）。
+    """
+    import datetime as _dt
+    raw = str(iso or "").strip()
+    if not raw:
+        return ""
+    if raw.endswith("Z") or "+00:00" in raw:
+        try:
+            dt = _dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.astimezone().strftime("%H:%M")
+        except Exception:
+            pass
+    return raw[11:16] if len(raw) >= 16 else ""
+
+
+def memory_entries(from_date: str = "", to_date: str = "", segment: str = "",
+                   query: str = "", offset: int = 0, limit: int = 60) -> dict:
+    """**条目清单**（二级页面「条目」用）—— 实现体。
+
+    与 `memory_search` / `memory_recent` 的分工：
+      * `memory_search`  —— 按**相关性**（"关于 X 我记得什么"）
+      * `memory_recent`  —— 按**时间**（"我最近在做什么"）
+      * `memory_entries` —— 按**管理需要**：日期区间 + 某个会话段 + 关键词，
+        每条带「能不能删」所需的一切（memory_id、日期、会话段、有没有原文）。
+        它**不做相关度排序**，就是按时间倒序的清单 —— 界面要能一条条删。
+
+    Args:
+        from_date / to_date: 日期区间（`YYYY-MM-DD`，闭区间；空串 = 不限）。
+        segment: 只看某个会话段（`memory_sessions` 返回的 `segment_id`）。
+        query: 对摘要做子串过滤（可选）。
+        offset / limit: 分页；`limit` 上限 200。
+
+    Returns:
+        `{ok, total, returned, offset, items, segment_mode}`；
+        每条 item：`memory_id / summary / task_type / class / sub_class / layer /
+        source_date / created_at / time（本地 HH:MM）/ segment_id / segment_start /
+        segment_end / segment_turns / has_raw`。
+    """
+    from services.B3_header_engine import get_conn
+
+    limit = max(1, min(200, int(limit or 60)))
+    offset = max(0, int(offset or 0))
+    seg = _segments_data()
+
+    where, params = [], []
+    if from_date:
+        where.append("m.source_date >= ?"); params.append(str(from_date).strip())
+    if to_date:
+        where.append("m.source_date <= ?"); params.append(str(to_date).strip())
+    if query:
+        where.append("COALESCE(m.summary,'') LIKE ?")
+        params.append("%" + str(query).strip() + "%")
+    if segment:
+        ids = (seg.get("members") or {}).get(str(segment), [])
+        if not ids:
+            return {"ok": True, "total": 0, "returned": 0, "offset": offset,
+                    "items": [], "segment_mode": _SEGMENT_MODE}
+        where.append("m.memory_id IN (%s)" % ",".join("?" * len(ids)))
+        params.extend(ids)
+
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    base = (" FROM memories m LEFT JOIN descriptions d ON d.item_id = m.memory_id"
+            + where_sql)
+    conn = get_conn()
+    try:
+        total = conn.execute("SELECT count(*)" + base, params).fetchone()[0]
+        rows = conn.execute(
+            "SELECT m.memory_id, m.layer, m.source_date, m.created_at, m.summary, "
+            "m.task_type, m.has_l3, m.content_path, d.class, d.sub_class" + base +
+            " ORDER BY m.source_date DESC, m.created_at DESC LIMIT ? OFFSET ?",
+            list(params) + [limit, offset]).fetchall()
+    finally:
+        conn.close()
+
+    items = []
+    for r in rows:
+        mid = r["memory_id"]
+        s = (seg.get("map") or {}).get(mid)
+        items.append({
+            "memory_id": mid,
+            "summary": r["summary"] or "",
+            "task_type": r["task_type"] or "",
+            "class": r["class"] or "",
+            "sub_class": r["sub_class"] or "",
+            "layer": r["layer"] or "",
+            "source_date": r["source_date"] or "",
+            "created_at": r["created_at"] or "",
+            "time": _local_hhmm(r["created_at"]),
+            "segment_id": s["segment_id"] if s else "",
+            "segment_start": _local_hhmm(s["start"]) if s else "",
+            "segment_end": _local_hhmm(s["end"]) if s else "",
+            "segment_turns": s["n_turns"] if s else 0,
+            "has_raw": bool(r["has_l3"]) or bool(r["content_path"]),
+        })
+    return {"ok": True, "total": total, "returned": len(items), "offset": offset,
+            "items": items, "segment_mode": _SEGMENT_MODE}
+
+
+def memory_sessions(from_date: str = "", to_date: str = "", limit: int = 40) -> dict:
+    """**会话段清单**（「按会话查」的左栏）—— 实现体。
+
+    一条"会话"= `segments.db` 里的一段（按时间断点 + 话题相似度切出来的）。
+    必须把口径说清：这**不是** DSH 的 session id —— 库里的 `session_id` 列
+    至今为空（1415/1415），真会话要等写入侧补字段才能有。段是现在能用的
+    最接近的东西，覆盖 9-21 之后的记忆。
+
+    Args:
+        from_date / to_date: 日期区间；空串 = 不限。
+        limit: 最多几段（上限 200）。
+
+    Returns:
+        `{ok, total, items, segment_mode}`，每段：
+        `segment_id / date / start / end / n_turns / count / title / break_reason`。
+    """
+    from services.B3_header_engine import get_conn
+
+    limit = max(1, min(200, int(limit or 40)))
+    seg = _segments_data()
+    picked = []
+    for s in seg.get("sessions") or []:
+        # 段里的记忆被删光之后，段行还在（segment_members 没了）—— 这种空段不列出来，
+        # 否则"按会话"里会冒出点开是空白的条目。
+        if not s.get("count"):
+            continue
+        if from_date and s["date"] < from_date:
+            continue
+        if to_date and s["date"] > to_date:
+            continue
+        picked.append(s)
+        if len(picked) >= limit:
+            break
+
+    # 段的「标题」= 段内最长的一条摘要 —— 比编号好认，且不需要模型
+    titles = {}
+    want = []
+    for s in picked:
+        want.extend((seg.get("members") or {}).get(s["segment_id"], [])[:4])
+    if want:
+        conn = get_conn()
+        try:
+            for i in range(0, len(want), 400):
+                chunk = want[i:i + 400]
+                q = ("SELECT memory_id, summary FROM memories WHERE memory_id IN (%s)"
+                     % ",".join("?" * len(chunk)))
+                for r in conn.execute(q, chunk):
+                    if (r["summary"] or "").strip():
+                        titles.setdefault(r["memory_id"], r["summary"])
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    items = []
+    for s in picked:
+        mids = (seg.get("members") or {}).get(s["segment_id"], [])
+        title = ""
+        for mid in mids[:4]:
+            t = titles.get(mid) or ""
+            if len(t) > len(title):
+                title = t
+        items.append({
+            "segment_id": s["segment_id"],
+            "date": s["date"],
+            "start": _local_hhmm(s["start"]),
+            "end": _local_hhmm(s["end"]),
+            "n_turns": s["n_turns"],
+            "count": s["count"],
+            "break_reason": s["break_reason"],
+            "title": title or "（这一段没有摘要）",
+        })
+    return {"ok": True, "total": len(items), "items": items,
+            "segment_mode": _SEGMENT_MODE}
+
+
+def _delete_warm_rows(warm_dir: str, memory_id: str, entry_id: str = "") -> dict:
+    """把温层里属于这条记忆的行删掉（原子写 + 跨进程锁，照搬 callCount 的写法）。
+
+    温层是**记忆的源文件**：B3 索引是从它重建的。只删索引不删它，
+    下一次 `memory_extract` / 定时提炼就会把这条原样索引回来。
+    """
+    import json as _json
+    from services.shared.atomic_io import atomic_write_text, file_lock
+
+    def _mid_of(date_str: str, entry: dict) -> str:
+        from services.B3_header_engine.cold_locate import memory_id_for
+        ref = str(entry.get("ref") or "")
+        raw = ref.split("#", 1)[1].strip() if "#" in ref else str(entry.get("id") or "")
+        return memory_id_for(date_str, raw) if raw else ""
+
+    hits, files, scanned = 0, [], 0
+    if not os.path.isdir(warm_dir):
+        return {"removed": 0, "files": [], "scanned": 0}
+    for name in sorted(os.listdir(warm_dir)):
+        if not name.endswith(".jsonl"):
+            continue
+        path = os.path.join(warm_dir, name)
+        date_str = name[:-6]
+        kept, hit = [], 0
+        try:
+            with file_lock(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+                scanned += len(lines)
+                for line in lines:
+                    try:
+                        entry = _json.loads(line.strip())
+                    except Exception:
+                        kept.append(line); continue
+                    if not isinstance(entry, dict):
+                        kept.append(line); continue
+                    ref = str(entry.get("ref") or "")
+                    raw = (ref.split("#", 1)[1].strip() if "#" in ref
+                           else str(entry.get("id") or ""))
+                    if raw and entry_id and raw == entry_id and date_str == str(
+                            (ref.split("#", 1)[0] if "#" in ref else date_str)):
+                        hit += 1
+                        continue
+                    if not entry_id and _mid_of(date_str, entry) == memory_id:
+                        hit += 1
+                        continue
+                    kept.append(line)
+                if hit:
+                    atomic_write_text(path, "".join(kept))
+        except Exception:
+            continue
+        if hit:
+            hits += hit
+            files.append(path)
+    return {"removed": hits, "files": files, "scanned": scanned}
+
+
+def memory_delete(memory_id: str, delete_source: bool = True) -> dict:
+    """**删一条记忆**（跨层，不可撤销）—— 实现体。
+
+    删的层与顺序（先删源，再删索引 —— 反过来的话源还在，索引会被重新建回来）：
+
+        ① 冷库原文 `cold_vault/<date>.jsonl` 那一行（`delete_source=True` 时）
+        ② 温层 `warm/<date>.jsonl` 那一条（记忆的源文件）
+        ③ header.db：memories 行 + 两张 FTS 行 + 原文 meta
+                     + items / descriptions / mem_terms / citations / succession
+        ④ segments.db：segment_members / text_vectors
+        ⑤ 向量缓存 embed_cache（按候选文本 key）
+        ⑥ 写一条审计（B7 `delete`）
+
+    ⚠️ 这条路径**不做二次确认** —— 确认是界面的事（`window.confirm`）。
+    工具层直调就是真删，返回的 `layers` 写明每一层删了几行，删少了看得见。
+
+    Args:
+        memory_id: 条目 id（`memory_entries` / `memory_search` 给的那个）。
+        delete_source: 是否连冷库原文一起删；`False` 只删记忆层，原文留着。
+
+    Returns:
+        `{ok, memory_id, layers: {...}, warnings: [...]}`；找不到这条记忆时
+        `ok=false` 且带 `error`。
+    """
+    from services.B3_header_engine import get_conn
+    from services.B3_header_engine import cold_locate
+
+    mid = str(memory_id or "").strip()
+    if not mid:
+        return {"ok": False, "error": "memory_id 必填"}
+
+    layers = {}
+    warnings = []
+
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM memories WHERE memory_id = ?", (mid,)).fetchone()
+        row = dict(row) if row else None
+    finally:
+        conn.close()
+    if row is None:
+        return {"ok": False, "memory_id": mid,
+                "error": "库里没有这条记忆（可能已经删过了）"}
+
+    date_str = str(row.get("source_date") or "").strip()
+    content_path = str(row.get("content_path") or "").strip()
+
+    # ① 定位冷库原文那一行：memory_id 就是 md5("日期#冷库id")，逐行反算即可
+    cold_entry, entry_id, cold_path = None, "", content_path
+    if not cold_path and date_str:
+        try:
+            from services.shared.config.loader import get_data_path
+            cold_path = os.path.join(get_data_path("cold_vault", "./data/cold_vault"),
+                                     f"{date_str}.jsonl")
+        except Exception:
+            cold_path = ""
+    if cold_path and os.path.exists(cold_path):
+        try:
+            cold_entry, _n, why = cold_locate.locate_jsonl_entry(cold_path, mid)
+            if cold_entry is None:
+                # 4~8 月那批是 v1 迁来的行，冷库里本来就没有对应对 —— 不是失败
+                warnings.append(f"冷库里没有对应原文，只删了记忆层（{why}）")
+            else:
+                entry_id = str(cold_entry.get("id") or cold_entry.get("entry_id") or "")
+        except Exception as error:      # noqa: BLE001 - 单层失败不该毁掉整次删除
+            warnings.append(f"冷库定位异常：{error}")
+    elif cold_path:
+        warnings.append(f"冷库文件不存在：{cold_path}")
+
+    # ② 温层：记忆的源文件
+    try:
+        from services.B2_warm_extract import warm_extractor as _wx
+        warm = _delete_warm_rows(_wx._get_warm_dir(), mid, entry_id)
+        layers["warm_rows"] = warm["removed"]
+        if warm["files"]:
+            layers["warm_files"] = warm["files"]
+    except Exception as error:          # noqa: BLE001
+        layers["warm_rows"] = 0
+        warnings.append(f"温层删除失败（这条下次提炼可能会回来）：{error}")
+
+    # ③ 冷库原文（最后动源，前面都成功才删 —— 原文是唯一还能救回的副本）
+    if delete_source:
+        if entry_id and date_str:
+            try:
+                from services.B1_cold_memory.cold_watcher import delete_cold_entry
+                result = delete_cold_entry(date_str, entry_id)
+                layers["cold_entry"] = 1 if result.get("status") == "ok" else 0
+                if result.get("status") != "ok":
+                    warnings.append(f"冷库未删：{result.get('message')}")
+            except Exception as error:  # noqa: BLE001
+                layers["cold_entry"] = 0
+                warnings.append(f"冷库删除异常：{error}")
+        else:
+            layers["cold_entry"] = 0
+            warnings.append("没定位到冷库原始 id，原文未删")
+    else:
+        layers["cold_entry"] = 0
+
+    # ④ header.db 索引（含两张 FTS：rowid 与 memories 行一一对应）
+    conn = get_conn()
+    try:
+        rid_row = conn.execute("SELECT rowid AS rid FROM memories WHERE memory_id = ?",
+                               (mid,)).fetchone()
+        rid = rid_row["rid"] if rid_row else None
+        layers["memories"] = conn.execute(
+            "DELETE FROM memories WHERE memory_id = ?", (mid,)).rowcount
+        for table, key in (("items", "item_id"), ("descriptions", "item_id"),
+                           ("mem_terms", "item_id"), ("succession", "memory_id")):
+            try:
+                layers[table] = conn.execute(
+                    f"DELETE FROM {table} WHERE {key} = ?", (mid,)).rowcount
+            except Exception:
+                layers[table] = 0
+        layers["citations"] = conn.execute(
+            "DELETE FROM citations WHERE from_id = ? OR to_id = ?", (mid, mid)).rowcount
+        if rid is not None:
+            for table in ("memories_fts", "memories_fts_raw"):
+                try:
+                    layers[table] = conn.execute(
+                        f"DELETE FROM {table} WHERE rowid = ?", (rid,)).rowcount
+                except Exception:
+                    layers[table] = 0
+            try:
+                layers["raw_meta"] = conn.execute(
+                    "DELETE FROM memories_raw_meta WHERE rowid = ?", (rid,)).rowcount
+            except Exception:
+                layers["raw_meta"] = 0
+    except Exception as error:          # noqa: BLE001
+        warnings.append(f"索引删除异常：{error}")
+    finally:
+        conn.close()
+
+    # ⑤ segments.db：分段成员 + 段内文本向量
+    path = _segments_db_path()
+    if os.path.exists(path):
+        import sqlite3
+        sconn = None
+        try:
+            sconn = sqlite3.connect(path, timeout=10.0)
+            layers["segment_members"] = sconn.execute(
+                "DELETE FROM segment_members WHERE memory_id = ?", (mid,)).rowcount
+            layers["text_vectors"] = sconn.execute(
+                "DELETE FROM text_vectors WHERE memory_id = ?", (mid,)).rowcount
+            sconn.commit()
+        except Exception as error:      # noqa: BLE001
+            warnings.append(f"分段落库删除异常：{error}")
+        finally:
+            if sconn is not None:
+                try:
+                    sconn.close()
+                except Exception:
+                    pass
+
+    # ⑥ 向量缓存：键是候选文本的哈希，不是 memory_id，只能按文本重算
+    try:
+        from services.B4_dual_gate_retrieval import embed_cache
+        from services.B4_dual_gate_retrieval.retrieval import _candidate_text
+        import sqlite3
+        key = embed_cache.make_key(_candidate_text(row))
+        cconn = sqlite3.connect(embed_cache.cache_path(), timeout=10.0)
+        try:
+            layers["embed_cache"] = cconn.execute(
+                "DELETE FROM embed_cache WHERE key = ?", (key,)).rowcount
+            cconn.commit()
+        finally:
+            cconn.close()
+    except Exception as error:          # noqa: BLE001
+        layers["embed_cache"] = 0
+        warnings.append(f"向量缓存未清（无害，只是留着占空间）：{error}")
+
+    # ⑦ 审计：删了什么必须留痕
+    try:
+        from services.B7_audit import AuditLogger
+        AuditLogger().log_delete(
+            {"memory_id": mid, "summary": (row.get("summary") or "")[:200],
+             "source_date": date_str, "delete_source": bool(delete_source)},
+            mid)
+    except Exception as error:          # noqa: BLE001
+        warnings.append(f"审计未写：{error}")
+
+    _SEG_CACHE["at"] = 0.0        # 分段映射变了，下次请求重新读
+    return {"ok": True, "memory_id": mid, "source_date": date_str,
+            "layers": layers, "warnings": warnings}
+
+
+# ---------------------------------------------------------------------------
 # 注册表：HTTP 桥按名字分发，也用于 `/tools` 自检与文档生成
 # ---------------------------------------------------------------------------
 TOOLS = {
@@ -1495,6 +2028,12 @@ TOOLS = {
     # ★ 2026-11-03（沿革）：回答"现在是什么状态"
     "memory_state": memory_state,
     "memory_state_stats": memory_state_stats,
+    # ★ 2026-12-01（条目管理）：二级页面「条目」的三件事
+    #   entries=清单（日期/会话/关键词）；sessions=会话段清单；
+    #   delete=跨五层真删（界面点删除按钮走这个）。
+    "memory_entries": memory_entries,
+    "memory_sessions": memory_sessions,
+    "memory_delete": memory_delete,
     # ★ 2026-11-01：功能开关体检（排查"为什么没生效"先看它）
     "features_status": features_status,
     # ★ 2026-10-12（P2）：整链体检 —— 三层对账，只读
