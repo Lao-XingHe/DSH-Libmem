@@ -85,6 +85,13 @@ retrieval:
   # ★ P0'（2026-10-24）：标目层改「加分 + 专指标引」，**不再做第五路召回**
   #   （实测第五路稀释四路：真实查询 recall 0.8205 → 0.7949）
   catalog_bonus: 0             # 实测两套数据都无收益（真实库 0.8205→0.7949；LoCoMo 0.66→0.66/MRR 降），默认关
+  # ★ v1.4.2（改动 C2）：编目**软收窄** Phase1 候选池（默认 false = 逐字回到 1.4.1）。
+  #   不是第五路、不是加分、不进 RRF；只决定"谁进 Phase2 打分池"：
+  #   query 经 B8 编目倒排（descriptions.class/sub_class/terms）命中 1~2 个候选类，
+  #   候选里「命中类 + 未细分 + 无编目」保留，其余收走（结构路仍可在交付层带回）。
+  #   空池 / 过度收窄(<25%) / 编目异常 → 自动回退全池，绝不返回空。
+  #   诊断字段：rank_stats.catalog_prefilter（before/after/classes/fallback/…）。
+  catalog_prefilter: false
   catalog_df_max_ratio: 0.05   # 倒排只收 df ≤ 库×该比例 的专指词（泛词不标引）
   # B4 检索性能开关（2026-09-21 新增）
   embed_cache: true    # 候选向量落盘缓存（data/index/embed_cache.db）
@@ -260,6 +267,16 @@ retrieval:
     cluster: true          # 窗口内按"最新一天"成簇
     window_only: false     # true = 窗口外直接移出候选池（更狠；先不默认开，量过再说）
     window_cap: 120        # window_only=true 时窗口内最多保留多少条
+    # ★ v1.4.2（改动 C1）：recency 意图闸门。**默认 false = 逐字回到 1.4.1 行为。**
+    #   现状病灶：`query_time_window` 只看"有没有时间词"，于是「今天天气」（命中『今天』）
+    #   也会拿到 days=1 窗口 → 当日条目 rec=+0.55 压过 sim 0.34~0.41 的真结果。
+    #   开 true 后：只有 query 明确在"要回忆"（回溯词 / 指代 / 回忆动词 / 点名记忆）
+    #   才给 rec 加成；否则 rec=0（时间路召回**不受影响**，只关打分加成）。
+    #   诊断字段：rank_stats.recency_intent_gate（intent / why / window_before /
+    #   inside_window_before / gated_off / rec_applied / top5_ids）。
+    # ★ 2026-12-02 生产开启：实测 4 条 query，目标 bug 修复（「今天天气」不再翻出当日技术讨论），
+    #   时间回溯 / 实体两类 5/5 位置不变（零误伤）。要回滚改回 false 即可。
+    intent_gate: true
   # 重排服务地址与模型名（一般无需改）
   # rerank_base: http://127.0.0.1:18098
   # rerank_model: bge-reranker-v2-m3

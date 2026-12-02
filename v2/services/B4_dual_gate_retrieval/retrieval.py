@@ -1,4 +1,4 @@
-﻿"""B4 双阶段门控检索管道
+"""B4 双阶段门控检索管道
 
 规格：《书房 OS 迁入 dsh · 执行任务清单 P1-2》
 
@@ -894,6 +894,162 @@ def extract_task_type(query: str) -> str | None:
 
 # ---------- Phase1 ----------
 
+# ★★★★★ v1.4.2 改动 C2：编目软收窄（`retrieval.catalog_prefilter`，默认 false）★★★★★
+#
+# ## 与已否方案的区别（别再重走那条路）
+#   历史结论：编目当**第五路 RRF 召回**实测 −2.6 点（稀释）—— `catalog_search()` 至今
+#   标着「未接入检索」。本次**不是**第五路、不是加分、不进 RRF，而是**先收候选池**：
+#     程序先收（编目收窄 Phase1 候选）→ 再走原有四路融合 + Phase2 + 重排。
+#   即只改变"谁进 Phase2 打分池"，不改变任何一路的名次、不改变融合结构。
+#
+# ## 为什么可能有用
+#   `descriptions`（1439 条）/`mem_terms`（3814 条倒排）一直是**死的**：0 处引用。
+#   而 Phase1 现在动辄 200~400 条候选（四路 RRF 融合池），其中大量是无关类目；
+#   先按编目收窄能让 Phase2 的余弦/重排池更聚焦，也少算一批嵌入。
+#
+# ## 硬约束（写死在代码里，不是口头约定）
+#   ① **软收窄**：命中类 + 未细分/空子类 + **无编目**的条目一律保留，绝不硬排除；
+#   ② **空池/过度收窄自动回退**：回退全池，绝不返回空（`fallback` 字段留痕）；
+#   ③ 只影响 Phase2 打分池：交付层的四路融合（`fuse_routes`）照旧可以把池外条目带回来；
+#   ④ 任何异常 fail-open：编目坏了 = 等同没开，不拖垮检索。
+_CATALOG_PREFILTER = False
+_CATALOG_PREFILTER_MAX_CLASSES = 2        # 最多认几个候选类（用户要求 1~2 个）
+_CATALOG_PREFILTER_LOOKUP_K = 60          # 从编目命中里取前 N 条算"命中类"
+_CATALOG_PREFILTER_MIN_KEEP_RATIO = 0.25  # 收窄后 < 原池 25% → 视为过度收窄，回退全池
+_CATALOG_PREFILTER_UNSPEC = '未细分'      # 库里的"未细分"子类：视为全局保留
+
+
+def _desc_classes(item_ids: list) -> dict:
+    """`{item_id: (class, sub_class)}`（没编目的不出现）。失败返回 {}。"""
+    out: dict = {}
+    if not item_ids:
+        return out
+    try:
+        from services.B3_header_engine.sqlite_store import get_conn
+        conn = get_conn()
+    except Exception:                              # noqa: BLE001
+        return out
+    try:
+        for i in range(0, len(item_ids), 400):
+            chunk = [x for x in item_ids[i:i + 400] if x]
+            if not chunk:
+                continue
+            ph = ','.join('?' * len(chunk))
+            rows = conn.execute(
+                'SELECT item_id, class, sub_class FROM descriptions WHERE item_id IN (%s)' % ph,
+                chunk).fetchall()
+            for item_id, cls, sub in rows:
+                out[item_id] = (cls or '', sub or '')
+    except Exception:                              # noqa: BLE001
+        return {}
+    finally:
+        try:
+            conn.close()
+        except Exception:                          # noqa: BLE001
+            pass
+    return out
+
+
+def catalog_match_classes(query_text: str, k: int = _CATALOG_PREFILTER_LOOKUP_K) -> tuple:
+    """query → 1~2 个候选类。**复用** `B8_catalog.query_bonus_map`（编目倒排），不新造匹配。
+
+    Returns:
+        `(classes, detail)`；`classes` 为空表示"没收窄"（调用方回退全池）。
+    """
+    detail: dict = {}
+    try:
+        from services.B8_catalog import query_bonus_map
+        bmap = query_bonus_map(query_text, bonus=1.0)   # 只借它的 item→idf 排序，不用分
+    except Exception as error:                          # noqa: BLE001
+        detail['error'] = '%s: %s' % (type(error).__name__, error)
+        return [], detail
+    if not bmap:
+        detail['reason'] = 'no-term-hit'
+        return [], detail
+    top_ids = [mid for mid, _ in sorted(bmap.items(), key=lambda kv: -kv[1])[:k]]
+    desc = _desc_classes(top_ids)
+    if not desc:
+        detail['reason'] = 'no-description-for-hits'
+        detail['term_hits'] = len(bmap)
+        return [], detail
+    counts: dict = {}
+    for _mid, (cls, _sub) in desc.items():
+        if cls:
+            counts[cls] = counts.get(cls, 0) + 1
+    classes = [c for c, _ in sorted(counts.items(), key=lambda kv: -kv[1])
+               ][:_CATALOG_PREFILTER_MAX_CLASSES]
+    detail.update({'term_hits': len(bmap), 'lookup_ids': len(top_ids),
+                   'desc_rows': len(desc), 'class_counts': counts})
+    return classes, detail
+
+
+def apply_catalog_prefilter(query_text: str, candidates: list, stats: dict | None = None) -> list:
+    """★ v1.4.2（改动 C2）：按编目**软收窄** Phase1 候选池。收窄失败/空池一律回退全池。
+
+    保留规则（三选一即保留）：
+        ① 条目类目 ∈ 命中候选类；
+        ② 子类是「未细分」或空（细粒度信号弱，不能因此排掉）；
+        ③ 该条目**没有编目**（`descriptions` 里没有它 —— 等价于"全局/未归类"）。
+    """
+    before = len(candidates)
+    out = {'enabled': True, 'before': before, 'after': before,
+           'classes': [], 'kept_by_class': 0, 'kept_unspecified': 0,
+           'kept_unclassified': 0, 'dropped': 0, 'fallback': None}
+    try:
+        classes, detail = catalog_match_classes(query_text)
+        out.update(detail)
+        out['classes'] = classes
+        if not classes:
+            out['fallback'] = 'no-class-match'
+            if stats is not None:
+                stats['catalog_prefilter'] = out
+            return candidates
+        ids = [c.get('memory_id') for c in candidates if c.get('memory_id')]
+        desc = _desc_classes(ids)
+        keep_set = set(classes)
+        kept = []
+        by_class = unspecified = unclassified = 0
+        for row in candidates:
+            info = desc.get(row.get('memory_id'))
+            if not info or not info[0]:
+                unclassified += 1
+                kept.append(row)                       # ③ 无编目 → 全局保留
+                continue
+            cls, sub = info
+            if cls in keep_set:
+                by_class += 1
+                kept.append(row)                       # ① 命中类
+                continue
+            if not sub or sub == _CATALOG_PREFILTER_UNSPEC:
+                unspecified += 1
+                kept.append(row)                       # ② 未细分 → 保留
+                continue
+            # 其余：类目明确且不命中 → 从 Phase2 池里收走（**软**：结构路仍可带回）
+        after = len(kept)
+        out.update({'after': after, 'kept_by_class': by_class,
+                    'kept_unspecified': unspecified, 'kept_unclassified': unclassified,
+                    'dropped': before - after})
+        if not kept:
+            out['fallback'] = 'empty_pool'             # ② 硬约束：绝不返回空池
+            if stats is not None:
+                stats['catalog_prefilter'] = out
+            return candidates
+        if after < max(1, int(before * _CATALOG_PREFILTER_MIN_KEEP_RATIO)):
+            out['fallback'] = 'over_narrowed'          # 收太狠 = 信号可疑，回退
+            if stats is not None:
+                stats['catalog_prefilter'] = out
+            return candidates
+        if stats is not None:
+            stats['catalog_prefilter'] = out
+        return kept
+    except Exception as error:                         # noqa: BLE001 - fail-open
+        out['fallback'] = 'error'
+        out['error'] = '%s: %s' % (type(error).__name__, error)
+        if stats is not None:
+            stats['catalog_prefilter'] = out
+        return candidates
+
+
 def phase1_filter(
     task_types: Optional[list] = None,
     time_buckets: Optional[list] = None,
@@ -929,6 +1085,8 @@ def _cfg_recency() -> dict:
         'window_cap': _RECENCY_WINDOW_CAP,
         'window_only': _RECENCY_WINDOW_ONLY,
         'cluster': _RECENCY_CLUSTER,
+        # ★ v1.4.2（改动 C1）：意图闸门。false = 逐字回到改动前（时间词命中就生效）。
+        'intent_gate': _RECENCY_INTENT_GATE,
     }
     try:
         from services.shared.config.loader import get_config
@@ -1110,6 +1268,86 @@ def query_time_window(query_text: str, cfg: Optional[dict] = None,
     if m:
         return hit(default_days, 'recent-anchor', m.group(0))
     return None
+
+
+# ★★★★★ v1.4.2 改动 C1：recency 意图闸门（`retrieval.recency.intent_gate`，默认 false）★★★★★
+#
+# ## 为什么要有这一层（lab 实测，不是猜）
+#   现状：`query_time_window()` 只要碰到时间词就开 recency，**不管这句话到底是"问过去"
+#   还是"顺口提了个日期"**。v1.4.1 的分数里 heat 权重已经是 0（`_ALPHA=0.0`）、
+#   count 最多 0.1、catalog_bonus=0 ⇒ 真正能改变排序的只有 `sim`（通常 0.35~0.7）和
+#   `rec`（窗口内 +0.35，最新一天再 +0.20 = 0.55）。于是 **+0.55 足以盖过任何 sim 差**。
+#   实测（lab 副本、库 1440 条、2026-12-02）：
+#       查询「今天天气」→ `_REL_DAY_WORDS` 命中『今天』→ 窗口 days=1 →
+#       当日 8 条全部 rec=0.55 → top-5 **清一色是当天的**（sim 0.34~0.41 全被压过）。
+#       而「上次说的那个阈值是多少」「libmem 的检索延迟」→ recency 不生效。
+#   ⇒ 病灶不是"recency 无条件开启"，而是"**时间词的误触发**"：日期词 ≠ 回忆意图。
+#
+# ## 做法：只在"这句话在要回忆"时才给 rec 加成
+#   复用已有的词表，**不新造一套时间/回溯判定**：
+#     ① `lib/recall.js` 的 `RECALL_RE`（注入侧判断"这句话值得翻记忆"用的同一批回溯词）
+#        —— 这里是 Python 侧的镜像；JS 是唯一真源，改 JS 时请同步本表（注释已标）。
+#     ② `services/B8_catalog/citations.py` 的 `_REFER_WORDS`（指代词表），**运行时 import**。
+#     ③ recall.js 的 `EXPLICIT_RE`（点名要记忆）镜像。
+#   另外补一档「回忆动词」（做了什么/进展/回顾…）：这类问句没有指代词，
+#   但确实是"问过去发生过什么"，正是 recency 该服务的正例。
+#   `routes.parse_time` 不必再调：时间窗口本身已由 `query_time_window()` 判过
+#   （两者共用同一批时间词），这里判的是**意图**，不是**窗口**。
+#
+# ⚠️ 默认 **false** = 逐字回到改动前（`query_time_window` 命中就生效）。
+#    只有显式 `intent_gate: true` 才走闸门；`retrieve(recency=True)` 这种
+#    调用方点名强制的路径**不过闸门**（调用方比配置更清楚这一次要什么）。
+_RECENCY_INTENT_GATE = False
+
+# recall.js `RECALL_RE` 的 Python 镜像（★ JS 是唯一真源，改那边记得同步这里）
+_RECALL_BACKREF_WORDS = (
+    '之前', '上次', '上回', '以前', '原来', '当初', '当时', '后来', '早先',
+    '还记得', '记不记得', '我说过', '历史', '那件事', '接着上次',
+)
+# recall.js `EXPLICIT_RE` 的 Python 镜像（点名要记忆）
+_RE_MEMORY_POINT = re.compile(
+    r'(查|翻|搜|找|看|调|读)(一下|一查|一翻|一遍)?(我的|你(的|们)?)?(记忆|历史|记忆库)'
+    r'|记忆(库|里)?(有|有没有|查|搜|翻)'
+    r'|(还)?记(得|不记得)|想起来|提醒我')
+# 「回忆动词 / 转述指代」：问过去发生了什么，或指着前面某条记忆说话
+_RE_RECALL_VERB = re.compile(
+    r'(做了|干了|聊了|说了|发生|经历|进展|回顾|总结|梳理|翻过)'
+    r'|我们?(说|定|聊|讨论|决定)过'
+    r'|那个(项目|文件|方案|插件|服务|问题|功能)'
+    r'|上面(说|提)的|刚(才)?(说|提)的|那次|那个东西')
+
+
+def query_recall_intent(query_text: str) -> tuple:
+    """★ v1.4.2（改动 C1）：这句话是在**要回忆**，还是只是顺口提到一个日期？
+
+    与 `query_time_window()` 的分工：
+        * `query_time_window` —— 「有没有时间窗口」（"今天/最近/上周"都算）；
+        * 本函数             —— 「是不是在**问过去**」。`今天天气` 有时间词但**没有**意图。
+
+    判据全部来自已有词表（见上方注释），任一命中即算有意图。
+
+    Returns:
+        `(intent: bool, why: str)`；`why` 是第一个命中的信号（便于事后核对）。
+    """
+    t = query_text or ''
+    m = _RE_MEMORY_POINT.search(t)
+    if m:
+        return True, 'explicit(%s)' % m.group(0)
+    for w in _RECALL_BACKREF_WORDS:
+        if w in t:
+            return True, 'backref(%s)' % w
+    # 复用 citations 的指代词表（运行时 import，拿不到就跳过 —— 旁路增强 fail-open）
+    try:
+        from services.B8_catalog.citations import _REFER_WORDS as _CIT_REFER
+    except Exception:                       # noqa: BLE001
+        _CIT_REFER = ()
+    for w in _CIT_REFER:
+        if w in t:
+            return True, 'refer(%s)' % w
+    m = _RE_RECALL_VERB.search(t)
+    if m:
+        return True, 'recall-verb(%s)' % m.group(0)
+    return False, 'no-recall-intent'
 
 
 def recency_scores(candidates: list, window: dict,
@@ -3336,6 +3574,12 @@ def retrieve(
     phase1_stats["ms"] = round((time.time() - t_p1) * 1000, 1)
     total_filtered = len(candidates)
 
+    # ★ v1.4.2（改动 C2）：编目软收窄 Phase1 候选池（**默认关**）。
+    #   位置：Phase1 之后、补向量之前 —— 收窄后只给留下的条目算嵌入（顺带省一批）。
+    #   `total_filtered` 保持"Phase1 原始过滤数"语义（诊断里 before/after 分开记）。
+    if _cfg_bool('catalog_prefilter', _CATALOG_PREFILTER):
+        candidates = apply_catalog_prefilter(query_text, candidates, rank_stats)
+
     # Phase1→Phase2 交接：补齐候选向量（落盘缓存 → Ollama 批量接口 → hash 兜底）
     embed_stats = _embed_candidates(candidates)
 
@@ -3374,6 +3618,14 @@ def retrieve(
     _recency_cfg = _cfg_recency()
     _recency_window = None
     _recency_map: dict = {}
+    # ★ v1.4.2（改动 C1）：意图闸门的诊断（`rank_stats['recency_intent_gate']`）。
+    #   目标：事后能一眼看出「本轮 rec 有没有生效 / 为什么没生效 / 关掉了多少条本该吃加分的」。
+    _recency_gate = {
+        'enabled': bool(_recency_cfg.get('intent_gate')),
+        'intent': None, 'why': None,
+        'window_before': None, 'window_after': None,
+        'inside_window_before': None, 'gated_off': False,
+    }
 
     def _today_iso() -> str:
         import datetime as _dt
@@ -3390,6 +3642,28 @@ def retrieve(
                 'days': int(recency_days or _recency_cfg.get('default_days') or _RECENCY_DEFAULT_DAYS),
                 'anchor': _today_iso(), 'reason': 'caller-forced',
             }
+        # ★★ v1.4.2（改动 C1）：recency 意图闸门。
+        #   "有时间词" ≠ "在问过去"：lab 实测「今天天气」会命中 `今天` 拿到 days=1 窗口，
+        #   于是当日 8 条白拿 +0.55、把 sim 0.34~0.41 的真结果全压下去。
+        #   闸门只在**自动检测出的窗口**上生效；`recency=True` 是调用方点名强制，不闸。
+        if _recency_window and _recency_gate['enabled'] and recency is not True:
+            _recency_gate['window_before'] = _recency_window.get('reason')
+            _intent, _intent_why = query_recall_intent(query_text)
+            _recency_gate['intent'] = _intent
+            _recency_gate['why'] = _intent_why
+            if _intent:
+                _recency_gate['window_after'] = _recency_window.get('reason')
+            else:
+                # 记下"本来会有多少条吃加分"（纯日期算术，不算向量，成本可忽略）——
+                # 不然"闸掉了什么"在诊断里完全看不见。
+                try:
+                    _would = recency_scores(candidates, _recency_window, cfg=_recency_cfg)
+                    _recency_gate['inside_window_before'] = sum(
+                        1 for v in _would.values() if v > 0)
+                except Exception:              # noqa: BLE001 - 诊断不许拖垮检索
+                    _recency_gate['inside_window_before'] = None
+                _recency_window = None
+                _recency_gate['gated_off'] = True
         if _recency_window:
             _recency_map = recency_scores(candidates, _recency_window, cfg=_recency_cfg)
     elif recency is True:
@@ -3400,6 +3674,10 @@ def retrieve(
             'anchor': _today_iso(), 'reason': 'caller-forced',
         }
         _recency_map = recency_scores(candidates, _recency_window, cfg=_recency_cfg)
+
+    # 开关打开时才写这块诊断（关掉 = 不多一个字段，保持旧响应形状）。
+    if _recency_gate['enabled']:
+        rank_stats['recency_intent_gate'] = _recency_gate
 
     # ★ P0'（2026-10-24）：标目加分表 —— 只抬命中「专指标目词」的条目，不改变融合结构。
     #   ⚠️ 默认关闭（`retrieval.catalog_bonus: 0`）：两套基准实测无收益（见 B8 注释）；
@@ -3416,10 +3694,25 @@ def retrieve(
                                    'items': len(_catalog_bonus_map),
                                    'value': _bonus_cfg}
 
+    # ★ v1.4.2（改动 C1）：闸掉时**必须显式传 `{}`**。
+    #   传 `None` 会让 `phase2_rank` 自己再检测一次时间窗口 —— 闸门就白做了
+    #   （这是这条改动最容易踩的坑：上面闸了、下面又漏回去）。
+    if _recency_gate['gated_off']:
+        _recency_arg = {}
+    elif _recency_map:
+        _recency_arg = _recency_map
+    elif recency is False:
+        _recency_arg = {}
+    else:
+        _recency_arg = None      # 旧行为：交给 phase2_rank 自己检测
     ranked = phase2_rank(query_text, candidates, top_k=_phase2_topk, stats=rank_stats,
-                         recency=_recency_map if _recency_map else ({} if recency is False else None),
+                         recency=_recency_arg,
                          bonus_map=_catalog_bonus_map)
     total_ranked = len(ranked)
+    # 诊断：把本轮的 top-5 id 记进闸门块 —— 开/关对照时可直接 diff 这几列。
+    if _recency_gate['enabled']:
+        _recency_gate['top5_ids'] = [it.get('memory_id') for it in ranked[:5]]
+        _recency_gate['rec_applied'] = bool(_recency_map) and not _recency_gate['gated_off']
 
     # ---- 伪相关反馈（PRF）：用第一轮 top-N 的实体再扩一轮候选（第 3 项 cat3 用）----
     #
