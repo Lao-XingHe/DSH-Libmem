@@ -48,10 +48,59 @@ function check (ok, label, detail = '') {
 
 const sha256 = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
+/** v1.4.3 已声明的写侧行级补丁（生成方式见 lab\v143\tools\gen-copy-patch.mjs）。 */
+const V143_PATCH_FILE = path.join(HERE, 'v143-copy-patch.json')
+
+/**
+ * 从**上游原文**应用 v1.4.3 已声明的补丁。
+ *
+ * 为什么要这样做，而不是直接允许"文件不同"：自检的职责是抓**未文档化**的漂移。
+ * v1.4.3 有意给 `vault.js` / `poller.js` 加了「写入即带 session_id」
+ * （见 `lib/write/README.md` 的第二张表），逐字节相等不再成立。于是把这份差异
+ * **冻结成行级补丁**：从上游原文应用补丁后必须与本地文件逐字节一致 ——
+ *   * 本地多改/少改一行 → 比对失败；
+ *   * 上游文本变了、补丁锚点对不上 → 失败并说明"补丁过期"。
+ *
+ * @param {string} file - `vault.js` / `poller.js`
+ * @param {string} upstreamText - 上游文件全文
+ * @returns {{text?: string, error?: string}}
+ */
+function applyV143Patch (file, upstreamText) {
+  let patch
+  try {
+    patch = JSON.parse(fs.readFileSync(V143_PATCH_FILE, 'utf8'))
+  } catch (error) {
+    return { error: `读不到补丁 ${V143_PATCH_FILE}: ${String(error)}` }
+  }
+  const entry = patch.files?.[file]
+  if (!entry || !Array.isArray(entry.hunks)) return { error: `补丁里没有 ${file}` }
+  const lines = upstreamText.split('\n')
+  // 从后往前应用：hunk 的行号是**上游**坐标，倒序应用不会被插入/删除挪动。
+  for (const h of [...entry.hunks].sort((a, b) => b.at - a.at)) {
+    const got = lines.slice(h.at, h.at + h.remove.length)
+    if (JSON.stringify(got) !== JSON.stringify(h.remove)) {
+      return { error: `hunk@${h.at} 的上游原文已变（补丁过期，需重新生成）` }
+    }
+    lines.splice(h.at, h.remove.length, ...h.add)
+  }
+  return { text: lines.join('\n') }
+}
+
 /** 写入侧副本比对（见 lib/write/README.md）。 */
 function checkCopy () {
   console.log('\n== 1. 写入侧副本比对 ==')
-  const identical = ['pairing.js', 'poller.js', 'session-log.js', 'vault.js', 'zstd-frames.js']
+  // ★ v1.4.3：这两个文件带已声明的 session_id 改动 —— 判据是"= 上游 + 那份补丁"。
+  for (const file of ['vault.js', 'poller.js']) {
+    const ours = fs.readFileSync(path.join(WRITE_DIR, file), 'utf8')
+    const patched = applyV143Patch(file, fs.readFileSync(path.join(UPSTREAM_DIR, file), 'utf8'))
+    if (patched.error) {
+      check(false, `${file} 只有已声明的 v1.4.3 改动`, patched.error)
+      continue
+    }
+    check(ours === patched.text, `${file} 只有已声明的 v1.4.3 改动`,
+      ours === patched.text ? '' : '存在未文档化的额外差异')
+  }
+  const identical = ['pairing.js', 'session-log.js', 'zstd-frames.js']
   for (const file of identical) {
     const ours = path.join(WRITE_DIR, file)
     const theirs = path.join(UPSTREAM_DIR, file)

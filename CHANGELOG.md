@@ -3,46 +3,41 @@
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [1.4.2] · 2026-12-02
+## [1.4.3] · 2026-12-02
 
-> **主题：修时间词的误触发 + 给注入块加出处。** 小版本，只改行为，不动数据结构。
-> 主线是一条实测 bug：问「今天天气」时，「今天」被当成"问今天"，当日条目白拿 +0.55
-> 的时间加成，把当天聊的技术讨论顶成了答案。修完只动该动的那条，时间回溯 / 实体两类
-> 查询的 top-5 位置**零变化**。
+> **主题：`session_id` 从「事后回填」变成「写入即带」，并且不会被覆盖。**
+> 1.4.2 的坑：冷库/库里的 session_id 是回填工具补上的，但 ① 新写入的行不带；
+> ② B3 的 UPSERT 会用温层的空值把它冲掉 —— 实测一次 `memory_extract`
+> （生产自身冷库轮询也会触发）就能清空上千条。本版两头都堵住，并让"漏了"可见。
+
+### 新增
+
+- **`/health` 增加 `sessionIdCoverage`**：`{total, empty, recent7, recent7Empty, ratio}` ——
+  全库缺 `session_id` 的条数 + 最近 7 天新增里缺多少（30s 缓存，不拖慢就绪探针）。
+- **启动自检（极轻）**：桥启动时只数"近 24h 新增且缺 `session_id`"的行，有就
+  **打一条告警日志**；不做全量扫描、**不自动改库**（不新增任何定时任务）。
 
 ### 修复
 
-- **时间词 ≠ 时间意图**（`retrieval.recency.intent_gate`，**生产已开**）：
-  `query_time_window` 原来只看"有没有时间词"，「今天天气」命中「今天」→ days=1 →
-  当日条目 rec = 0.35(窗口) + 0.20(当天) = **+0.55**，实测压过 sim 0.34~0.41 的真结果，
-  导致问天气返回当日的插件架构讨论。开闸门后：只有 query 明确在"要回忆"
-  （回溯词 / 指代 / 回忆动词 / 点名记忆）才给 rec 加成，否则 rec=0。
-  **时间路召回不受影响，只关打分加成。** 回滚：改回 `false`。
-  - 实测：`今天天气` top5 **0/5 相同**（换成 10-16 的真实天气记忆，sim 0.60~0.64）；
-    `上次说的那个阈值` **5/5**、`libmem 的检索延迟` **5/5** —— 零误伤。
-  - 诊断字段：`rank_stats.recency_intent_gate`（intent / why / window_before / gated_off / top5_ids）。
+- **写入即带 `session_id`**：`vault.write()` 新增 `sessionId` 入参，行里写 `session_id`
+  键；`index.record()` 透传 `pair.meta.sessionId`；`poller.emit()` 用
+  `sessionKeyOf(artifact)`（artifact 目录名，与回填工具同口径）覆盖进去。
+  取不到写 `null`，**不编造**（`'unknown'` 是回填标签，不是 id）。
+- **温层透传**：`warm_extractor` 把冷库行的 `session_id` 写进温层 jsonl；
+  `warm_indexer`/`bulk_insert` 原样落库。
+- **重提炼不再冲掉库里已有值**：`_MEMORY_UPSERT_SQL` 的 `session_id` 改为
+  `COALESCE(NULLIF(excluded.session_id,''), memories.session_id)` ——
+  温层有值才覆盖，温层空/NULL 保留库里值。
+- **`bin/verify-libmem.mjs` 的副本比对**：`vault.js`/`poller.js` 不再要求与上游
+  逐字节一致，而是"上游 + `bin/v143-copy-patch.json` 这份**已声明**的行级补丁"；
+  多改一行仍会失败（抓的是"未文档化的漂移"，不是"禁止改动"）。
 
-### 变更
+### 工具（lab 一次性，不随包发布）
 
-- **注入块标题改口**：`（新的在前）` → `（按相关度排）`。原文案与事实不符——注入内容一直
-  是按相关度排的，标题却写"新的在前"（`lib/recall.js`）。
-
-### 新增（默认关，未启用）
-
-- **出处 + 须重判**（`recall.provenance_header`，默认 `false`）：跨日条目加
-  `｜出自 MM-DD`，块尾加「当时的判断须重新判断，不得直接沿用」。
-  不做 case_id 就不编案卷号，只用日期近似。
-  - 为什么默认关：机制层已验证（注入块三臂 A 挂 / B 挂 / C 过），但**行为层复现不出来**
-    ——12-01 事故用真模型重跑 9 次，0 次复现"二次拒绝"。等攒到 ≥20 个真实跨会话案例再开。
-  - 代价：同 `maxChars` 下注入条数少 1~2 条（14→12）。
-- **编目预筛**（`retrieval.catalog_prefilter`，默认 `false`，**不推荐启用**）：
-  用编目类目软收窄 Phase1 候选池。实测 291→252 条候选，**top5 一条没变**——收益 0。
-  且"收窄"违反本仓原则（程序只做不丢的事），保留代码仅供对照实验。
-
-### 文档
-
-- 新增 `docs/LibMem-避坑指南-经验字典-20261202.md`：19 条已否决、7 条已验证、6 条未试、
-  13 条口径坑。开工前查一遍，三问：试过吗 / 结果多少 / 这次机制上哪里不同。
+- `tools/warm-sessionid-backfill.py`：按 `ref` 从冷库把 `session_id` 补进历史温层行
+  （1000/1000，不调模型、幂等）。
+- `tools/verify-warm-sessionid.py` / `tools/verify-warm-to-db.py` / `tools/test-write-sessionid.mjs`：
+  验收②③①的可复跑脚本。
 
 ## [1.4.1] · 2026-12-01
 

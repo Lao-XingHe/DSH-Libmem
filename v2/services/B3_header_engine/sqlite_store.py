@@ -212,6 +212,16 @@ def ensure_schema(db_path: Optional[str] = None) -> dict:
 # 于是「检索命中 → 升温 → 常用浮现」这条反馈回路每次提炼都会被清空。
 #
 # 所以改成 UPSERT：**冲突时只更新内容字段，运行时状态一律保留**。
+#
+# ★ 2026-12-02（v1.4.3）：`session_id` 是**例外** —— 它不能直接被 `excluded` 覆盖。
+#   温层现在（v1.4.3 起）会透传 `session_id`，但**历史温层行没有这个字段**；
+#   一次 `memory_extract`（内部就是 `index_warm()` 全量重写）会用空串把库里已经
+#   回填好的 571 条 session_id 全部冲掉（实测过的缺陷）。所以这一列走：
+#
+#       session_id = COALESCE(NULLIF(excluded.session_id, ''), memories.session_id)
+#
+#   * 温层有值  → 覆盖（新提炼出来的行会带来真实会话 id）；
+#   * 温层空/NULL → **保留库里的值**（`NULLIF` 把空串折成 NULL，`COALESCE` 再兜底）。
 _MEMORY_UPSERT_SQL = """INSERT INTO memories
          (memory_id, layer, content_path, summary, task_type, session_id,
           time_bucket, core_entities, emotional_tone, source_weight,
@@ -222,7 +232,7 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
              content_path   = excluded.content_path,
              summary        = excluded.summary,
              task_type      = excluded.task_type,
-             session_id     = excluded.session_id,
+             session_id     = COALESCE(NULLIF(excluded.session_id, ''), memories.session_id),
              time_bucket    = excluded.time_bucket,
              core_entities  = excluded.core_entities,
              emotional_tone = excluded.emotional_tone,

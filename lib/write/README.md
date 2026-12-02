@@ -23,8 +23,25 @@
 > 实测证据：同一对 `user+assistant` **逐字节相同**、`id` 不同、**时间差 8 小时**
 > （`123242750001` / `204308779002`）。判据与实测见 `dsh-libmem/README.md` §8 第三批的 P0。
 
-`pairing.js` / `poller.js` / `session-log.js` / `zstd-frames.js`
-**完全未改**。
+`pairing.js` / `session-log.js` / `zstd-frames.js` **完全未改**。
+
+> ★ **2026-12-02（v1.4.3）：`vault.js` / `poller.js` / `index.js` 又各有一处改动**，
+> 目的是把 `session_id` 从"事后回填"改成"**写入即带**"（回填只能补历史，
+> 而 B3 的 UPSERT 会用温层的空值把库里的值冲掉，见 v1.4.3 报告）：
+>
+> | 文件 | 改动 | 说明 |
+> |---|---|---|
+> | `vault.js` | 新增 `normalizeSessionId()`；`write()` 增加 `sessionId` 入参；行里多一个 `session_id` 键 | 取不到写 `null`，不编造（`'unknown'` 是回填时的标签，不是 id） |
+> | `poller.js` | `emit()` 里 `pair.meta.sessionId = sessionKeyOf(entry.file)` | 用 artifact 目录名当物理身份，口径与回填工具一致 |
+> | `index.js` | `record()` 把 `pair.meta.sessionId` 透传给 `vault.write()`；`status.lastWrite` 记下 `sessionId` | 事件总线与轮询两条路共用 |
+>
+> 这三处差异在 `bin/verify-libmem.mjs` 的 `checkCopy()` 里以**显式补丁**的形式
+> 被承认（`v143PatchVault` / `v143PatchPoller` / `v143PatchIndex`）：
+> 自检仍然会抓"未文档化的漂移"，但不会因为这次已声明的改动而失败。
+
+```powershell
+# 看差异
+fc.exe /L "D:\Deepseek Harness\dsh-cold-memory-watcher\lib\poller.js" "D:\Deepseek Harness\dsh-libmem\lib\write\poller.js"
 
 ## 为什么不直接 `import` 原包
 

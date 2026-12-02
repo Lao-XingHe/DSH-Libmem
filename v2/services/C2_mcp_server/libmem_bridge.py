@@ -118,6 +118,104 @@ def _resolved_paths() -> dict:
         return {"error": f"{type(exc).__name__}: {exc}"}
 
 
+# ---------------------------------------------------------------------------
+# session_id 覆盖率（v1.4.3）
+# ---------------------------------------------------------------------------
+#
+# 为什么放在 /health，而不是加一个定时任务：漏带 session_id 是**写入侧**的缺陷，
+# 定期任务只能事后重跑掩盖它，不能让人看见。这里只做**只读计数**，让"漏了多少"
+# 一眼可见；修数据是人的决定，不是后台任务偷偷做的事（也符合"不新增定时任务"）。
+#
+# 30 秒缓存：/health 是插件启动时的就绪探针（每 400ms 轮询一次），不能每次都打 SQL。
+_SESSION_COVERAGE_TTL = 30.0
+_SESSION_COVERAGE = {"at": 0.0, "payload": None}
+
+_SESSION_COVERAGE_SQL = (
+    "SELECT count(*) AS total,"
+    " sum(CASE WHEN session_id IS NULL OR session_id='' THEN 1 ELSE 0 END) AS empty"
+    " FROM memories"
+)
+
+
+def _session_id_coverage() -> dict:
+    """回 `session_id` 的空值覆盖情况（v1.4.3 的"漏了能看见"入口）。
+
+    Returns:
+        ``{total, empty, recent7, recent7Empty, ratio, cached}``；
+        口径：`recent7` 按记忆自己的日期列 `source_date` 取最近 7 天
+        （不是按写入时刻 —— 补录/重提炼会让"写入时刻"失真）。
+        读库失败时返回 ``{"error": ...}``，**绝不让 /health 因此不可用**。
+    """
+    now = time.time()
+    if _SESSION_COVERAGE["payload"] is not None and now - _SESSION_COVERAGE["at"] < _SESSION_COVERAGE_TTL:
+        cached = dict(_SESSION_COVERAGE["payload"])
+        cached["cached"] = True
+        return cached
+
+    out: dict = {"total": None, "empty": None, "recent7": None, "recent7Empty": None,
+                 "ratio": None, "cached": False}
+    try:
+        from services.B3_header_engine import get_conn
+        conn = get_conn()
+        try:
+            all_row = conn.execute(_SESSION_COVERAGE_SQL).fetchone()
+            recent_row = conn.execute(
+                _SESSION_COVERAGE_SQL + " WHERE source_date >= date('now','-7 day')"
+            ).fetchone()
+        finally:
+            conn.close()
+        total = int(all_row["total"] or 0)
+        empty = int(all_row["empty"] or 0)
+        recent7 = int(recent_row["total"] or 0)
+        recent7_empty = int(recent_row["empty"] or 0)
+        out.update(
+            total=total,
+            empty=empty,
+            recent7=recent7,
+            recent7Empty=recent7_empty,
+            # 有值的比例（空值口径下这个数掉了就是写入侧在漏）
+            ratio=(round((total - empty) / total, 4) if total else None),
+        )
+    except Exception as exc:                # noqa: BLE001 - 覆盖率查不到不该让服务不可用
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    _SESSION_COVERAGE["at"] = now
+    _SESSION_COVERAGE["payload"] = out
+    return out
+
+
+def _warn_missing_session_ids() -> None:
+    """启动时一次**极轻**检查（v1.4.3）：近 24h 新增里有没有缺 session_id 的。
+
+    纪律（写死的）：
+      * 不做全量扫描（6k 行也会扫，但这不是它存在的理由 —— 全量是人的活）；
+      * **不自动改库**：只打一条日志 / 落进 /health，修不修由人决定；
+      * 失败不阻塞启动。
+    """
+    try:
+        from services.B3_header_engine import get_conn
+        conn = get_conn()
+        try:
+            row = conn.execute(
+                "SELECT count(*) AS total,"
+                " sum(CASE WHEN session_id IS NULL OR session_id='' THEN 1 ELSE 0 END) AS empty"
+                " FROM memories"
+                " WHERE replace(created_at, 'T', ' ') >= datetime('now','localtime','-1 day')"
+            ).fetchone()
+        finally:
+            conn.close()
+        total = int(row["total"] or 0)
+        empty = int(row["empty"] or 0)
+        if empty:
+            _log(
+                f"⚠️ session_id 告警：近 24h 新增 {total} 条中有 {empty} 条缺 session_id "
+                f"（只告警，不自动改库；写入侧应已带 id，见 v1.4.3）"
+            )
+        else:
+            _log(f"session_id 自检：近 24h 新增 {total} 条，缺 id 0 条")
+    except Exception as exc:                # noqa: BLE001 - 自检不许拖垮启动
+        _log(f"session_id 自检跳过（{type(exc).__name__}: {exc}）")
+
+
 def _health() -> dict:
     return {
         "status": "ok",
@@ -131,6 +229,8 @@ def _health() -> dict:
         "toolCount": len(TOOLS),
         "poller": dict(_POLLER_STATE),
         "paths": _resolved_paths(),
+        # ★ v1.4.3：空值可见 —— 缺 session_id 的条数 / 最近 7 天新增里缺多少。
+        "sessionIdCoverage": _session_id_coverage(),
     }
 
 
@@ -380,6 +480,8 @@ def main() -> None:
 
     _log(f"LibMem 桥启动中 -> {args.host}:{args.port} ({SERVICE_VERSION})")
     _ensure_schema()
+    # ★ v1.4.3：启动时一次极轻的 session_id 自检（只告警，不自动改库、不全量扫描）。
+    _warn_missing_session_ids()
     if args.no_poller:
         _POLLER_STATE.update(state="skipped", detail="--no-poller")
         _log("冷库轮询按参数跳过")

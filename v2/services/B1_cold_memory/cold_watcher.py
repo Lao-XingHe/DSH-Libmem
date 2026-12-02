@@ -7,12 +7,25 @@ def _get_vault_dir() -> str:
     os.makedirs(path, exist_ok=True)
     return path
 
-def record_conversation(user_text: str, assistant_text: str) -> str:
+def record_conversation(user_text: str, assistant_text: str, session_id: str = None) -> str:
+    """写一行冷记忆。
+
+    ★ v1.4.3：`session_id` 与 JS 写入侧（`lib/write/vault.js`）同口径 —— 有就写，
+    取不到写 `null`（**不编造**）。B1 这条路径是给 `memory_write` 工具用的，
+    调用方没有 DSH 会话上下文时就是 `None`，此时行里仍然有 `session_id` 键，
+    库/温层的"缺 id 可见"口径才一致（缺键与缺值是两回事）。
+    """
     vault = _get_vault_dir()
     today = datetime.now().strftime("%Y-%m-%d")
     filepath = os.path.join(vault, f"{today}.jsonl")
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    entry = {"id": datetime.now().strftime("%H%M%S%f")[:12], "time": datetime.now().isoformat(), "user": user_text, "assistant": assistant_text}
+    entry = {
+        "id": datetime.now().strftime("%H%M%S%f")[:12],
+        "time": datetime.now().isoformat(),
+        "user": user_text,
+        "assistant": assistant_text,
+        "session_id": (session_id or None),
+    }
     with open(filepath, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return f"{today}#{entry['id']}"

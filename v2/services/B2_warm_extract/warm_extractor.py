@@ -232,6 +232,12 @@ def extract_warm_from_date(date_str: str, llm) -> int:
             payload["callCount"] = 0
             payload["createdAt"] = datetime.now().isoformat()
             payload["source_date"] = date_str
+            # ★ 2026-12-02（v1.4.3）：冷库行的 `session_id` 透传进温层。
+            #   为什么必须做：温层是 B3 的**唯一原料**，B3 用 `bulk_insert()` 重写整批
+            #   记忆。温层不带这一列，重提炼就等于拿空值去覆盖库里已经回填好的值
+            #   （实测会把 571 条 session_id 全冲掉，见 sqlite_store 的 UPSERT 注释）。
+            #   取不到时写 `None`（JSON null），**不编造** —— B3 侧的 COALESCE 会保留旧值。
+            payload["session_id"] = entry.get("session_id") or None
             if _append_warm_entry(filepath, payload, date_str, uid, existing_ids) == "dup":
                 dup_inflight += 1
                 _eprint(f"重复（另一进程/线程已写入同一条 {uid}），丢弃")

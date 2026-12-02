@@ -246,6 +246,11 @@ def warm_to_memory(entry: dict) -> dict | None:
         "content_path": content_path,
         "summary": summary[:500],
         "task_type": task_type,
+        # ★ v1.4.3：温层 v1.4.3 起透传 `session_id`（`warm_extractor` 写、历史行由
+        #   `tools/warm-sessionid-backfill.py` 从冷库按 ref 补齐）。这里**只做映射**：
+        #   温层没有就传空串，落库时由 `_MEMORY_UPSERT_SQL` 的
+        #   `COALESCE(NULLIF(excluded.session_id,''), memories.session_id)` 保留旧值 ——
+        #   绝不能用空值覆盖库里已经回填好的真实会话 id。
         "session_id": entry.get("sessionId") or entry.get("session_id") or "",
         "time_bucket": date_str[:7],
         "core_entities": core_entities,
