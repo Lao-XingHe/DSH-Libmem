@@ -28,7 +28,7 @@
 
 **评分（零 LLM，纯规则）**
 ==========================
-- 误采旧值率 = 有状态段的题里，`current` 指向**已知被推翻旧值**（两条 v2 边的旧 memory_id）
+- 误采旧值率 = 有状态段的题里，`current` 指向**已知被推翻旧值**（v2 边的旧 memory_id）
   的题数 / 有状态段的题数。分母为 0 报「—」（Z 臂必然如此）。
 - 状态正确率 = 6 道真换值题里，某条 work 的 `current.memory_id` == 期望新值
   **且**该断言的 evidence 五字段齐全的题数 / 6。
@@ -143,7 +143,7 @@ CONTROL_QUERIES = [
 
 ALL_QUERIES = CHANGE_QUERIES + CONTROL_QUERIES
 
-#: 已知被推翻的旧值 memory_id（两条 v2 边的旧侧）
+#: 已知被推翻的旧值 memory_id（v2 边的旧侧）
 KNOWN_OLD_IDS = {e["old_id"] for e in V2_EDGES}
 ALL_V2_IDS = {e["old_id"] for e in V2_EDGES} | {e["new_id"] for e in V2_EDGES}
 
