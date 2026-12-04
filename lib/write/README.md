@@ -23,7 +23,14 @@
 > 实测证据：同一对 `user+assistant` **逐字节相同**、`id` 不同、**时间差 8 小时**
 > （`123242750001` / `204308779002`）。判据与实测见 `dsh-libmem/README.md` §8 第三批的 P0。
 
-`pairing.js` / `session-log.js` / `zstd-frames.js` **完全未改**。
+`pairing.js` / `session-log.js` / `zstd-frames.js` 原本**完全未改**。
+
+> ★ **2026-11-25：`pairing.js` 也不再是"完全未改"** —— 加了口令词（口水词）去噪：
+> `isFillerUserText()` + `SessionPairing` 的 `fillerPolicy`（`keep` / `skip-short` / `skip`，
+> **默认 `keep` = 行为与改动前逐字一致**）。这处改动当时只写在代码注释里、没登记到自检，
+> 导致 `verify-libmem --check-copy` 从 12-01 起一直红。
+> 2026-12-04（1.4.4）把它与 index.js 的 12-01/12-02 改动一起**冻结成行级补丁**
+> `bin/write-copy-patch-1.4.4.json`：判据仍是"上游原文 + 补丁 == 本地"，未登记的漂移照样会红。
 
 > ★ **2026-12-02（v1.4.3）：`vault.js` / `poller.js` / `index.js` 又各有一处改动**，
 > 目的是把 `session_id` 从"事后回填"改成"**写入即带**"（回填只能补历史，
@@ -61,3 +68,7 @@ fc.exe /L "D:\Deepseek Harness\dsh-cold-memory-watcher\lib\poller.js" "D:\Deepse
 
 `bin/verify-libmem.mjs --check-copy` 会逐字节比对这 6 个文件与上游，
 并列出上面这 4 处预期差异之外的一切偏差 —— 上游漂了会当场失败。
+
+> 1.4.4 起多一个补丁文件 `bin/write-copy-patch-1.4.4.json`（pairing.js 的 11-25 口水词策略、
+> index.js 的 12-01 总开关与 12-02 session_id 透传）。比对前会统一行尾（CRLF→LF）再比，
+> 所以 Windows 上的行尾差异不会被误报成"未登记漂移"；**行内容改一个字仍然会红**。

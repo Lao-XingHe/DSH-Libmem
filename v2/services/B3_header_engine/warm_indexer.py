@@ -343,7 +343,36 @@ def index_warm(dry_run: bool = False, prune: bool = False) -> dict:
         ]
         return result
 
-    written = bulk_insert(memories)
+    # ★ 1.4.4（2026-12-04，WP1.2.3）：提炼批次先落 staging、整批校验、整批提交。
+    #   12-02 事故（回填 995 条被一次提炼冲掉 950 条）的修法不是"别提炼"，
+    #   而是让一批要么整批进、要么整批不进 —— 库上不再出现半批。
+    #   开关：features.extract_staging（关掉逐字回到 1.4.3 的 bulk_insert 直写）。
+    from services.shared import features
+    staging_report = None
+    if features.enabled("extract_staging"):
+        from .staging import apply_batch
+        staging_report = apply_batch(memories)
+        written = staging_report.get("written", 0)
+        result["staging"] = {k: staging_report.get(k) for k in
+                             ("batch_id", "ok", "staged", "written", "error")}
+        if not staging_report.get("ok"):
+            # 整批被拒/回滚：staging 已保证 memories 未动，这里直接返回失败报告，
+            # 不再往下走编目/引文（那两张派生表不该引用一批没进库的行）。
+            after = count_total()
+            result.update({"written": 0, "after": after, "new_rows": after - before,
+                           "batch_failed": True,
+                           "error": staging_report.get("error", "")})
+            try:
+                from services.shared import heartbeat
+                heartbeat.stamp('b3.index', 'error',
+                                counts={'warm_entries': stats['warm_entries'],
+                                        'before': before},
+                                note='staging 整批回滚：' + str(staging_report.get("error", ""))[:200])
+            except Exception:                       # noqa: BLE001
+                pass
+            return result
+    else:
+        written = bulk_insert(memories)
     after = count_total()
     result["written"] = written
     result["after"] = after
@@ -382,6 +411,14 @@ def index_warm(dry_run: bool = False, prune: bool = False) -> dict:
         result["citations"] = f"failed: {type(error).__name__}: {error}"
         print(f"  [citation] 引文边写入失败（不影响索引）: {error}", file=sys.stderr)
 
+    # ★ 1.4.4：staging 表的 committed/failed 行留 7 天当证据，之后清掉（staged 不动）。
+    #   这一步只在提炼成功后跑，失败已经在上面的 early return 里处理过。
+    if staging_report and staging_report.get("ok"):
+        try:
+            from .staging import cleanup as _staging_cleanup
+            result["staging_cleaned"] = _staging_cleanup(days=7)
+        except Exception as error:  # noqa: BLE001 - 清理失败不影响索引
+            result["staging_cleaned"] = f"failed: {type(error).__name__}: {error}"
     # 新记忆落库 → 实体倒排索引必须重建（否则覆盖面自检数的是旧库）。
     # 见 collocate._entity_index 的注释：缓存不能用 write_epoch 失效，
     # 因为检索升温也会写库；只有**新增记忆**才需要重建。

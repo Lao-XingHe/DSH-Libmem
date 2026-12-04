@@ -48,8 +48,44 @@ function check (ok, label, detail = '') {
 
 const sha256 = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
+/**
+ * 行级补丁比对前统一行尾：补丁的语义单位是"行"，不是"字节"。
+ * 原因：本仓在 Windows 上编辑过的文件（pairing.js / index.js）是 CRLF，上游是 LF；
+ * 若按字节比，纯行尾差异也会判红，把真正的漂移淹掉。**空白/行尾以外的差异一条不放。**
+ */
+const unifyEol = (text) => String(text).replace(/\r\n/g, '\n')
+
 /** v1.4.3 已声明的写侧行级补丁（生成方式见 lab\v143\tools\gen-copy-patch.mjs）。 */
 const V143_PATCH_FILE = path.join(HERE, 'v143-copy-patch.json')
+
+/**
+ * 1.4.4 补充声明（2026-12-04）：11-25 口水词策略 + 12-01 记忆总开关 + 12-02 session_id 透传
+ * 当时只写在代码注释和 README 里，没登记到自检 —— 结果是 `--check-copy` 从 12-01 起一直红。
+ * 这里把这几处**有意改动**冻结成行级补丁，判据仍然是"上游原文 + 补丁 == 本地逐字节"。
+ */
+const V144_PATCH_FILE = path.join(HERE, 'write-copy-patch-1.4.4.json')
+
+/** 通用的行级补丁应用（补丁文件格式见 v143-copy-patch.json）。 */
+function applyPatchFile (patchFile, file, upstreamText) {
+  let patch
+  try {
+    patch = JSON.parse(fs.readFileSync(patchFile, 'utf8'))
+  } catch (error) {
+    return { error: `读不到补丁 ${patchFile}: ${String(error)}` }
+  }
+  const entry = patch.files?.[file]
+  if (!entry || !Array.isArray(entry.hunks)) return { error: `补丁里没有 ${file}` }
+  const lines = upstreamText.split('\n')
+  // 从后往前应用：hunk 的行号是**上游**坐标，倒序应用不会被插入/删除挪动。
+  for (const h of [...entry.hunks].sort((a, b) => b.at - a.at)) {
+    const got = lines.slice(h.at, h.at + h.remove.length)
+    if (JSON.stringify(got) !== JSON.stringify(h.remove)) {
+      return { error: `hunk@${h.at} 的上游原文已变（补丁过期，需重新生成）` }
+    }
+    lines.splice(h.at, h.remove.length, ...h.add)
+  }
+  return { text: lines.join('\n') }
+}
 
 /**
  * 从**上游原文**应用 v1.4.3 已声明的补丁。
@@ -97,10 +133,10 @@ function checkCopy () {
       check(false, `${file} 只有已声明的 v1.4.3 改动`, patched.error)
       continue
     }
-    check(ours === patched.text, `${file} 只有已声明的 v1.4.3 改动`,
-      ours === patched.text ? '' : '存在未文档化的额外差异')
+    check(unifyEol(ours) === unifyEol(patched.text), `${file} 只有已声明的 v1.4.3 改动`,
+      unifyEol(ours) === unifyEol(patched.text) ? '' : '存在未文档化的额外差异')
   }
-  const identical = ['pairing.js', 'session-log.js', 'zstd-frames.js']
+  const identical = ['session-log.js', 'zstd-frames.js']
   for (const file of identical) {
     const ours = path.join(WRITE_DIR, file)
     const theirs = path.join(UPSTREAM_DIR, file)
@@ -111,18 +147,22 @@ function checkCopy () {
     check(sha256(ours) === sha256(theirs), `${file} 与上游逐字节一致`)
   }
 
-  // index.js：允许头注释 + 4 处字面量改动，其余必须与上游相同。
-  const ours = fs.readFileSync(path.join(WRITE_DIR, 'index.js'), 'utf8')
-  const theirs = fs.readFileSync(path.join(UPSTREAM_DIR, 'index.js'), 'utf8')
-  const stripHeader = (text) => text.slice(text.indexOf('*/') + 2)
-  const expected = stripHeader(theirs)
-    .replace("export const name = 'cold-memory-watcher'", "export const name = 'libmem-write'")
-    .replaceAll("path.join(import.meta.dirname, '..', 'watch-status.json')",
-      "path.join(import.meta.dirname, '..', '..', 'watch-status.json')")
-    .replaceAll("path.join(import.meta.dirname, '..', 'poll-state.json')",
-      "path.join(import.meta.dirname, '..', '..', 'poll-state.json')")
-    .replace('`[cold-memory-watcher] ${message}\\n`', '`[libmem] ${message}\\n`')
-  check(stripHeader(ours) === expected, 'index.js 只含文档化的 4 处改动（其余与上游相同）')
+  // ★ 1.4.4：pairing.js（11-25 口水词策略）与 index.js（12-01 总开关 / 12-02 session_id）
+  //   都带已声明补丁 —— 判据同样是"= 上游 + 补丁"。
+  for (const [file, label] of [
+    ['pairing.js', 'pairing.js 只含已声明的 11-25 口水词策略'],
+    ['index.js', 'index.js 只含已声明的 12-01/12-02 改动（其余与上游相同）'],
+  ]) {
+    const ours = fs.readFileSync(path.join(WRITE_DIR, file), 'utf8')
+    const patched = applyPatchFile(V144_PATCH_FILE, file,
+      fs.readFileSync(path.join(UPSTREAM_DIR, file), 'utf8'))
+    if (patched.error) {
+      check(false, label, patched.error)
+      continue
+    }
+    const same = unifyEol(ours) === unifyEol(patched.text)
+    check(same, label, same ? '' : '存在未文档化的额外差异')
+  }
 }
 
 /** 假 ctx：足够跑通 apply()，把工具 schema 真正编译一遍。 */

@@ -3,6 +3,51 @@
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.4] · 2026-12-04
+
+> **主题：写入侧完整性 —— `header.db` 定位为「可重建的派生缓存」，提炼批次不再可能半批覆盖。**
+> 12-02 事故：回填 995 条，一次自动提炼用温层空值冲掉 950 条（→45）。1.4.3 只保护了
+> `session_id` 一列；本版把「空值不覆盖」扩到全部内容列，并把提炼批次变成 staging 整批提交。
+> **检索/交付路径未改**，读行为与 1.4.3 逐字一致（卷 A 同数据 A/B Δ 0.0pp）。
+
+### 新增
+
+- **`features.empty_guard`（默认开）**：`_MEMORY_UPSERT_SQL` 由单一常量改为按开关生成的两种形态。
+  文本列 `COALESCE(NULLIF(TRIM(excluded.x),''), memories.x)`；JSON 列把 `''/[]/null` 视为空；
+  数值列把 `NULL/<=0` 视为空。**只保护"不丢"一侧**：库里空、新值非空照常写入。
+- **`features.extract_staging`（默认开）+ `extract_staging` 表**：提炼批次先落 staging →
+  按 `extract_protocol.yaml` 校验 → 单事务整批 commit；中途失败整批 ROLLBACK，标 `failed` 留证据。
+  FTS / 原文索引在 commit **之后**补，失败只记账、不回滚已提交记忆。
+- **`bin/libmem-rebuild.py`**：一条命令重建派生层（`raw_rebuild` + `warm_indexer.index_warm`），
+  默认 dry-run；重建后逐项比对行数与三个非空率，下降即报红。
+- **`bin/w1-sample.py`**：W1 抓取率抽样标注表生成 + 复算（含 Wilson 区间），供人工过一遍。
+- **`bin/write-copy-patch-1.4.4.json`**：把 11-25 口水词策略（pairing.js）与 12-01/12-02
+  总开关、session_id 透传（index.js）三处**此前未登记**的写侧改动冻结成行级补丁。
+
+### 修复
+
+- **`time_bucket` 不再缺省猜成"当前月"**：原 `m.get("time_bucket") or 当前月` 会让缺字段的
+  提炼把历史分桶（如 2026-04）改成 2026-12；现在按 `source_date` 推，推不出就给 NULL，
+  由 empty_guard 对已存在行保留旧值。
+- **`verify-libmem.mjs --check-copy` 恢复全绿**：pairing.js / index.js 走行级补丁比对
+  （行尾统一后再比，避免 CRLF 噪声淹掉真漂移）。自 12-01 起的长期红是**登记缺失**，不是代码问题。
+
+### 验证（沙箱副本，不碰生产库）
+
+- 空值批次注入 50 条真实记忆 × 8 字段 → 非空保持率 **100%（347/347）**。
+- staging 中途失败 → 半批残留 **0 条**，批次标 `failed=3`。
+- 全量重建 1450→1450 行，session_id/source_date/summary 非空率不降，耗时 **25.8s**。
+- W2 **99.66%** / W3 **98.34%**；检索 P95 **300ms**；卷 A 同数据 A/B **74.2% vs 74.2%（Δ0）**。
+- 单测：`test/test-wp1-empty-guard.py`、`test/test-wp1-staging.py` 各 4 条断言全过；
+  既有 `memory-switch` / `canary-inject` / `test-cross-card` 全过。
+
+### 未完成 / 待用户
+
+- **W1 抓取率**需人工标注 50 条（表已生成：`scratch/W1/W1-标注表-50条.csv`）。
+- **7 天生产观察**需桥在线后开始，口径见交付书 WP1 §1.3 #7。
+
+---
+
 ## [1.4.3] · 2026-12-02
 
 > **主题：`session_id` 从「事后回填」变成「写入即带」，并且不会被覆盖。**

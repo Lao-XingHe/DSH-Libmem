@@ -188,3 +188,21 @@ CREATE TABLE IF NOT EXISTS mem_terms (
     PRIMARY KEY (item_id, term_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mem_terms_term ON mem_terms(term_id);
+
+-- ==================================================================
+-- 1.4.4（2026-12-04）提炼批次 staging（三项交付书 WP1.2.3）
+-- 目的：提炼批次「先落这里、整批校验、整批 commit」；中途失败整批回滚，
+--       不留半批。**全部新增表**，不动 memories —— 删表即回滚（P1 馆藏先例）。
+-- 语义：staging 行只是"待提交的候选"，不是数据；提交成功后保留一段时间
+--       作为证据（audit 化），由 cleanup() 按天数清。
+-- ==================================================================
+CREATE TABLE IF NOT EXISTS extract_staging (
+    batch_id     TEXT NOT NULL,                -- 一次提炼批次
+    memory_id    TEXT NOT NULL,                -- 目标记忆（与 memories 同 id 规则）
+    payload      TEXT NOT NULL,                -- 待写入的 memories 行（JSON）
+    status       TEXT NOT NULL DEFAULT 'staged',  -- staged / committed / failed
+    error        TEXT NOT NULL DEFAULT '',     -- 校验或提交失败的原因
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (batch_id, memory_id)
+);
+CREATE INDEX IF NOT EXISTS idx_staging_status ON extract_staging(status, created_at);

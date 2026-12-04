@@ -248,6 +248,116 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
          """
 
 
+# ---------- 1.4.4（2026-12-04）空值保护：UPSERT 改成「非空不覆盖」 ----------
+#
+# 12-02 事故的结构性修复（三项交付书 WP1.2.2）：回填进去的 995 条，被一次
+# `memory_extract`（内部就是 `index_warm()` 全量重写）用温层的空值冲掉 950 条。
+# 根因不是"回填错了"，而是 header.db 这一层是**派生缓存**，却带着破坏性的
+# 覆盖语义：温层条目只要缺某个字段，就会把库里已有的值写回空。
+#
+# 修法只动**写入语义**，不动 schema、不动冷库、不动 FTS/原文索引：
+#   * 文本列：`COALESCE(NULLIF(TRIM(excluded.x),''), memories.x)`
+#   * JSON 列：`'' / '[]' / 'null'` 视为空
+#   * 数值列：`NULL / <=0` 视为空
+# 反过来「库里是空、新值非空」照常写入 —— 保护方向只有"不丢"这一侧，
+# 不会因为库里有旧空值就把新提炼结果挡在门外。
+#
+# 开关：`features.empty_guard`（默认开）。关掉 → 逐字回到 v1.4.3 的 UPSERT。
+_TEXT_GUARDED = ("summary", "content_path", "task_type", "time_bucket",
+                 "emotional_tone", "created_at", "source_date")
+_JSON_GUARDED = ("core_entities", "relations")
+_NUM_GUARDED = ("source_weight", "confidence")
+
+_UPSERT_SQL_CACHE: dict = {}
+
+
+def _upsert_sql(guard: bool) -> str:
+    """按开关生成 UPSERT SQL（两种形态各缓存一份，热路径不拼字符串）。"""
+    key = bool(guard)
+    if key in _UPSERT_SQL_CACHE:
+        return _UPSERT_SQL_CACHE[key]
+
+    sets = []
+    for col in _TEXT_GUARDED:
+        sets.append(f"{col} = COALESCE(NULLIF(TRIM(excluded.{col}), ''), memories.{col})")
+    for col in _JSON_GUARDED:
+        sets.append(
+            f"{col} = CASE WHEN COALESCE(TRIM(excluded.{col}), '') "
+            f"IN ('', '[]', 'null') THEN memories.{col} ELSE excluded.{col} END")
+    for col in _NUM_GUARDED:
+        sets.append(
+            f"{col} = CASE WHEN excluded.{col} IS NULL OR excluded.{col} <= 0 "
+            f"THEN memories.{col} ELSE excluded.{col} END")
+    # session_id 自 v1.4.3 起就是保护列，与开关无关（它是回填出来的物理身份，丢了找不回）
+    sets.append("session_id = COALESCE(NULLIF(excluded.session_id, ''), memories.session_id)")
+    # 刻意不更新的列：heat / count / updated_at / layer / data_sovereignty（见上方说明）
+    # token_peaks / has_l3 保持原语义（0 是有效值，不是"空"）
+    sets.append("token_peaks = excluded.token_peaks")
+    sets.append("has_l3 = excluded.has_l3")
+
+    if key:
+        sql = _MEMORY_UPSERT_SQL.split("ON CONFLICT(memory_id) DO UPDATE SET", 1)[0]
+        sql += "ON CONFLICT(memory_id) DO UPDATE SET\n             " + ",\n             ".join(sets)
+    else:
+        sql = _MEMORY_UPSERT_SQL
+    _UPSERT_SQL_CACHE[key] = sql
+    return sql
+
+
+def upsert_rows(rows: list[tuple], conn=None) -> int:
+    """把已拼好的行写进 memories（供 staging 事务复用；不做 FTS/原文旁路）。
+
+    `conn` 由调用方给出时**不关闭、不提交** —— 事务边界归调用方管。
+    """
+    if not rows:
+        return 0
+    from services.shared import features
+    own = conn is None
+    conn = conn or get_conn()
+    try:
+        conn.executemany(_upsert_sql(features.enabled("empty_guard")), rows)
+        return len(rows)
+    finally:
+        if own:
+            conn.close()
+
+
+def rows_from_memories(memories: list[dict]) -> list[tuple]:
+    """把 `bulk_insert` 的入参（内存字典）转成 SQL 行。
+
+    从 `bulk_insert` 里抽出来，是为了让「正常写入」和「staging 整批提交」
+    走**同一份**行构造，不会出现两条路径字段错位（那是本仓踩过的坑）。
+    """
+    rows = []
+    now = _now_iso()
+    for m in memories:
+        mid = m.get("memory_id") or uuid.uuid4().hex[:16]
+        # ★ 1.4.4：`time_bucket` 缺省**不再猜成"当前月"**。
+        #   原实现 `or 当前月` 会让一次缺字段的提炼把历史分桶（2026-04）改成 2026-12，
+        #   与"空值覆盖"是同一类事故（verify-wp1 实测 50 条全栽在这里）。
+        #   现在：有值用值 → 没值按 source_date 推 → 都推不出就给 NULL，
+        #   交给 `empty_guard` 对已存在的行保留旧值（新行则为 NULL，不编造）。
+        tb = str(m.get("time_bucket") or "").strip()
+        if not tb:
+            sd = str(m.get("source_date") or "").strip()
+            tb = sd[:7] if re.fullmatch(r"\d{4}-\d{2}", sd[:7] or "") else None
+        ce = m.get("core_entities") or []
+        rows.append((
+            mid, m.get("layer", "cold"), m.get("content_path", ""),
+            m.get("summary", ""), m.get("task_type", "其他"),
+            m.get("session_id", ""), tb,
+            json.dumps(ce, ensure_ascii=False),
+            m.get("emotional_tone", ""), m.get("source_weight", 1.0),
+            m.get("token_peaks", 0), m.get("heat", 0.0),
+            m.get("count", 0), m.get("confidence", 1.0),
+            m.get("created_at", now), now, "app",
+            json.dumps(m.get("relations") or [], ensure_ascii=False),
+            m.get("source_date", ""),
+            1 if (m.get("content_path") and os.path.exists(m.get("content_path", ""))) else 0,
+        ))
+    return rows
+
+
 def insert_memory(
     summary: str = "",
     task_type: str = "其他",
@@ -283,7 +393,8 @@ def insert_memory(
     )
     conn = get_conn()
     try:
-        conn.execute(_MEMORY_UPSERT_SQL, row)
+        from services.shared import features
+        conn.execute(_upsert_sql(features.enabled("empty_guard")), row)
     finally:
         conn.close()
     # 单条写入（MCP `memory_write` / 旧 API）：只切这一条。
@@ -311,28 +422,12 @@ def bulk_insert(memories: list[dict]) -> int:
     """
     if not memories:
         return 0
-    rows = []
-    now = _now_iso()
-    for m in memories:
-        mid = m.get("memory_id") or uuid.uuid4().hex[:16]
-        tb = m.get("time_bucket") or datetime.datetime.now().strftime("%Y-%m")
-        ce = m.get("core_entities") or []
-        rows.append((
-            mid, m.get("layer", "cold"), m.get("content_path", ""),
-            m.get("summary", ""), m.get("task_type", "其他"),
-            m.get("session_id", ""), tb,
-            json.dumps(ce, ensure_ascii=False),
-            m.get("emotional_tone", ""), m.get("source_weight", 1.0),
-            m.get("token_peaks", 0), m.get("heat", 0.0),
-            m.get("count", 0), m.get("confidence", 1.0),
-            m.get("created_at", now), now, "app",
-            json.dumps(m.get("relations") or [], ensure_ascii=False),
-            m.get("source_date", ""),
-            1 if (m.get("content_path") and os.path.exists(m.get("content_path", ""))) else 0,
-        ))
+    # 行构造与「staging 整批提交」共用同一份（见 rows_from_memories）
+    rows = rows_from_memories(memories)
+    from services.shared import features
     conn = get_conn()
     try:
-        conn.executemany(_MEMORY_UPSERT_SQL, rows)
+        conn.executemany(_upsert_sql(features.enabled("empty_guard")), rows)
     finally:
         conn.close()
     # 内容字段变了 → 同步这几条的 FTS 行。

@@ -46,6 +46,11 @@ DEFAULTS = {
     "cross_card": True,          # 1.3.1-preview：跨卡题补检（只加不换，最多 +4 条）
     "triage": True,              # 1.3.1-preview：规则分诊（只作提示，不改变排序）
     "no_answer_hint": True,      # 1.3.1-preview 第二批：材料对不上时的「可能没有」提示
+    # ★ 1.4.4（2026-12-04，三项交付书 WP1）：
+    #   12-02 事故：回填 995 条，一次自动提炼用温层空值冲掉 950 条（→45）。
+    #   `empty_guard` 改 UPSERT 语义为「非空不覆盖」，只保护派生层，不动冷库/抓取链路。
+    "empty_guard": True,         # 写入：提炼批次的空值不得覆盖库内非空值
+    "extract_staging": True,     # 写入：提炼批次先落 staging 表、整批校验后一次 commit
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
