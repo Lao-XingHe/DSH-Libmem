@@ -199,6 +199,11 @@ header.top{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1
 .bar{flex:1;height:7px;border-radius:4px;background:var(--card2);overflow:hidden}
 .bar>i{display:block;height:100%;width:0;background:var(--ok);transition:width .2s}
 .pcount{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.roundbar{padding:9px 22px;background:rgba(88,166,255,.12);border-bottom:1px solid var(--line);
+  font-size:13px;line-height:1.55}
+.roundbar b{color:var(--blue)}
+.roundbar a{color:var(--blue);text-decoration:none}
+.roundbar a:hover{text-decoration:underline}
 button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--card2);color:var(--txt);
   border-radius:9px;padding:6px 14px}
 button:hover{border-color:#4b5566}
@@ -271,6 +276,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
   <div class="prog"><div class="bar"><i id="fill"></i></div><span id="pcount" class="pcount">0/__COUNT__</span></div>
   <button id="btn-save" class="primary">保存到文件夹</button>
 </header>
+<div id="roundbar" class="roundbar" hidden></div>
 
 <main>
   <section id="intro" class="panel">
@@ -290,7 +296,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
       </div>
       <div>
         <h3>② 系统抓到的摘要，和这条对得上吗？</h3>
-        <p class="muted">只有选「事实 / 决定 / 偏好」这三类才需要点这一问。</p>
+        <p class="muted">只有选「事实 / 结论 / 决定 / 偏好 / 计划」这五类才需要点这一问。</p>
         <p><b class="g">对得上</b>：摘要能看出是哪件事，关键信息都在</p>
         <p><b class="y">缺关键信息</b>：抓到了这件事，但写偏 / 漏了重点</p>
         <p><b class="r">对不上 / 没抓到</b>：摘要换了件事，或系统没抓（没摘要）</p>
@@ -352,7 +358,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
   var DATA = JSON.parse(document.getElementById('data').textContent);
   var HEADERS = ["序号","日期","时间","用户原文(前160字)","助手原文(前160字)","系统是否抓","抓到摘要(前120字)","人工-该不该抓","人工-抓到没","人工-备注"];
   var EXTRA = ["人工-内容类别","人工-摘要质量","用户原文(全文)","助手原文(全文)"];
-  var LS_KEY = 'libmem-w1-annot-v3';
+  var LS_KEY = 'libmem-w1-annot-v3-r' + ((DATA.meta && DATA.meta.round) || 1);
 
   // ① 内容类别（9 类，值 → 显示 + 判据颜色 + 是否需要第二问 + 映射到 W1 的二元口径）
   var Q1 = [
@@ -687,6 +693,14 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
 
   // ---------- 启动 ----------
   mountCats();
+  (function(){
+    var meta = DATA.meta || {};
+    if (meta.banner){
+      var rb = $('roundbar');
+      rb.innerHTML = meta.banner;
+      rb.hidden = false;
+    }
+  })();
   var qs = new URLSearchParams(location.search);
   if (qs.get('screen') === 'quiz'){
     idx = Math.max(0, Math.min(rows.length - 1, parseInt(qs.get('i') || '0', 10) || 0));
@@ -712,6 +726,8 @@ def _row_of(r: dict, seq: int, hit: dict | None) -> dict:
     t = str(r.get("time") or "")
     return {
         "seq": seq,
+        "id": r.get("id"),
+        "ref": r.get("_ref"),
         "date": r["_date"],
         "time": t[11:16] if len(t) > 15 else "",
         "hit": "是" if hit else "否",
@@ -726,8 +742,8 @@ def _row_of(r: dict, seq: int, hit: dict | None) -> dict:
 
 
 def _write_html(rows: list[dict], out_dir: str, filename: str, table: str,
-                seed: int, days: int) -> str:
-    data = {"table": table, "seed": seed, "days": days, "rows": rows}
+                seed: int, days: int, meta: dict | None = None) -> str:
+    data = {"table": table, "seed": seed, "days": days, "rows": rows, "meta": meta or {}}
     html = (_HTML_TEMPLATE
             .replace("__COUNT__", str(len(rows)))
             .replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/")))
@@ -742,8 +758,17 @@ def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
     """生成网页标注页（全文内嵌、逐题流程、具体类别；双击/静态服务都能开）。"""
     _, warm, picked = _sample(days, n, seed)
     rows = [_row_of(r, i, warm.get(r["_ref"])) for i, r in enumerate(picked, 1)]
-    path = _write_html(rows, out_dir, "W1-标注.html",
-                       f"W1-标注表-{len(rows)}条.csv", seed, days)
+    meta = {
+        "round": 1,
+        "banner": ("<b>第 1 轮 · 50 条</b> —— <b>同一批题，不是新题</b>。你已经把这一轮标完并保存到文件夹了"
+                   "（结果已入库，<b>不用重标</b>）；这一页只用于查看/补标（浏览器进度键换了，显示 0/50 属正常）。"
+                   "要标新一轮 → <a href=\"W1-第2轮-漏抓补测-20条.html\">第 2 轮 · 20 条新题（系统没抓到的记录）</a>"),
+    }
+    path = _write_html(rows, out_dir, "W1-第1轮-50条.html",
+                       f"W1-标注表-{len(rows)}条.csv", seed, days, meta)
+    # 兼容旧链接：同内容再写一份原名
+    _write_html(rows, out_dir, "W1-标注.html",
+                f"W1-标注表-{len(rows)}条.csv", seed, days, meta)
     covered = sum(1 for r in rows if r["hit"] == "是")
     max_u = max((len(r["user"]) for r in rows), default=0)
     max_a = max((len(r["assistant"]) for r in rows), default=0)
@@ -766,12 +791,23 @@ def build_miss_html(days: int, n: int, seed: int, out_dir: str) -> str:
     picked = random.Random(seed).sample(missing, min(n, len(missing)))
     picked.sort(key=lambda r: (r["_date"], r.get("time") or ""))
     rows = [_row_of(r, i, None) for i, r in enumerate(picked, 1)]
-    path = _write_html(rows, out_dir, "W1-漏抓补测.html",
-                       f"W1-漏抓补测-{len(rows)}条.csv", seed, days)
+    meta = {
+        "round": 2,
+        "banner": (f"<b>第 2 轮 · {len(rows)} 条新题</b> —— 这一批全是「系统没抓到」的记录"
+                   f"（无温层条目），和第 1 轮那 50 条<b>按记录不重复（id 重叠 0）</b>。"
+                   f"这些记录都没有摘要，所以只判第一问；选了「该抓」那一类就算漏抓。"
+                   f"<a href=\"W1-第1轮-50条.html\">← 返回第 1 轮</a>"),
+    }
+    filename = f"W1-第2轮-漏抓补测-{len(rows)}条.html"
+    path = _write_html(rows, out_dir, filename,
+                       f"W1-漏抓补测-{len(rows)}条.csv", seed, days, meta)
+    # 旧文件名保留一份，免得旧链接 404
+    _write_html(rows, out_dir, "W1-漏抓补测.html",
+                f"W1-漏抓补测-{len(rows)}条.csv", seed, days, meta)
     print(f"✅ 漏抓补测页已生成：{path}")
     print(f"   窗口 {days} 天：冷库 {len(all_cold)} 条，其中无温层条目 {len(missing)} 条（{len(missing)/len(all_cold):.1%}）")
     print(f"   随机抽 {len(rows)} 条做人工判「该不该抓」（这些全都没抓到，选了该抓类就是漏抓）")
-    print("   打开：http://127.0.0.1:8799/W1-%E6%BC%8F%E6%8A%93%E8%A1%A5%E6%B5%8B.html")
+    print(f"   打开：http://127.0.0.1:8799/{filename}")
     return path
 
 
