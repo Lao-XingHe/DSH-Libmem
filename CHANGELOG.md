@@ -25,6 +25,8 @@
 - **WP2 人工抽检工具**：`bin/libmem-repeat-review.py`（重复交代误报率抽检 + 复算）。
 - **WP3.1 写表**：`succession_v2` 表 + `bin/libmem-workkey-apply.py`（四条判据校验、幂等、
   不碰旧 `succession`）；已写入 2 条人工确认的真换值边（13/13 机制断言）。
+- **WP3.3 读路径接 v2**：`features.workkey_v2` 开时 `state_header` 直接读 `succession_v2`
+  （命中才出段、不退回旧假沿革），默认关；14/14 机制断言（`test-wp3-delivery-v2.py`）。
 - **遗留清理（数据）**：删 46 条孤儿索引 + 5 条重复摘要（删前有备份），`chain_check` 归零。
 
 ### 文档
