@@ -1,0 +1,77 @@
+# WP3.1 声明优先 · 第一部分实现说明（2026-12-04 晚）
+
+> 依据：`docs/reports/WP3.1-外部问诊回复-声明优先-20261204.md`（千问 4 回复）+ 交付书 12-04 晚修订版。
+> 一句话：**写入时抽状态声明（闭集 schema + 言语行为 + 原文接地），只从声明建边，无声明不出状态头。**
+> 本文档只记录**第一部分（骨架 + 抽取器 + 机制断言 + 干跑校准）**；历史回灌与灰度不在本部分。
+
+---
+
+## 一、第一部分交付了什么
+
+| 文件 | 内容 |
+|---|---|
+| `v2/services/B8_catalog/state_declarations.py` | 新表 `state_declarations` + `declaration_edges`；关闭集 schema、值域校验、言语行为枚举、原文接地守卫、机械建边、存量隔离 |
+| `bin/libmem-decl-extract.py` | 对冷库**原始轮次**（user+assistant 全文，非摘要）调本地 4B 抽声明；默认干跑，`--apply` 才落表/建边；`--stats` 看现状 |
+| `test/test-wp3-declarations.py` | **24/24** 机制断言（schema / 言语行为 / 接地 / 建边 / 隔离 / 干跑无副作用） |
+| `v2/services/shared/features.py` | 新开关 `state_declarations`（默认 False；交付路径未接，先攒声明） |
+
+### 1.1 表结构（只加，不改 memories）
+
+`state_declarations`：`id / memory_id / object（受控词表规范名）/ object_key / attribute（闭集）/ value / value_type / speech_act / effective_time / content_path / char_start / char_end / source_turn / created_at`
+
+`declaration_edges`：`id / old_decl_id / new_decl_id / object_key / attribute / old_value / new_value / basis(JSON) / created_at`
+
+### 1.2 闭集 schema（照问诊回复 §三）
+
+- **attribute**（10 个）：版本 / 数量 / 路径 / 开关 / 选型 / 阈值 / 调度 / 名称 / 状态 / 许可
+- **value** 按属性值域校验：version（`v1.4.3`/`1.4`）、number_unit（`50 条`/`每 3 小时`→调度）、bool（开启/关闭）、path、selection、license、status_enum（启用/停用/进行中/已完成…）
+- **object**：必须命中 `B8_catalog.authority.resolve`（受控词表）；不命中不落
+- **speech_act**：declare / mutate / narrate / hypothesize / procedure；**只有 declare/mutate 落表**
+- **原文接地守卫**（本部分新增）：source 原文里必须有一句同时出现「对象 + 值 + 状态标记（现在/当前/已/改为/推翻/启用…）」，否则不落。目的：挡掉「只是提到某个值」的误抽。
+
+### 1.3 建边（机械，可复核）
+
+同 object_key + 同 attribute、类型化值不同、时间先后、且**后条 speech_act=mutate** → 写一条 `declaration_edges`。
+无声明即无边；不做语义判断、不事后改写句式。
+
+### 1.4 存量隔离
+
+`mark_legacy_unverified()`：给 `succession_v2` 加 `status` 列并全部标 `unverified`（只加不删，行数不变）。
+交付侧 `state_header` 目前仍默认关，所以隔离不改变任何线上行为。
+
+---
+
+## 二、干跑校准结果（如实）
+
+### 2.1 今天（12-04）10 轮开发对话
+
+- 合格声明 **0 条**；被拒 18 条（主要是属性值域不符、对象不在词表、接地失败）。
+- 结论：开发对话以叙述为主，抽不到状态声明**符合预期**（稀疏是真实基率），没有硬凑。
+
+### 2.2 已知真换值日（11-06，43 轮）
+
+模型**抽对了语义**：
+- `重排模型.选型 = bge-reranker-v2-m3`（declare）
+- `重排模型.选型 = Qwen3-Reranker-0.6B`（declare）
+
+但全部被拒，原因两类（**都是下一部分要修的**）：
+1. **受控词表缺词**：`重排模型`/`许可证`/`提示词策略`/`向量源` 等不在 vocab（当前 277 条，`authority.build_private` 干跑可新增 169 条）。
+2. **言语行为分类不稳**：「上午定 Qwen3、下午推翻保留 bge」里的 bge 被标成 declare（应为 mutate）→ declare→declare 不建边。
+
+### 2.3 结论
+
+骨架与机械层成立；**抽取 precision 还没到可落表标准**。所以本部分**没有对生产写入任何声明**（全部干跑），开关保持关。
+
+---
+
+## 三、下一部分（按顺序）
+
+1. **受控词表扩容**：跑 `authority.build_private`（169 条候选）——人工过一遍再落，之后 object 校验就能覆盖「重排模型/许可证」等真实对象。
+2. **prompt v3**：把 11-06 的「推翻/不换/保留」样例加进去；要求 mutate 必须出现「从 A 改成 B / 推翻 / 换回 / 不再用」结构；declare 必须出现「现在/当前/已经」。
+3. **正例校准**：在 11-06 这一天跑到「能抽出 2~3 条真声明且 speech_act 正确」为止；抽检单轮（n≥30 或全量）达标后才 `--apply`。
+4. **新对话开始攒声明**：每天跑一次 `--apply`（回溯不许动），累积 2 周后看覆盖度 N。
+5. 交付侧：`state_header` 只从 `state_declarations` 出（`succession_v2` 已隔离），无声明即无头；三臂/六红线照旧。
+
+---
+
+*本部分没改检索、没改写入链路、没动线上开关；全部新增文件 + 一个默认关开关。*

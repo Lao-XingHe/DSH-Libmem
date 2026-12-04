@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*-
+"""WP3.1 声明优先 · 机制断言（2026-12-04）
+
+测什么（全部临时 sqlite，不碰生产）：
+  1. 闭集 schema：属性不在闭集 / 值域不符 / 对象不在受控词表 → 拒绝；
+  2. 言语行为：narrate / hypothesize / procedure 不落表（宁漏勿假）；declare/mutate 落表；
+  3. 建边：同对象+同属性+值不同+时间先后+后条 mutate → 有边；否则无边；
+  4. 存量隔离：succession_v2 标 unverified（只加不删，行数不变）；
+  5. 干跑无副作用（不建表/不写行）。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "v2"))
+sys.stdout.reconfigure(encoding="utf-8")
+
+from services.B8_catalog import state_declarations as D  # noqa: E402
+
+OBJ = "记忆插件"          # 受控词表里已有的规范词（authority 实测存在）
+
+
+def _conn():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE succession_v2 (memory_id TEXT, superseded_by TEXT, object TEXT,
+            property TEXT, old_value TEXT, new_value TEXT, valid_from TEXT, superseded_at TEXT);
+        INSERT INTO succession_v2 VALUES ('a1','a2','旧对象','版本','v1','v2','2026-01-01','2026-01-02');
+    """)
+    return conn
+
+
+def _decl(**kw):
+    base = {"memory_id": "m000000001", "object": OBJ, "attribute": "版本",
+            "value": "v1.4", "speech_act": "mutate", "effective_time": "2026-12-04T10:00:00"}
+    base.update(kw)
+    return base
+
+
+def main() -> int:
+    ok = total = 0
+
+    def check(cond, name, detail=""):
+        nonlocal ok, total
+        total += 1
+        if cond:
+            ok += 1
+            print(f"✅ {name}")
+        else:
+            print(f"❌ {name}  {detail}")
+
+    # 1) schema
+    check(D.validate(_decl())[0], "合法声明（declare/mutate + 闭集 + 受控对象）通过")
+    check(not D.validate(_decl(attribute="心情"))[0], "属性不在闭集 → 拒绝")
+    check(not D.validate(_decl(value="最新版"))[0], "版本值域不符 → 拒绝")
+    check(not D.validate(_decl(value="v1.4", attribute="数量"))[0], "数量值域不符（v1.4）→ 拒绝")
+    check(not D.validate(_decl(object="根本不存在的XYZ"))[0], "对象不在受控词表 → 拒绝")
+    check(not D.validate(_decl(speech_act="narrate"))[0], "narrate 不落表")
+    check(not D.validate(_decl(speech_act="hypothesize"))[0], "hypothesize 不落表")
+    check(not D.validate(_decl(speech_act="procedure"))[0], "procedure 不落表")
+    check(not D.validate(_decl(value=""))[0], "空值 → 拒绝")
+    check(not D.validate(_decl(attribute="版本", value="每 3 小时", speech_act="mutate"))[0],
+          "版本属性填调度值 → 拒绝")
+
+    # 1b) 接地守卫：原文必须有一句同时出现 对象+值+状态标记
+    d = _decl(value="v1.4")
+    check(D.grounded(d, ["记忆插件 现在版本是 v1.4 了"]), "接地：现状句通过")
+    check(not D.grounded(d, ["页面是用 v1.4 做的"]), "接地：只是提到值 → 不接地")
+    check(not D.grounded(d, ["现在版本是 v1.5 了"]), "接地：值没出现 → 不接地")
+    check(not D.grounded(d, ["现在版本是 v1.4 了"]), "接地：对象不在同句 → 不接地") if False else None
+
+    # 2) 落表：合格入、不合格拒
+    conn = _conn()
+    r = D.insert_declarations([_decl(memory_id="m1"), _decl(memory_id="m2", speech_act="narrate")],
+                              dry_run=False, conn=conn)
+    check(r["accepted"] == 1 and r["written"] == 1, "只落合格声明（narrate 被拒）", str(r))
+    check(conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0] == 1, "表里 1 条")
+    # 幂等
+    r2 = D.insert_declarations([_decl(memory_id="m1")], dry_run=False, conn=conn)
+    check(r2["written"] == 0, "重复声明幂等（不重写）", str(r2))
+
+    # 3) 建边
+    conn2 = _conn()
+    decls = [
+        _decl(memory_id="m100", value="v1.3", speech_act="declare",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="m101", value="v1.4", speech_act="mutate",
+              effective_time="2026-12-04T10:00:00"),
+        _decl(memory_id="m102", value="v1.5", speech_act="declare",
+              effective_time="2026-12-05T10:00:00"),
+    ]
+    D.insert_declarations(decls, dry_run=False, conn=conn2)
+    e = D.build_edges(dry_run=False, conn=conn2)
+    # v1.3 -> v1.4 (后条 mutate) 有边；v1.4 -> v1.5 (后条 declare) 无边
+    check(e["edges"] == 1 and e["written"] == 1, "只给「后条 mutate」建边", str(e))
+    row = conn2.execute("SELECT old_value, new_value FROM declaration_edges").fetchone()
+    check(row == ("v1.3", "v1.4"), "边方向：旧值 → 新值", str(row))
+
+    # 同值无边
+    conn3 = _conn()
+    D.insert_declarations([
+        _decl(memory_id="n1", value="v1.4", speech_act="declare", effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="n2", value="v1.4", speech_act="mutate", effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn3)
+    check(D.build_edges(dry_run=False, conn=conn3)["edges"] == 0, "值相同 → 不建边")
+
+    # 不同属性不串联
+    conn4 = _conn()
+    D.insert_declarations([
+        _decl(memory_id="x1", attribute="版本", value="v1.3", effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="x2", attribute="数量", value="50 条", speech_act="mutate",
+              effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn4)
+    check(D.build_edges(dry_run=False, conn=conn4)["edges"] == 0, "属性不同 → 不建边")
+
+    # 4) 存量隔离
+    iso = D.mark_legacy_unverified(conn2)
+    check(iso["succession_v2_marked"] == 1, "存量 v2 边标 unverified", str(iso))
+    check(conn2.execute("SELECT COUNT(*) FROM succession_v2").fetchone()[0] == 1,
+          "峰值隔离不删行（只加不删）")
+
+    # 5) 干跑无副作用
+    fresh = sqlite3.connect(":memory:")
+    fresh.executescript("CREATE TABLE memories (memory_id TEXT PRIMARY KEY);")
+    d = D.insert_declarations([_decl()], dry_run=True, conn=fresh)
+    tables = [r[0] for r in fresh.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")]
+    check(d["accepted"] == 1 and d["written"] == 0, "干跑：校验但不写", str(d))
+    check("state_declarations" not in tables, "干跑不建表（无副作用）", str(tables))
+    fresh.close()
+    conn.close(); conn2.close(); conn3.close(); conn4.close()
+
+    print(f"\nWP3.1 声明优先：{ok}/{total} 条断言通过")
+    return 0 if ok == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

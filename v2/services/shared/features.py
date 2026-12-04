@@ -58,6 +58,9 @@ DEFAULTS = {
     #     默认关 → 交付逐字回到 1.4.x，等沙箱三臂（Z/O/A）≥3 轮同向再灰度。
     "workkey_v2": False,
     "state_header": False,
+    # ★ 2026-12-04（WP3.1 声明优先）：写入时抽状态声明（新表 state_declarations）。
+    #   默认关；开之前先跑声明抽检（单轮可判，n>=30）。
+    "state_declarations": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
