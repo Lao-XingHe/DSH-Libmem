@@ -14,9 +14,11 @@ W1 的定义（交付书 §1.3 验收 #1）：
     python bin/w1-sample.py --html
 生成 `scratch/W1/W1-标注.html`，逐题流程：
   ① 先看判据 → 开始 → 一题一条（用户原文 + 助手全文 + 系统摘要）
-  ② 第一问选「这条对话里有什么」：6 个具体类别（寒暄/纯指令/事实/决定/偏好/拿不准）
-  ③ 只有「事实 / 决定 / 偏好」这三类才需要第二问「摘要对得上吗」（对得上/缺关键/对不上）
-  ④ 选完自动跳下一题，←/→ 回头改，1~6 / 7~9 键盘也能选
+  ② 第一问选「这条对话里有什么」：9 个具体类别（寒暄 / 确认答应 / 一次性操作 /
+     提问求解释 / 事实数据 / 结论评估 / 决定约定 / 偏好规矩 / 计划待办）
+  ③ 只有「事实 / 结论 / 决定 / 偏好 / 计划」这五类才需要第二问「摘要对得上吗」
+     （对得上 / 缺关键 / 对不上）；系统没抓（无摘要）的记录只判第一问，选了上面五类即算「没抓到」
+  ④ 选完自动跳下一题，←/→ 回头改，1~9 键选类别、A~S~D 键选摘要质量
   ⑤ 「保存到文件夹」→ 浏览器建 `W1-标注-<时间>/`，写 answers.json + 已填 CSV + 说明
 文本**全文展示、全文导出**（不截断）；CSV 里额外带 `用户原文(全文)` / `助手原文(全文)`。
 
@@ -28,8 +30,8 @@ W1 的定义（交付书 §1.3 验收 #1）：
 
 **标注口径（网页里也印了）**
 ============================
-类别 → 该不该抓：寒暄/确认、纯指令/操作 = 不该抓；事实/数据/结论、决定/约定/计划、
-偏好/习惯/要求 = 该抓；拿不准/其他 = 说不准（不计入分母）。
+类别 → 该不该抓：寒暄、确认答应、一次性操作 = 不该抓；事实/数据、结论/评估、决定/约定、
+偏好/规矩、计划/待办 = 该抓；提问/求解释 = 说不准（不计入分母）。
 摘要 → 抓到了没：对得上 = 抓到；缺关键信息 = 部分；对不上/没抓 = 没抓到。
 W1 = (抓到 + 0.5×部分) / 该抓条数；样本 <20 一律报 Wilson 区间（避坑指南 五#6）。
 
@@ -276,12 +278,15 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     <div class="rules">
       <div>
         <h3>① 这条对话里有什么？（点一个）</h3>
-        <p><b class="r">寒暄 / 确认</b>：嗯、好的、收到、继续 —— 没有新信息</p>
-        <p><b class="r">纯指令 / 操作</b>：打开 XX、跑一下、改个参数 —— 没有新信息</p>
-        <p><b class="g">事实 / 数据 / 结论</b>：谁说了什么、数字、结果、结论</p>
-        <p><b class="g">决定 / 约定 / 计划</b>：定了做 X、以后按 Y 来</p>
-        <p><b class="g">偏好 / 习惯 / 要求</b>：用户喜欢 / 要求怎么做事</p>
-        <p><b class="y">拿不准 / 其他</b>：判不清就点它，不计入分母，不猜</p>
+        <p><b class="r">寒暄</b>：打招呼、感慨、闲聊</p>
+        <p><b class="r">确认 / 答应</b>：「好的」「可以」「继续」「行」</p>
+        <p><b class="r">一次性操作</b>：删 / 跑 / 改 / 发我 / 装一下 —— 没有新信息</p>
+        <p><b class="y">提问 / 求解释</b>：解释一下、为什么、查一下（答案有没有信息看情况）</p>
+        <p><b class="g">事实 / 数据</b>：谁说了什么、数字、结果</p>
+        <p><b class="g">结论 / 评估 / 判断</b>：验证得出的结论、好坏评价</p>
+        <p><b class="g">决定 / 约定</b>：定了做 X、以后按 Y 来</p>
+        <p><b class="g">偏好 / 规矩</b>：以后一直要这样（口味、风格、纪律）</p>
+        <p><b class="g">计划 / 待办</b>：下一步要做的事、排期</p>
       </div>
       <div>
         <h3>② 系统抓到的摘要，和这条对得上吗？</h3>
@@ -291,7 +296,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
         <p><b class="r">对不上 / 没抓到</b>：摘要换了件事，或系统没抓（没摘要）</p>
       </div>
     </div>
-    <p class="muted">一次一条，共 __COUNT__ 条；文本全部展开、不截断。选完自动跳下一条，←/→ 可回头改，1~9 键也能选。</p>
+    <p class="muted">一次一条，共 __COUNT__ 条；文本全部展开、不截断。选完自动跳下一条，←/→ 可回头改，1~9 键选类别、A~D 键选摘要质量。</p>
     <button id="btn-start" class="primary big">开始标注</button>
     <p id="resume" class="muted resume" hidden></p>
   </section>
@@ -349,22 +354,25 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
   var EXTRA = ["人工-内容类别","人工-摘要质量","用户原文(全文)","助手原文(全文)"];
   var LS_KEY = 'libmem-w1-annot-v3';
 
-  // ① 内容类别（值 → 显示 + 判据颜色 + 是否需要第二问 + 映射到 W1 的二元口径）
+  // ① 内容类别（9 类，值 → 显示 + 判据颜色 + 是否需要第二问 + 映射到 W1 的二元口径）
   var Q1 = [
-    {v:'寒暄确认',  label:'寒暄 / 确认',        hint:'「嗯」「好的」「收到」「继续」—— 没有新信息', tone:'bad'},
-    {v:'纯指令',    label:'纯指令 / 操作',      hint:'打开 XX、跑一下、改个参数 —— 没有新信息',    tone:'bad'},
-    {v:'事实数据',  label:'事实 / 数据 / 结论', hint:'谁说了什么、数字、结果、结论',              tone:'good'},
-    {v:'决定约定',  label:'决定 / 约定 / 计划', hint:'定了做 X、以后按 Y 来',                     tone:'good'},
-    {v:'偏好要求',  label:'偏好 / 习惯 / 要求', hint:'用户喜欢 / 要求怎么做事',                    tone:'good'},
-    {v:'拿不准',    label:'拿不准 / 其他',      hint:'判不清就点它，不计入分母，不猜',            tone:'unsure'}
+    {v:'寒暄',        label:'寒暄',              hint:'打招呼、感慨、闲聊',                       tone:'bad'},
+    {v:'确认答应',    label:'确认 / 答应',        hint:'「好的」「可以」「继续」「行」',           tone:'bad'},
+    {v:'一次性操作',  label:'一次性操作',          hint:'删 / 跑 / 改 / 发我 / 装一下 —— 没有新信息', tone:'bad'},
+    {v:'提问求解释',  label:'提问 / 求解释',      hint:'解释一下、为什么、查一下（答案有没有信息看情况）', tone:'unsure'},
+    {v:'事实数据',    label:'事实 / 数据',        hint:'谁说了什么、数字、结果',                   tone:'good'},
+    {v:'结论评估',    label:'结论 / 评估 / 判断', hint:'验证得出的结论、好坏评价',                 tone:'good'},
+    {v:'决定约定',    label:'决定 / 约定',        hint:'定了做 X、以后按 Y 来',                    tone:'good'},
+    {v:'偏好规矩',    label:'偏好 / 规矩',        hint:'以后一直要这样（口味、风格、纪律）',        tone:'good'},
+    {v:'计划待办',    label:'计划 / 待办',        hint:'下一步要做的事、排期',                     tone:'good'}
   ];
-  // ② 摘要质量（只对 good 三类问）
+  // ② 摘要质量（只对 good 五类问）
   var Q2 = [
     {v:'对得上', label:'对得上',            hint:'摘要能看出是哪件事，关键信息都在', tone:'good'},
     {v:'缺关键', label:'缺关键信息',        hint:'抓到了这件事，但写偏 / 漏了重点',  tone:'warn'},
     {v:'对不上', label:'对不上 / 没抓到',   hint:'摘要换了件事，或系统没抓（没摘要）', tone:'bad'}
   ];
-  var NEED_Q2 = {事实数据:1, 决定约定:1, 偏好要求:1};
+  var NEED_Q2 = {事实数据:1, 结论评估:1, 决定约定:1, 偏好规矩:1, 计划待办:1};
 
   var rows = DATA.rows || [];
   var state = {};
@@ -378,11 +386,13 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     intro:$('intro'), quiz:$('quiz'), done:$('done')
   };
 
+  function hasSummary(r){ return !!(r.summary || '').trim(); }
   function st(seq){ if(!state[seq]) state[seq] = {cat:'', sum:'', note:''}; return state[seq]; }
   function needQ2(cat){ return !!NEED_Q2[cat]; }
   function answered(r){
     var s = state[r.seq];
     if (!s || !s.cat) return false;
+    if (!hasSummary(r)) return true;          // 系统没抓（无摘要）：只判类别，天然算「没抓到」
     return needQ2(s.cat) ? !!s.sum : true;
   }
   function countAnswered(){ var n = 0; rows.forEach(function(r){ if (answered(r)) n++; }); return n; }
@@ -404,10 +414,11 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
       b.innerHTML = '<b>' + o.label + ' <kbd>' + (i+1) + '</kbd></b><span>' + o.hint + '</span>';
       E.cats1.appendChild(b);
     });
+    var q2keys = ['A', 'S', 'D'];
     Q2.forEach(function(o, i){
       var b = document.createElement('button');
       b.type = 'button'; b.dataset.q2 = o.v; b.dataset.tone = o.tone;
-      b.innerHTML = '<b>' + o.label + ' <kbd>' + (i+7) + '</kbd></b><span>' + o.hint + '</span>';
+      b.innerHTML = '<b>' + o.label + ' <kbd>' + q2keys[i] + '</kbd></b><span>' + o.hint + '</span>';
       E.cats2.appendChild(b);
     });
   }
@@ -417,9 +428,11 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
       b.classList.toggle('on', b.dataset.q1 === s.cat);
       b.classList.toggle(b.dataset.tone, b.dataset.q1 === s.cat);
     });
-    var noQ2 = !needQ2(s.cat);
+    var noQ2 = !hasSummary(r) || !needQ2(s.cat);
     E.q2block.classList.toggle('dim', noQ2);
-    E.q2hint.textContent = noQ2 ? '（这一问不用点）' : '';
+    E.q2hint.textContent = !hasSummary(r)
+      ? '（这条系统没抓，没有摘要可对）'
+      : (noQ2 ? '（这一问不用点）' : '');
     E.cats2.querySelectorAll('button').forEach(function(b){
       b.disabled = noQ2;
       b.classList.toggle('on', !noQ2 && b.dataset.q2 === s.sum);
@@ -469,7 +482,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     rows.forEach(function(r){
       var x = state[r.seq] || {};
       var sb = shouldBinary(x.cat); if (a[sb] !== undefined) a[sb]++;
-      var gb = gotBinary(x.sum); if (g[gb] !== undefined) g[gb]++;
+      var gb = gotOf(r, x); if (g[gb] !== undefined) g[gb]++;
     });
     $('done-title').textContent = n === rows.length ? '全部标完了 🎉' : '已标 ' + n + ' / ' + rows.length;
     $('done-summary').textContent = '该抓 ' + a.该抓 + ' · 不该抓 ' + a.不该抓 + ' · 说不准 ' + a.说不准 +
@@ -482,9 +495,9 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     var r = rows[idx], s = st(r.seq), was = answered(r), now;
     if (cat !== undefined && cat !== null && cat !== ''){
       s.cat = (s.cat === cat) ? '' : cat;
-      if (!needQ2(s.cat)) s.sum = '';
+      if (!hasSummary(r) || !needQ2(s.cat)) s.sum = '';
     } else if (sum !== undefined && sum !== null && sum !== ''){
-      if (!needQ2(s.cat)) return;
+      if (!hasSummary(r) || !needQ2(s.cat)) return;
       s.sum = (s.sum === sum) ? '' : sum;
     }
     persist(); paintChoices(); updateProgress();
@@ -502,8 +515,11 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     if (E.quiz.hidden) return;
     if (document.activeElement === E.note) return;
     var k = ev.key;
-    if (k >= '1' && k <= '6'){ ev.preventDefault(); choose(Q1[Number(k) - 1].v, null); }
-    else if (k >= '7' && k <= '9'){ ev.preventDefault(); choose(null, Q2[Number(k) - 7].v); }
+    if (k >= '1' && k <= '9'){ ev.preventDefault(); choose(Q1[Number(k) - 1].v, null); return; }
+    var kk = k.toLowerCase();
+    if (kk === 'a'){ ev.preventDefault(); choose(null, Q2[0].v); }
+    else if (kk === 's'){ ev.preventDefault(); choose(null, Q2[1].v); }
+    else if (kk === 'd'){ ev.preventDefault(); choose(null, Q2[2].v); }
     else if (k === 'ArrowRight'){ ev.preventDefault(); next(); }
     else if (k === 'ArrowLeft'){ ev.preventDefault(); prev(); }
   });
@@ -515,10 +531,13 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
   $('auto-next').addEventListener('change', function(){ autoNext = this.checked; });
 
   // ---------- 口径映射（页面显示具体类别，导出仍是交付书的两列二元口径） ----------
+  var GOOD_CATS = {事实数据:1, 结论评估:1, 决定约定:1, 偏好规矩:1, 计划待办:1};
+  var BAD_CATS = {寒暄:1, 确认答应:1, 一次性操作:1};
   function shouldBinary(cat){
     if (!cat) return '待填';
-    if (cat === '拿不准') return '说不准';
-    return needQ2(cat) ? '该抓' : '不该抓';
+    if (GOOD_CATS[cat]) return '该抓';
+    if (BAD_CATS[cat]) return '不该抓';
+    return '说不准';                       // 提问求解释 = 答案有没有信息看情况，不计分母
   }
   function gotBinary(sum){
     if (!sum) return '';
@@ -526,6 +545,12 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     if (sum === '缺关键') return '部分';
     if (sum === '对不上') return '没抓到';
     return '';
+  }
+  // 系统没抓（无摘要）的记录：选了「该抓」类 = 没抓到（不用再问第二问）
+  function gotOf(r, s){
+    if (!hasSummary(r)) return GOOD_CATS[s.cat] ? '没抓到' : '';
+    if (!needQ2(s.cat)) return '';
+    return gotBinary(s.sum) || '待填';
   }
   function catLabel(v){ for (var i = 0; i < Q1.length; i++){ if (Q1[i].v === v) return Q1[i].label; } return ''; }
   function sumLabel(v){ for (var i = 0; i < Q2.length; i++){ if (Q2[i].v === v) return Q2[i].label; } return ''; }
@@ -544,7 +569,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
         "用户原文(全文)": r.user, "助手原文(全文)": r.assistant, "抓到摘要": r.summary,
         "人工-内容类别": catLabel(s.cat), "人工-摘要质量": sumLabel(s.sum),
         "人工-该不该抓": shouldBinary(s.cat),
-        "人工-抓到没": (needQ2(s.cat) ? (gotBinary(s.sum) || '待填') : ''),
+        "人工-抓到没": gotOf(r, s),
         "人工-备注": s.note || ''
       };
     });
@@ -556,7 +581,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     var lines = [HEADERS.concat(EXTRA).map(csvCell).join(',')];
     rows.forEach(function(r){
       var s = state[r.seq] || {};
-      var got = needQ2(s.cat) ? (gotBinary(s.sum) || '待填') : '';
+      var got = gotOf(r, s);
       lines.push([
         r.seq, r.date, r.time,
         r.userCsv || r.user, r.asstCsv || r.assistant, r.hit, r.summaryCsv || r.summary,
@@ -619,7 +644,7 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
   function runSelftest(){
     autoNext = false;
     var errs = [];
-    var cats = ['寒暄确认','纯指令','事实数据','决定约定','偏好要求','拿不准'];
+    var cats = ['寒暄','确认答应','一次性操作','提问求解释','事实数据','结论评估','决定约定','偏好规矩','计划待办'];
     var sums = ['对得上','缺关键','对不上'];
     rows.forEach(function(r, i){
       var c = cats[i % cats.length];
@@ -634,13 +659,12 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
     if (countAnswered() !== rows.length) errs.push('answered=' + countAnswered());
     var json = buildJson();
     if (json.rows.length !== rows.length) errs.push('json-rows=' + json.rows.length);
-    // 映射抽检：寒暄/纯指令 → 不该抓且抓到没为空；事实 → 该抓；拿不准 → 说不准
+    // 映射抽检：三类不该抓 → 不该抓且抓到没为空；五类该抓 → 该抓且有结果；提问 → 说不准
     for (var i = 0; i < rows.length; i++){
       var s = st(rows[i].seq), jr = json.rows[i];
-      if ((s.cat === '寒暄确认' || s.cat === '纯指令') &&
-          (jr['人工-该不该抓'] !== '不该抓' || jr['人工-抓到没'] !== '')) errs.push('map-bad@' + rows[i].seq);
-      if (NEED_Q2[s.cat] && jr['人工-该不该抓'] !== '该抓') errs.push('map-good@' + rows[i].seq);
-      if (s.cat === '拿不准' && jr['人工-该不该抓'] !== '说不准') errs.push('map-unsure@' + rows[i].seq);
+      if (BAD_CATS[s.cat] && (jr['人工-该不该抓'] !== '不该抓' || jr['人工-抓到没'] !== '')) errs.push('map-bad@' + rows[i].seq);
+      if (GOOD_CATS[s.cat] && (jr['人工-该不该抓'] !== '该抓' || !jr['人工-抓到没'])) errs.push('map-good@' + rows[i].seq);
+      if (s.cat === '提问求解释' && jr['人工-该不该抓'] !== '说不准') errs.push('map-unsure@' + rows[i].seq);
     }
     var csv = buildCsv().split('\r\n');
     if ((csv[0] || '').replace('\ufeff', '') !== HEADERS.concat(EXTRA).join(',')) errs.push('csv-header');
@@ -683,34 +707,43 @@ main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
 """
 
 
-def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
-    """生成网页标注页（全文内嵌、逐题流程、具体类别；双击/静态服务都能开）。"""
-    _, warm, picked = _sample(days, n, seed)
-    rows = []
-    for i, r in enumerate(picked, 1):
-        hit = warm.get(r["_ref"])
-        t = str(r.get("time") or "")
-        rows.append({
-            "seq": i,
-            "date": r["_date"],
-            "time": t[11:16] if len(t) > 15 else "",
-            "hit": "是" if hit else "否",
-            # ★ 全文，不截断（2026-12-04 用户反馈：助手原文被截到 500 字，后半段看不到）
-            "user": (r.get("user") or "").replace("\r", " ").strip(),
-            "assistant": (r.get("assistant") or "").replace("\r", " ").strip(),
-            "summary": ((hit or {}).get("summary") or "").strip(),
-            "userCsv": _clip(r.get("user"), 160),
-            "asstCsv": _clip(r.get("assistant"), 160),
-            "summaryCsv": _clip((hit or {}).get("summary"), 120),
-        })
-    data = {"table": f"W1-标注表-{len(rows)}条.csv", "seed": seed, "days": days, "rows": rows}
+def _row_of(r: dict, seq: int, hit: dict | None) -> dict:
+    """一条冷库记录 → 页面/CSV 通用行（全文 + 截断列 + 是否已抓）。"""
+    t = str(r.get("time") or "")
+    return {
+        "seq": seq,
+        "date": r["_date"],
+        "time": t[11:16] if len(t) > 15 else "",
+        "hit": "是" if hit else "否",
+        # ★ 全文，不截断（2026-12-04 用户反馈：助手原文被截到 500 字，后半段看不到）
+        "user": (r.get("user") or "").replace("\r", " ").strip(),
+        "assistant": (r.get("assistant") or "").replace("\r", " ").strip(),
+        "summary": ((hit or {}).get("summary") or "").strip(),
+        "userCsv": _clip(r.get("user"), 160),
+        "asstCsv": _clip(r.get("assistant"), 160),
+        "summaryCsv": _clip((hit or {}).get("summary"), 120),
+    }
+
+
+def _write_html(rows: list[dict], out_dir: str, filename: str, table: str,
+                seed: int, days: int) -> str:
+    data = {"table": table, "seed": seed, "days": days, "rows": rows}
     html = (_HTML_TEMPLATE
             .replace("__COUNT__", str(len(rows)))
             .replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/")))
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, "W1-标注.html")
+    path = os.path.join(out_dir, filename)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
+    return path
+
+
+def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
+    """生成网页标注页（全文内嵌、逐题流程、具体类别；双击/静态服务都能开）。"""
+    _, warm, picked = _sample(days, n, seed)
+    rows = [_row_of(r, i, warm.get(r["_ref"])) for i, r in enumerate(picked, 1)]
+    path = _write_html(rows, out_dir, "W1-标注.html",
+                       f"W1-标注表-{len(rows)}条.csv", seed, days)
     covered = sum(1 for r in rows if r["hit"] == "是")
     max_u = max((len(r["user"]) for r in rows), default=0)
     max_a = max((len(r["assistant"]) for r in rows), default=0)
@@ -720,6 +753,25 @@ def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
     print("     a) 在 scratch\\W1 起静态服务后访问 http://127.0.0.1:8799/W1-标注.html → 可直接「保存到文件夹」")
     print("     b) 直接双击 HTML（file://）→ 保存按钮退回下载文件模式")
     print("   自测：加 ?selftest=1 会跑一遍 50 条状态/映射/导出链路（<body data-selftest=...>）")
+    return path
+
+
+def build_miss_html(days: int, n: int, seed: int, out_dir: str) -> str:
+    """生成「漏抓补测」标注页：只抽**没有温层条目**的冷库记录（直接测漏抓）。"""
+    _, warm, _ = _sample(days, n, seed)
+    all_cold = _load_cold(days)
+    missing = [r for r in all_cold if r["_ref"] not in warm]
+    if not missing:
+        raise SystemExit("❌ 窗口内没有「无温层条目」的记录，无法做漏抓补测")
+    picked = random.Random(seed).sample(missing, min(n, len(missing)))
+    picked.sort(key=lambda r: (r["_date"], r.get("time") or ""))
+    rows = [_row_of(r, i, None) for i, r in enumerate(picked, 1)]
+    path = _write_html(rows, out_dir, "W1-漏抓补测.html",
+                       f"W1-漏抓补测-{len(rows)}条.csv", seed, days)
+    print(f"✅ 漏抓补测页已生成：{path}")
+    print(f"   窗口 {days} 天：冷库 {len(all_cold)} 条，其中无温层条目 {len(missing)} 条（{len(missing)/len(all_cold):.1%}）")
+    print(f"   随机抽 {len(rows)} 条做人工判「该不该抓」（这些全都没抓到，选了该抓类就是漏抓）")
+    print("   打开：http://127.0.0.1:8799/W1-%E6%BC%8F%E6%8A%93%E8%A1%A5%E6%B5%8B.html")
     return path
 
 
@@ -833,10 +885,14 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20261204, help="随机种子（默认 20261204，可复现）")
     ap.add_argument("--out", default=os.path.abspath(DEFAULT_OUT), help="输出目录")
     ap.add_argument("--html", action="store_true", help="生成网页标注页（推荐）")
+    ap.add_argument("--miss", action="store_true", help="生成漏抓补测页（只抽没有温层条目的记录）")
     ap.add_argument("--score", metavar="CSV|JSON|DIR", help="复算（支持已填 CSV / answers.json / 保存的文件夹）")
     args = ap.parse_args()
     if args.score:
         return score(args.score)
+    if args.miss:
+        build_miss_html(args.days, args.n, args.seed, os.path.abspath(args.out))
+        return 0
     if args.html:
         build_html(args.days, args.n, args.seed, os.path.abspath(args.out))
         return 0
