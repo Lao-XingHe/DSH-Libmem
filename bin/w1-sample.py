@@ -9,31 +9,34 @@ W1 的定义（交付书 §1.3 验收 #1）：
     从真实会话抽 50 条人工标注「该抓的抓到了没」。
     W1 = 标为「该抓」的样本里，实际抓到的比例。
 
-**两种标法**
-============
-1. 网页点选（推荐）：`python bin/w1-sample.py --html`
-   生成 `scratch/W1/W1-标注.html` —— **逐题流程**：先看判据 → 开始 → 一题一题选
-   （选完自动跳下一条，←/→ 可回头改，1~6 键也能选）→ 保存到文件夹。
-   保存时浏览器让你选一个目录，页面自动建 `W1-标注-<时间>/` 子文件夹，
-   写入 `answers.json` + 已填 CSV + 一段说明。
-   （写目录需要 `showDirectoryPicker`：用 `http://127.0.0.1` 起静态服务打开即可；
-     直接双击 file:// 打开会退回"下载两个文件"模式。）
+**网页标注（推荐）**
+====================
+    python bin/w1-sample.py --html
+生成 `scratch/W1/W1-标注.html`，逐题流程：
+  ① 先看判据 → 开始 → 一题一条（用户原文 + 助手全文 + 系统摘要）
+  ② 第一问选「这条对话里有什么」：6 个具体类别（寒暄/纯指令/事实/决定/偏好/拿不准）
+  ③ 只有「事实 / 决定 / 偏好」这三类才需要第二问「摘要对得上吗」（对得上/缺关键/对不上）
+  ④ 选完自动跳下一题，←/→ 回头改，1~6 / 7~9 键盘也能选
+  ⑤ 「保存到文件夹」→ 浏览器建 `W1-标注-<时间>/`，写 answers.json + 已填 CSV + 说明
+文本**全文展示、全文导出**（不截断）；CSV 里额外带 `用户原文(全文)` / `助手原文(全文)`。
 
-2. CSV（备用，给 Excel 用）：`python bin/w1-sample.py`
-   填完执行 `python bin/w1-sample.py --score <CSV / answers.json / 那个文件夹>`
+写目录需要 `showDirectoryPicker`：用 `http://127.0.0.1` 起静态服务打开即可；
+直接双击 file:// 打开会退回"下载两个文件"模式。
 
-**标注口径**（网页里也有）
-==========================
-`该不该抓`：该抓 = 含下次还会用到的信息（事实/偏好/决定/状态/结论）；
-            不该抓 = 寒暄、确认、纯指令、无可复用信息；说不准 = 不猜，不计入分母。
-`抓到没`  ：抓到 = 有对应温层条目且摘要能认出哪件事；部分 = 抓了但缺关键信息/走样；
-            没抓到 = 没抓或抓错。
+**CSV 备用**：`python bin/w1-sample.py` 出表；填完用
+    python bin/w1-sample.py --score <CSV / answers.json / 那个文件夹>
+
+**标注口径（网页里也印了）**
+============================
+类别 → 该不该抓：寒暄/确认、纯指令/操作 = 不该抓；事实/数据/结论、决定/约定/计划、
+偏好/习惯/要求 = 该抓；拿不准/其他 = 说不准（不计入分母）。
+摘要 → 抓到了没：对得上 = 抓到；缺关键信息 = 部分；对不上/没抓 = 没抓到。
 W1 = (抓到 + 0.5×部分) / 该抓条数；样本 <20 一律报 Wilson 区间（避坑指南 五#6）。
 
 **页面自测**：`--html` 生成后可用无头浏览器验：
-    W1-标注.html                       → 应看到「开始标注」按钮
-    W1-标注.html?screen=quiz           → 应看到第 1 题与两组选项
-    W1-标注.html?selftest=1            → <body data-selftest="PASS ...">（50 条状态/导出全链路）
+    W1-标注.html                 → 应看到「开始标注」按钮
+    W1-标注.html?screen=quiz     → 应看到第 1 题、6 个类别、摘要、助手全文
+    W1-标注.html?selftest=1      → <body data-selftest="PASS ...">（50 条状态/映射/导出全链路）
 """
 from __future__ import annotations
 
@@ -56,6 +59,8 @@ HEADERS = [
     "系统是否抓", "抓到摘要(前120字)",
     "人工-该不该抓", "人工-抓到没", "人工-备注",
 ]
+# 网页导出的 CSV 在基础列后追加：原始类别 + 摘要质量 + 全文（不丢信息）
+EXTRA_HEADERS = ["人工-内容类别", "人工-摘要质量", "用户原文(全文)", "助手原文(全文)"]
 
 
 def _load_cold(days: int) -> list[dict]:
@@ -163,7 +168,7 @@ def build_table(days: int, n: int, seed: int, out_dir: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 网页标注页（2026-12-04，逐题流程）
+# 网页标注页（2026-12-04，逐题流程 + 具体类别）
 # ---------------------------------------------------------------------------
 
 _HTML_TEMPLATE = r"""<!doctype html>
@@ -183,8 +188,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--txt);
-  font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  padding-bottom:40px}
+  font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 header.top{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line);
   padding:10px 22px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .brand{font-weight:700;font-size:15px;white-space:nowrap}
@@ -196,51 +200,62 @@ header.top{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1
 button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--card2);color:var(--txt);
   border-radius:9px;padding:6px 14px}
 button:hover{border-color:#4b5566}
-button:disabled{opacity:.38;cursor:default}
+button:disabled{opacity:.4;cursor:default}
 button.primary{background:var(--ok);border-color:var(--ok);color:#fff;font-weight:600}
 button.primary:hover{filter:brightness(1.08)}
 button.ghost{background:transparent}
 button.big{font-size:16px;padding:11px 30px;border-radius:11px}
 kbd{background:rgba(127,127,127,.16);border:1px solid var(--line);border-radius:4px;
   padding:0 5px;font-size:10.5px;margin-left:5px;color:var(--dim);font-family:inherit}
-main{max-width:900px;margin:22px auto 0;padding:0 22px}
+main{max-width:1240px;margin:22px auto 60px;padding:0 22px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px}
 .panel h1{font-size:19px;margin:0 0 6px}
 .muted{color:var(--dim);font-size:13px}
-.rules{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:16px 0 18px}
-@media (max-width:720px){ .rules{grid-template-columns:1fr} }
-.rules h3{font-size:14px;margin:0 0 7px}
+.rules{display:grid;grid-template-columns:1.25fr 1fr;gap:18px;margin:16px 0 18px}
+@media (max-width:820px){ .rules{grid-template-columns:1fr} }
+.rules h3{font-size:14px;margin:0 0 8px}
 .rules p{margin:5px 0;font-size:13.5px;color:var(--dim)}
 .rules b.g{color:var(--ok)} .rules b.y{color:var(--warn)} .rules b.r{color:var(--bad)}
-#intro button.big{margin-top:6px}
+#intro button.big{margin-top:8px}
 .resume{margin-top:12px}
 .quizhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
 .idx{font-weight:700;font-size:15px;font-variant-numeric:tabular-nums}
 .badge{padding:1px 9px;border-radius:999px;border:1px solid var(--line);font-size:11.5px}
 .badge.hit{color:var(--ok);border-color:rgba(63,185,80,.45)}
 .badge.miss{color:var(--dim)}
-.card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--line);
-  border-radius:13px;padding:14px 17px}
-.seg{margin-top:10px;background:var(--card2);border-radius:9px;padding:9px 12px}
-.seg:first-child{margin-top:0}
-.seg .lab{font-size:11.5px;color:var(--dim);margin-bottom:3px}
-.seg .txt{white-space:pre-wrap;word-break:break-word;max-height:14em;overflow:auto}
+.qwrap{display:grid;grid-template-columns:minmax(0,1fr) 430px;gap:18px;align-items:start}
+@media (max-width:1080px){ .qwrap{grid-template-columns:1fr} }
+.convo{display:flex;flex-direction:column;gap:12px;min-width:0}
+.judge{position:sticky;top:64px;display:flex;flex-direction:column;gap:12px}
+@media (max-width:1080px){ .judge{position:static} }
+.seg{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 15px}
+.seg .lab{font-size:11.5px;color:var(--dim);margin-bottom:5px;display:flex;align-items:center;gap:8px}
+.seg .txt{white-space:pre-wrap;word-break:break-word}
 .seg .txt.empty{color:var(--dim);font-style:italic}
-.seg.sum{background:transparent;border:1px dashed var(--line)}
-.choice{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:14px}
-.choice .q{color:var(--dim);font-size:13px;min-width:110px}
-.choice button{padding:6px 18px;border-radius:999px;font-size:14px}
-[data-group="should"] button.on[data-v="该抓"],[data-group="got"] button.on[data-v="抓到"]{
-  background:var(--ok);border-color:var(--ok);color:#fff;font-weight:600}
-[data-group="should"] button.on[data-v="不该抓"],[data-group="got"] button.on[data-v="没抓到"]{
-  background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}
-[data-group="should"] button.on[data-v="说不准"],[data-group="got"] button.on[data-v="部分"]{
-  background:var(--warn);border-color:var(--warn);color:#fff;font-weight:600}
-.note{width:100%;margin-top:12px;background:var(--bg);border:1px solid var(--line);border-radius:9px;
+.seg.sum{background:var(--card2);border-style:dashed}
+.qblock{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.qh{font-size:13.5px;font-weight:600;margin-bottom:9px}
+.qh .hint{font-weight:400;color:var(--dim);font-size:11.5px;margin-left:8px}
+.cats{display:flex;flex-direction:column;gap:6px}
+.cats button{display:block;width:100%;text-align:left;padding:7px 11px;border-radius:9px}
+.cats button b{display:block;font-size:13.5px}
+.cats button span{display:block;font-size:11.5px;color:var(--dim);margin-top:1px}
+.cats button.on{border-color:var(--blue);font-weight:600}
+.cats button.on b{color:var(--blue)}
+.cats button.on.good{background:rgba(63,185,80,.14);border-color:var(--ok)}
+.cats button.on.good b{color:var(--ok)}
+.cats button.on.bad{background:rgba(248,81,73,.13);border-color:var(--bad)}
+.cats button.on.bad b{color:var(--bad)}
+.cats button.on.unsure{background:rgba(210,153,34,.14);border-color:var(--warn)}
+.cats button.on.unsure b{color:var(--warn)}
+#q2block.dim{opacity:.55}
+#q2block.dim .cats button{pointer-events:none}
+.note{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:9px;
   color:var(--txt);padding:8px 12px;font:inherit}
 .note:focus{outline:1px solid var(--blue)}
-.nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:16px 0 30px}
-.nav .auto{margin-left:auto;color:var(--dim);font-size:12.5px;display:flex;align-items:center;gap:6px}
+.nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.nav .auto{color:var(--dim);font-size:12px;display:flex;align-items:center;gap:5px}
+.nav #btn-next{margin-left:auto}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:26px;z-index:40;max-width:min(760px,92vw);
   background:var(--card);border:1px solid var(--blue);border-radius:12px;padding:12px 16px;display:none;
   box-shadow:0 10px 30px rgba(0,0,0,.35);white-space:pre-wrap;font-size:13.5px}
@@ -257,22 +272,26 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
 
 <main>
   <section id="intro" class="panel">
-    <h1>开始之前：先看这 6 行判据</h1>
+    <h1>开始之前：先看这两问怎么点</h1>
     <div class="rules">
       <div>
-        <h3>这条该不该记？</h3>
-        <p><b class="g">该抓</b>：含下次还会用到的信息 —— 事实 / 偏好 / 决定 / 结论 / 状态 / 约定。</p>
-        <p><b class="r">不该抓</b>：寒暄（好的、继续）、确认、纯操作指令、没有可复用信息。</p>
-        <p><b class="y">说不准</b>：拿不准就点它，<b>不计入分母</b>，不猜。</p>
+        <h3>① 这条对话里有什么？（点一个）</h3>
+        <p><b class="r">寒暄 / 确认</b>：嗯、好的、收到、继续 —— 没有新信息</p>
+        <p><b class="r">纯指令 / 操作</b>：打开 XX、跑一下、改个参数 —— 没有新信息</p>
+        <p><b class="g">事实 / 数据 / 结论</b>：谁说了什么、数字、结果、结论</p>
+        <p><b class="g">决定 / 约定 / 计划</b>：定了做 X、以后按 Y 来</p>
+        <p><b class="g">偏好 / 习惯 / 要求</b>：用户喜欢 / 要求怎么做事</p>
+        <p><b class="y">拿不准 / 其他</b>：判不清就点它，不计入分母，不猜</p>
       </div>
       <div>
-        <h3>系统抓到了没？（只对「该抓 / 说不准」）</h3>
-        <p><b class="g">抓到</b>：系统抓了，且摘要能认出说的是哪件事。</p>
-        <p><b class="y">部分</b>：抓了但摘要缺关键信息 / 走样 / 只有半句。</p>
-        <p><b class="r">没抓到</b>：系统没抓，或抓了但完全不是这件事。</p>
+        <h3>② 系统抓到的摘要，和这条对得上吗？</h3>
+        <p class="muted">只有选「事实 / 决定 / 偏好」这三类才需要点这一问。</p>
+        <p><b class="g">对得上</b>：摘要能看出是哪件事，关键信息都在</p>
+        <p><b class="y">缺关键信息</b>：抓到了这件事，但写偏 / 漏了重点</p>
+        <p><b class="r">对不上 / 没抓到</b>：摘要换了件事，或系统没抓（没摘要）</p>
       </div>
     </div>
-    <p class="muted">一次一条，共 __COUNT__ 条。每条点两下（选完自动跳下一条）；←/→ 可回头改，1~6 键也能选。</p>
+    <p class="muted">一次一条，共 __COUNT__ 条；文本全部展开、不截断。选完自动跳下一条，←/→ 可回头改，1~9 键也能选。</p>
     <button id="btn-start" class="primary big">开始标注</button>
     <p id="resume" class="muted resume" hidden></p>
   </section>
@@ -283,29 +302,29 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
       <span id="qdate" class="muted"></span>
       <span id="qhit" class="badge"></span>
     </div>
-    <article class="card">
-      <div class="seg"><div class="lab">用户说</div><div class="txt" id="t-user"></div></div>
-      <div class="seg"><div class="lab">助手回</div><div class="txt" id="t-asst"></div></div>
-      <div class="seg sum"><div class="lab">系统抓到的摘要（判断「抓到了没」就看它）</div><div class="txt" id="t-sum"></div></div>
-      <div class="choice" data-group="should">
-        <span class="q">这条该不该记？</span>
-        <button data-v="该抓">该抓<kbd>1</kbd></button>
-        <button data-v="不该抓">不该抓<kbd>2</kbd></button>
-        <button data-v="说不准">说不准<kbd>3</kbd></button>
+    <div class="qwrap">
+      <div class="convo">
+        <div class="seg"><div class="lab">用户说</div><div class="txt" id="t-user"></div></div>
+        <div class="seg"><div class="lab">助手回（全文，不截断）</div><div class="txt" id="t-asst"></div></div>
       </div>
-      <div class="choice" data-group="got">
-        <span class="q" id="got-q">抓到了没？</span>
-        <button data-v="抓到">抓到<kbd>4</kbd></button>
-        <button data-v="部分">部分<kbd>5</kbd></button>
-        <button data-v="没抓到">没抓到<kbd>6</kbd></button>
-      </div>
-      <input id="note" class="note" placeholder="备注（可选）：哪里走样、或你觉得判不准的地方">
-    </article>
-    <div class="nav">
-      <button id="btn-prev">← 上一题</button>
-      <button id="btn-skip" class="ghost">跳过这题</button>
-      <label class="auto"><input type="checkbox" id="auto-next" checked> 选完自动下一题</label>
-      <button id="btn-next" class="primary">下一题 →</button>
+      <aside class="judge">
+        <div class="seg sum"><div class="lab">系统抓到的摘要</div><div class="txt" id="t-sum"></div></div>
+        <div class="qblock">
+          <div class="qh">① 这条对话里有什么？<span class="hint">点一个</span></div>
+          <div class="cats" id="cats1"></div>
+        </div>
+        <div class="qblock" id="q2block">
+          <div class="qh">② 摘要和这条对得上吗？<span class="hint" id="q2hint"></span></div>
+          <div class="cats" id="cats2"></div>
+        </div>
+        <input id="note" class="note" placeholder="备注（可选）：判不准、或摘要哪里不对">
+        <div class="nav">
+          <button id="btn-prev">← 上一题</button>
+          <button id="btn-skip" class="ghost">跳过</button>
+          <label class="auto"><input type="checkbox" id="auto-next" checked> 自动下一题</label>
+          <button id="btn-next" class="primary">下一题 →</button>
+        </div>
+      </aside>
     </div>
   </section>
 
@@ -327,7 +346,26 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   "use strict";
   var DATA = JSON.parse(document.getElementById('data').textContent);
   var HEADERS = ["序号","日期","时间","用户原文(前160字)","助手原文(前160字)","系统是否抓","抓到摘要(前120字)","人工-该不该抓","人工-抓到没","人工-备注"];
-  var LS_KEY = 'libmem-w1-annot-v2';
+  var EXTRA = ["人工-内容类别","人工-摘要质量","用户原文(全文)","助手原文(全文)"];
+  var LS_KEY = 'libmem-w1-annot-v3';
+
+  // ① 内容类别（值 → 显示 + 判据颜色 + 是否需要第二问 + 映射到 W1 的二元口径）
+  var Q1 = [
+    {v:'寒暄确认',  label:'寒暄 / 确认',        hint:'「嗯」「好的」「收到」「继续」—— 没有新信息', tone:'bad'},
+    {v:'纯指令',    label:'纯指令 / 操作',      hint:'打开 XX、跑一下、改个参数 —— 没有新信息',    tone:'bad'},
+    {v:'事实数据',  label:'事实 / 数据 / 结论', hint:'谁说了什么、数字、结果、结论',              tone:'good'},
+    {v:'决定约定',  label:'决定 / 约定 / 计划', hint:'定了做 X、以后按 Y 来',                     tone:'good'},
+    {v:'偏好要求',  label:'偏好 / 习惯 / 要求', hint:'用户喜欢 / 要求怎么做事',                    tone:'good'},
+    {v:'拿不准',    label:'拿不准 / 其他',      hint:'判不清就点它，不计入分母，不猜',            tone:'unsure'}
+  ];
+  // ② 摘要质量（只对 good 三类问）
+  var Q2 = [
+    {v:'对得上', label:'对得上',            hint:'摘要能看出是哪件事，关键信息都在', tone:'good'},
+    {v:'缺关键', label:'缺关键信息',        hint:'抓到了这件事，但写偏 / 漏了重点',  tone:'warn'},
+    {v:'对不上', label:'对不上 / 没抓到',   hint:'摘要换了件事，或系统没抓（没摘要）', tone:'bad'}
+  ];
+  var NEED_Q2 = {事实数据:1, 决定约定:1, 偏好要求:1};
+
   var rows = DATA.rows || [];
   var state = {};
   try { state = JSON.parse(localStorage.getItem(LS_KEY) || '{}') || {}; } catch(e){ state = {}; }
@@ -335,12 +373,18 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   var $ = function(id){ return document.getElementById(id); };
   var E = {
     fill:$('fill'), pcount:$('pcount'), idx:$('idx'), qdate:$('qdate'), qhit:$('qhit'),
-    tUser:$('t-user'), tAsst:$('t-asst'), tSum:$('t-sum'), note:$('note'), gotQ:$('got-q'),
+    tUser:$('t-user'), tAsst:$('t-asst'), tSum:$('t-sum'), note:$('note'),
+    cats1:$('cats1'), cats2:$('cats2'), q2block:$('q2block'), q2hint:$('q2hint'),
     intro:$('intro'), quiz:$('quiz'), done:$('done')
   };
 
-  function st(seq){ if(!state[seq]) state[seq] = {should:'', got:'', note:''}; return state[seq]; }
-  function answered(r){ var s = state[r.seq]; return !!(s && s.should && (s.should === '不该抓' || s.got)); }
+  function st(seq){ if(!state[seq]) state[seq] = {cat:'', sum:'', note:''}; return state[seq]; }
+  function needQ2(cat){ return !!NEED_Q2[cat]; }
+  function answered(r){
+    var s = state[r.seq];
+    if (!s || !s.cat) return false;
+    return needQ2(s.cat) ? !!s.sum : true;
+  }
   function countAnswered(){ var n = 0; rows.forEach(function(r){ if (answered(r)) n++; }); return n; }
   function persist(){ try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch(e){} }
   function show(name){
@@ -352,18 +396,35 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
     clearTimeout(toast._t); toast._t = setTimeout(function(){ t.className = 'toast'; }, isErr ? 12000 : 9000);
   }
 
-  // ---------- 渲染当前题 ----------
+  // ---------- 选项按钮（一次建好，之后只改 class） ----------
+  function mountCats(){
+    Q1.forEach(function(o, i){
+      var b = document.createElement('button');
+      b.type = 'button'; b.dataset.q1 = o.v; b.dataset.tone = o.tone;
+      b.innerHTML = '<b>' + o.label + ' <kbd>' + (i+1) + '</kbd></b><span>' + o.hint + '</span>';
+      E.cats1.appendChild(b);
+    });
+    Q2.forEach(function(o, i){
+      var b = document.createElement('button');
+      b.type = 'button'; b.dataset.q2 = o.v; b.dataset.tone = o.tone;
+      b.innerHTML = '<b>' + o.label + ' <kbd>' + (i+7) + '</kbd></b><span>' + o.hint + '</span>';
+      E.cats2.appendChild(b);
+    });
+  }
   function paintChoices(){
     var r = rows[idx], s = st(r.seq);
-    document.querySelectorAll('[data-group="should"] button').forEach(function(b){
-      b.classList.toggle('on', b.dataset.v === s.should);
+    E.cats1.querySelectorAll('button').forEach(function(b){
+      b.classList.toggle('on', b.dataset.q1 === s.cat);
+      b.classList.toggle(b.dataset.tone, b.dataset.q1 === s.cat);
     });
-    var noNeed = s.should === '不该抓';
-    document.querySelectorAll('[data-group="got"] button').forEach(function(b){
-      b.disabled = noNeed;
-      b.classList.toggle('on', !noNeed && b.dataset.v === s.got);
+    var noQ2 = !needQ2(s.cat);
+    E.q2block.classList.toggle('dim', noQ2);
+    E.q2hint.textContent = noQ2 ? '（这一问不用点）' : '';
+    E.cats2.querySelectorAll('button').forEach(function(b){
+      b.disabled = noQ2;
+      b.classList.toggle('on', !noQ2 && b.dataset.q2 === s.sum);
+      b.classList.toggle(b.dataset.tone, !noQ2 && b.dataset.q2 === s.sum);
     });
-    E.gotQ.textContent = noNeed ? '（不该记，这题不用判）' : '抓到了没？';
   }
   function updateProgress(){
     var n = countAnswered();
@@ -404,27 +465,27 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   function prev(){ if (idx > 0){ idx--; render(); } else toast('已经是第一条了。'); }
   function skip(){ if (idx < rows.length - 1){ idx++; render(); } else toast('已经是最后一条。'); }
   function finish(){
-    var n = countAnswered(), s = {该抓:0, 不该抓:0, 说不准:0}, g = {抓到:0, 部分:0, 没抓到:0};
+    var n = countAnswered(), a = {该抓:0, 不该抓:0, 说不准:0}, g = {抓到:0, 部分:0, 没抓到:0};
     rows.forEach(function(r){
       var x = state[r.seq] || {};
-      if (s[x.should] !== undefined) s[x.should]++;
-      if (g[x.got] !== undefined) g[x.got]++;
+      var sb = shouldBinary(x.cat); if (a[sb] !== undefined) a[sb]++;
+      var gb = gotBinary(x.sum); if (g[gb] !== undefined) g[gb]++;
     });
     $('done-title').textContent = n === rows.length ? '全部标完了 🎉' : '已标 ' + n + ' / ' + rows.length;
-    $('done-summary').textContent = '该抓 ' + s.该抓 + ' · 不该抓 ' + s.不该抓 + ' · 说不准 ' + s.说不准 +
+    $('done-summary').textContent = '该抓 ' + a.该抓 + ' · 不该抓 ' + a.不该抓 + ' · 说不准 ' + a.说不准 +
       ' ｜ 抓到 ' + g.抓到 + ' · 部分 ' + g.部分 + ' · 没抓到 ' + g.没抓到;
     updateProgress(); show('done');
   }
 
   // ---------- 选择 ----------
-  function choose(group, v){
+  function choose(cat, sum){
     var r = rows[idx], s = st(r.seq), was = answered(r), now;
-    if (group === 'should'){
-      s.should = (s.should === v) ? '' : v;
-      if (s.should === '不该抓') s.got = '';
-    } else {
-      if (s.should === '不该抓') return;
-      s.got = (s.got === v) ? '' : v;
+    if (cat !== undefined && cat !== null && cat !== ''){
+      s.cat = (s.cat === cat) ? '' : cat;
+      if (!needQ2(s.cat)) s.sum = '';
+    } else if (sum !== undefined && sum !== null && sum !== ''){
+      if (!needQ2(s.cat)) return;
+      s.sum = (s.sum === sum) ? '' : sum;
     }
     persist(); paintChoices(); updateProgress();
     now = answered(r);
@@ -432,20 +493,19 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   }
 
   document.addEventListener('click', function(ev){
-    var b = ev.target.closest('button[data-v]');
+    var b = ev.target.closest('button[data-q1],button[data-q2]');
     if (!b) return;
-    var box = b.closest('.choice');
-    if (!box) return;
-    choose(box.dataset.group, b.dataset.v);
+    if (b.dataset.q1) choose(b.dataset.q1, null);
+    else choose(null, b.dataset.q2);
   });
   document.addEventListener('keydown', function(ev){
     if (E.quiz.hidden) return;
     if (document.activeElement === E.note) return;
-    var map = {'1':['should','该抓'],'2':['should','不该抓'],'3':['should','说不准'],
-               '4':['got','抓到'],'5':['got','部分'],'6':['got','没抓到']};
-    if (map[ev.key]){ ev.preventDefault(); choose(map[ev.key][0], map[ev.key][1]); }
-    else if (ev.key === 'ArrowRight'){ ev.preventDefault(); next(); }
-    else if (ev.key === 'ArrowLeft'){ ev.preventDefault(); prev(); }
+    var k = ev.key;
+    if (k >= '1' && k <= '6'){ ev.preventDefault(); choose(Q1[Number(k) - 1].v, null); }
+    else if (k >= '7' && k <= '9'){ ev.preventDefault(); choose(null, Q2[Number(k) - 7].v); }
+    else if (k === 'ArrowRight'){ ev.preventDefault(); next(); }
+    else if (k === 'ArrowLeft'){ ev.preventDefault(); prev(); }
   });
   E.note.addEventListener('input', function(){ st(rows[idx].seq).note = E.note.value; persist(); });
   $('btn-start').addEventListener('click', start);
@@ -453,6 +513,22 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   $('btn-prev').addEventListener('click', prev);
   $('btn-skip').addEventListener('click', skip);
   $('auto-next').addEventListener('change', function(){ autoNext = this.checked; });
+
+  // ---------- 口径映射（页面显示具体类别，导出仍是交付书的两列二元口径） ----------
+  function shouldBinary(cat){
+    if (!cat) return '待填';
+    if (cat === '拿不准') return '说不准';
+    return needQ2(cat) ? '该抓' : '不该抓';
+  }
+  function gotBinary(sum){
+    if (!sum) return '';
+    if (sum === '对得上') return '抓到';
+    if (sum === '缺关键') return '部分';
+    if (sum === '对不上') return '没抓到';
+    return '';
+  }
+  function catLabel(v){ for (var i = 0; i < Q1.length; i++){ if (Q1[i].v === v) return Q1[i].label; } return ''; }
+  function sumLabel(v){ for (var i = 0; i < Q2.length; i++){ if (Q2[i].v === v) return Q2[i].label; } return ''; }
 
   // ---------- 导出 ----------
   function pad(n){ return n < 10 ? '0' + n : '' + n; }
@@ -465,24 +541,28 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
       var s = state[r.seq] || {};
       return {
         "序号": r.seq, "日期": r.date, "时间": r.time, "系统是否抓": r.hit,
-        "用户原文": r.user, "助手原文": r.assistant, "抓到摘要": r.summary,
-        "人工-该不该抓": s.should || '待填',
-        "人工-抓到没": s.got || '待填',
+        "用户原文(全文)": r.user, "助手原文(全文)": r.assistant, "抓到摘要": r.summary,
+        "人工-内容类别": catLabel(s.cat), "人工-摘要质量": sumLabel(s.sum),
+        "人工-该不该抓": shouldBinary(s.cat),
+        "人工-抓到没": (needQ2(s.cat) ? (gotBinary(s.sum) || '待填') : ''),
         "人工-备注": s.note || ''
       };
     });
-    return { version: 1, table: DATA.table, savedAt: new Date().toISOString(),
+    return { version: 2, table: DATA.table, savedAt: new Date().toISOString(),
              total: rows.length, done: countAnswered(), rows: out };
   }
   function csvCell(v){ v = String(v == null ? '' : v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
   function buildCsv(){
-    var lines = [HEADERS.map(csvCell).join(',')];
+    var lines = [HEADERS.concat(EXTRA).map(csvCell).join(',')];
     rows.forEach(function(r){
       var s = state[r.seq] || {};
+      var got = needQ2(s.cat) ? (gotBinary(s.sum) || '待填') : '';
       lines.push([
         r.seq, r.date, r.time,
         r.userCsv || r.user, r.asstCsv || r.assistant, r.hit, r.summaryCsv || r.summary,
-        s.should || '待填', (s.should === '不该抓' ? '' : (s.got || '待填')), s.note || ''
+        shouldBinary(s.cat), got, s.note || '',
+        catLabel(s.cat), sumLabel(s.sum),
+        r.user || '', r.assistant || ''
       ].map(csvCell).join(','));
     });
     return '\ufeff' + lines.join('\r\n') + '\r\n';
@@ -491,10 +571,10 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
     return 'W1 抓取率标注结果\n' +
       '生成时间：' + new Date().toLocaleString('zh-CN') + '\n' +
       '进度：' + countAnswered() + '/' + rows.length + '\n\n' +
-      'answers.json             机器读的完整结果（含备注与原文）\n' +
-      'W1-标注表-50条-已填.csv   Excel 可开；也可直接算分：\n' +
+      'answers.json             机器读的完整结果（全文 + 类别 + 备注）\n' +
+      'W1-标注表-50条-已填.csv   Excel 可开（含全文列）；也可直接算分：\n' +
       '  python bin/w1-sample.py --score "<这个 CSV 的路径>"\n\n' +
-      '把这个文件夹的完整路径告诉助手（或说一句「标完了」并保存在 scratch\\W1 下），即可复算 W1。\n';
+      '把这个文件夹的完整路径告诉助手（或说一句「标完了」，若保存在 scratch\\W1 下），即可复算 W1。\n';
   }
   async function writeFile(dir, name, text){
     var fh = await dir.getFileHandle(name, {create:true});
@@ -535,30 +615,45 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   $('btn-save').addEventListener('click', save);
   $('btn-save2').addEventListener('click', save);
 
-  // ---------- 自测（?selftest=1，无头浏览器验完整链路） ----------
+  // ---------- 自测（?selftest=1：50 条状态/映射/导出全链路） ----------
   function runSelftest(){
     autoNext = false;
     var errs = [];
+    var cats = ['寒暄确认','纯指令','事实数据','决定约定','偏好要求','拿不准'];
+    var sums = ['对得上','缺关键','对不上'];
     rows.forEach(function(r, i){
-      var should = (i % 5 === 4) ? '不该抓' : ((i % 11 === 7) ? '说不准' : '该抓');
-      var got = (i % 7 === 0) ? '部分' : '抓到';
+      var c = cats[i % cats.length];
+      var g = sums[i % sums.length];
       var s = st(r.seq);
-      s.should = should;
-      s.got = (should === '不该抓') ? '' : got;
+      s.cat = c; s.sum = NEED_Q2[c] ? g : '';
     });
     rows.forEach(function(r, i){
-      if (i % 5 === 4 && st(r.seq).got !== '') errs.push('got-not-cleared@' + r.seq);
+      var s = st(r.seq);
+      if (!NEED_Q2[s.cat] && s.sum !== '') errs.push('sum-not-cleared@' + r.seq);
     });
     if (countAnswered() !== rows.length) errs.push('answered=' + countAnswered());
     var json = buildJson();
     if (json.rows.length !== rows.length) errs.push('json-rows=' + json.rows.length);
-    if (json.rows.filter(function(r){ return r['人工-该不该抓'] === '待填'; }).length) errs.push('json-pending');
+    // 映射抽检：寒暄/纯指令 → 不该抓且抓到没为空；事实 → 该抓；拿不准 → 说不准
+    for (var i = 0; i < rows.length; i++){
+      var s = st(rows[i].seq), jr = json.rows[i];
+      if ((s.cat === '寒暄确认' || s.cat === '纯指令') &&
+          (jr['人工-该不该抓'] !== '不该抓' || jr['人工-抓到没'] !== '')) errs.push('map-bad@' + rows[i].seq);
+      if (NEED_Q2[s.cat] && jr['人工-该不该抓'] !== '该抓') errs.push('map-good@' + rows[i].seq);
+      if (s.cat === '拿不准' && jr['人工-该不该抓'] !== '说不准') errs.push('map-unsure@' + rows[i].seq);
+    }
     var csv = buildCsv().split('\r\n');
-    if ((csv[0] || '').replace('\ufeff', '') !== HEADERS.join(',')) errs.push('csv-header');
+    if ((csv[0] || '').replace('\ufeff', '') !== HEADERS.concat(EXTRA).join(',')) errs.push('csv-header');
     if (csv.length < rows.length + 2) errs.push('csv-lines=' + csv.length);
+    // 全文必须进导出（用户要求"问题要全部导出"）：JSON 的全文列长度要等于原文长度
+    if (json.rows[0]['助手原文(全文)'].length !== rows[0].assistant.length) errs.push('json-asst-len');
+    if (json.rows[0]['用户原文(全文)'].length !== rows[0].user.length) errs.push('json-user-len');
+    // 同理 CSV：全文列用同一份原文，抽第一行检查前 60 字
+    var first = csv[1] || '';
+    if (first.indexOf(rows[0].user.slice(0, 60)) < 0) errs.push('csv-no-full-user');
     updateProgress();
     var res = errs.length
-      ? 'FAIL: ' + errs.join(' | ')
+      ? 'FAIL: ' + errs.slice(0, 6).join(' | ')
       : 'PASS rows=' + rows.length + ' json=' + json.rows.length + ' csv=' + (csv.length - 2) +
         ' progress=' + E.pcount.textContent;
     document.body.dataset.selftest = res;
@@ -567,6 +662,7 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
   }
 
   // ---------- 启动 ----------
+  mountCats();
   var qs = new URLSearchParams(location.search);
   if (qs.get('screen') === 'quiz'){
     idx = Math.max(0, Math.min(rows.length - 1, parseInt(qs.get('i') || '0', 10) || 0));
@@ -588,7 +684,7 @@ main{max-width:900px;margin:22px auto 0;padding:0 22px}
 
 
 def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
-    """生成网页标注页（数据内嵌，逐题流程；双击/静态服务都能开）。"""
+    """生成网页标注页（全文内嵌、逐题流程、具体类别；双击/静态服务都能开）。"""
     _, warm, picked = _sample(days, n, seed)
     rows = []
     for i, r in enumerate(picked, 1):
@@ -599,9 +695,10 @@ def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
             "date": r["_date"],
             "time": t[11:16] if len(t) > 15 else "",
             "hit": "是" if hit else "否",
-            "user": _clip(r.get("user"), 700),
-            "assistant": _clip(r.get("assistant"), 500),
-            "summary": _clip((hit or {}).get("summary"), 200),
+            # ★ 全文，不截断（2026-12-04 用户反馈：助手原文被截到 500 字，后半段看不到）
+            "user": (r.get("user") or "").replace("\r", " ").strip(),
+            "assistant": (r.get("assistant") or "").replace("\r", " ").strip(),
+            "summary": ((hit or {}).get("summary") or "").strip(),
             "userCsv": _clip(r.get("user"), 160),
             "asstCsv": _clip(r.get("assistant"), 160),
             "summaryCsv": _clip((hit or {}).get("summary"), 120),
@@ -615,12 +712,14 @@ def build_html(days: int, n: int, seed: int, out_dir: str) -> str:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
     covered = sum(1 for r in rows if r["hit"] == "是")
+    max_u = max((len(r["user"]) for r in rows), default=0)
+    max_a = max((len(r["assistant"]) for r in rows), default=0)
     print(f"✅ 网页标注页已生成：{path}")
-    print(f"   {len(rows)} 条（窗口 {days} 天 / seed={seed}）；其中系统已抓 {covered} 条")
+    print(f"   {len(rows)} 条（窗口 {days} 天 / seed={seed}）；系统已抓 {covered} 条；全文入页（用户最长 {max_u} 字 / 助手最长 {max_a} 字）")
     print("   打开方式二选一：")
     print("     a) 在 scratch\\W1 起静态服务后访问 http://127.0.0.1:8799/W1-标注.html → 可直接「保存到文件夹」")
     print("     b) 直接双击 HTML（file://）→ 保存按钮退回下载文件模式")
-    print("   自测：加 ?selftest=1 会跑一遍 50 条状态/导出链路（<body data-selftest=...>）")
+    print("   自测：加 ?selftest=1 会跑一遍 50 条状态/映射/导出链路（<body data-selftest=...>）")
     return path
 
 
@@ -715,6 +814,15 @@ def score(path: str) -> int:
         print(f"⚠️ 还有 {unsure} 条「说不准」未计入分母，如实保留，不猜")
     if pending:
         print(f"⚠️ 还有 {pending} 条「待填」，标完再复算才作数")
+
+    # 类别分布（网页导出带 人工-内容类别 时才有，纯 CSV 没有就跳过）
+    cat_hits = {}
+    for r in rows:
+        c = (r.get("人工-内容类别") or "").strip()
+        if c:
+            cat_hits[c] = cat_hits.get(c, 0) + 1
+    if cat_hits:
+        print("   类别分布：" + " · ".join(f"{k} {v}" for k, v in cat_hits.items()))
     return 0 if w1 >= 0.90 else 1
 
 
