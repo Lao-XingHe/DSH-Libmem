@@ -1,4 +1,4 @@
-# CHANGELOG
+﻿# CHANGELOG
 
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
@@ -82,7 +82,7 @@
 - **W1 抓取率（12-04 人工标 50 条）= 35/35 = 100%，Wilson 区间 [90.1%, 100%]，过闸门（≥90%）**；
   该抓 35 / 不该抓 15；该抓的 35 条全部「对得上」（抓到 35、部分 0、没抓到 0）。
 - **漏抓补测**（同日）：从 51 条「无温层条目」里抽 20 条，AI 初判 7 条该抓未抓（35%，区间 [18%,57%]）→
-  合并估算 **W1 ≈ 97.5%（95.9%~98.9%）**，仍过闸门；7 条待用户复核，明细见 `docs/LibMem-WP1-验收-20261204.md` §9.1。
+  合并估算 **W1 ≈ 98.9%（97.2%~99.6%）**，仍过闸门；3 条漏抓明细见 `docs/LibMem-WP1-验收-20261204.md` §9.1。
 - 单测：`test/test-wp1-empty-guard.py`、`test/test-wp1-staging.py` 各 4 条断言全过；
   既有 `memory-switch` / `canary-inject` / `test-cross-card` 全过。
 
@@ -488,3 +488,4 @@ v2/data/shelf/general.yaml               公版排架
 
 B1~B7（冷库 / 提炼 / 表头引擎 / 双门检索 / 热度 / 协议 / 审计）+ C1~C3，
 馆藏三层对象（assets / items / descriptions）与受控词表（terms / mem_terms）。
+

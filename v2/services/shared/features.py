@@ -51,6 +51,13 @@ DEFAULTS = {
     #   `empty_guard` 改 UPSERT 语义为「非空不覆盖」，只保护派生层，不动冷库/抓取链路。
     "empty_guard": True,         # 写入：提炼批次的空值不得覆盖库内非空值
     "extract_staging": True,     # 写入：提炼批次先落 staging 表、整批校验后一次 commit
+    # ★ 1.5.0（2026-12-04，三项交付书 WP3）：
+    #   workkey_v2：沿革 work 键改「同对象 + 同属性 + 不同值 + 时间先后」才连边。
+    #     默认关：规则/LLM 抽出的边要人工确认后才允许写入（ROADMAP 纪律 5）。
+    #   state_header：检索交付时对命中 work 附「现行/已作废 + 生效日期 + 依据指针」。
+    #     默认关 → 交付逐字回到 1.4.x，等沙箱三臂（Z/O/A）≥3 轮同向再灰度。
+    "workkey_v2": False,
+    "state_header": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
