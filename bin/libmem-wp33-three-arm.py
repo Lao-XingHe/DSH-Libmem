@@ -14,7 +14,7 @@
 |----|--------------|-----------|----------------|
 | Z  | False        | False     | 无（1.4.5 基线） |
 | O  | True         | False     | 旧 `succession`（terms[0] work 键） |
-| A  | True         | True      | `succession_v2`（人工确认过的真换值边） |
+| A  | True         | True      | `succession_v2`（用户授权按模型初判执行后保留的边，未逐条复核） |
 
 **方法（为什么这样跑）**
 ========================
@@ -44,7 +44,7 @@
 ==============================
 - 这是**沙箱小样本机制测试**（12 题 × 3 轮），不是尺子 v2 六红线验收；样本 <20 只报区间/方向。
 - 控制组是"旧沿革有假链、v2 没有边"的对象，正确行为按「不出状态段」判；
-  另报一个宽松口径（出了段但不引用两条 v2 边）作对照，避免只报对自己有利的口径。
+  另报一个宽松口径（出了段但不引用 v2 边）作对照，避免只报对自己有利的口径。
 - 检索本身有随机性（同一查询两次跑 9/10 名可能换位），本轮次结论按「3 轮同向」表述。
 
 用法：
@@ -85,7 +85,7 @@ POINTER_FIELDS = ("memory_id", "content_path", "char_start", "char_end", "snippe
 # ---------------------------------------------------------------------------
 # 固定查询集 + ground truth（写死，不做随机生成）
 # ---------------------------------------------------------------------------
-#: 两条人工确认过的 v2 真换值边（2026-12-04，见 workkey_v2.py 文件头）
+#: 用户授权按模型初判执行后保留的 v2 真换值边（2026-12-04；Electron 那条经复核已撤回）
 V2_EDGES = [
     # ★ 2026-12-04 复核 P0 后：Electron 那条边已从 succession_v2 撤回 ——
     #   13:05 与 13:11 两条都是助手建议、说的是同一方案（不是值被推翻），
@@ -439,7 +439,10 @@ def score_delivery(delivery: dict, query: dict) -> dict:
     base_obj = {k: v for k, v in delivery.items() if k != "state_header"}
     try:
         base_chars = len(json.dumps(base_obj, ensure_ascii=False))
-        state_chars = len(json.dumps(sh, ensure_ascii=False)) if sh else 0
+        # ★ 复核 P1-4（第二轮）：T 必须是**整段 JSON 的实际增量**，
+        #   包含 `, "state_header": `（18 字符键名/分隔符）—— 原来只算值本身，
+        #   系统性偏低约 0.2pp。这里直接两次序列化相减，口径唯一。
+        state_chars = (len(json.dumps(delivery, ensure_ascii=False)) - base_chars) if sh else 0
         json.dumps(delivery, ensure_ascii=False)      # 交付必须可序列化
         serializable = True
     except Exception:                                # noqa: BLE001
@@ -861,11 +864,11 @@ def main() -> int:
             "沙箱小样本（12 题×3 轮），不是尺子 v2 六红线验收；六红线需正式评测集，本步没跑。",
             "样本 <20，只报方向/区间，不当点估计。",
             "控制组判据采用『不出状态段=正确』（严格口径），另报宽松口径"
-            "（出了段但不引用两条 v2 边）作对照。",
+            "（出了段但不引用 v2 边）作对照。",
             "每轮三臂共用同一次检索交付，差异只来自状态头；轮间差异来自检索随机性"
             "（同一查询两次跑，第 9/10 名可能换位）。",
             "生产 v2/data 只读；沙箱 content_path 已改写为沙箱路径（生产库未改）。",
-            "未测：命中条目里两条边的覆盖广度（只有 2 条人工确认边，天然只覆盖 2 个对象）。",
+            "未测：命中条目里 v2 边的覆盖广度（只有 1 条确认边，天然只覆盖 1 个对象）。",
         ],
     }
     summary_path = os.path.join(out_dir, "three-arm-summary.json")

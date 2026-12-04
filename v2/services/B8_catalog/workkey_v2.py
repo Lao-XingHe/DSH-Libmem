@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""B8 · work 键 v2（WP3.1，2026-12-04）—— 只收「人工确认过的真换值边」
+"""B8 · work 键 v2（WP3.1，2026-12-04）—— 只收「用户授权按初判执行后保留的真换值边」
 
 **为什么单独一张表、不碰 `succession`**
 =====================================
@@ -16,7 +16,7 @@
 
 归一化复用 `B8_catalog.authority._key`（与词表/度量同一份实现），不另写一套。
 
-**输入必须是「用户授权后确认」的边（不是逐条人工确认）**
+**输入是「用户授权确认」的边（不是逐条人工复核）**
 ====================================================
 2026-12-04 用户授权「不用逐条看，按模型初判走」；随后独立复核发现 2 条里 1 条
 （Electron）是假换值 → **已撤回**。所以措辞必须是「授权按初判执行、未逐条复核」，
@@ -27,7 +27,7 @@
 **开关**
 ========
 `features.workkey_v2`（默认 False）只控制**读路径/交付**是否使用 v2 表；
-`apply()` 写的是「已人工确认」的数据，所以不受开关影响（开关关着读路径也不会看它）。
+`apply()` 写的是「用户授权确认」的数据，所以不受开关影响（开关关着读路径也不会看它）。
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS succession_v2 (
   valid_from     TEXT,               -- 旧条目生效日
   superseded_at  TEXT,               -- 新条目生效日
   source         TEXT,               -- 依据（复核表路径/行号）
-  confirmed_at   TEXT,               -- 人工确认时间
+  confirmed_at   TEXT,               -- 用户授权确认时间（未逐条复核）
   applied_at     TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_succ2_pair ON succession_v2(memory_id, superseded_by);
@@ -76,7 +76,7 @@ def ensure_table(conn) -> None:
 def validate(edge: dict) -> tuple[bool, str]:
     """按四条判据校验一条边。返回 (是否通过, 理由)。
 
-    边的字段（人工确认时两侧都要写，便于机器复核）：
+    边的字段（确认时两侧都要写，便于机器复核）：
         old_object / new_object / old_property / new_property / old_value / new_value
         memory_id / superseded_by / old_ts / new_ts
     """
@@ -100,7 +100,7 @@ def validate(edge: dict) -> tuple[bool, str]:
 
 
 def apply(edges: list[dict], dry_run: bool = True, conn=None) -> dict:
-    """把人工确认过的边写进 `succession_v2`（幂等，不碰 `succession`）。
+    """把用户授权确认过的边写进 `succession_v2`（幂等，不碰 `succession`）。
 
     Args:
         edges: [{memory_id, superseded_by, object, property, old_value,

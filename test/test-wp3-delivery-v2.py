@@ -133,7 +133,8 @@ def main() -> int:
     check([i["memory_id"] for i in resp["items"]] == [OLD_ID, NEW_ID], "只加段：items 顺序不变")
     check(resp.get("tokens_used") == 123, "只加段：tokens_used 不变")
     base = len(json.dumps({k: v for k, v in resp.items() if k != "state_header"}, ensure_ascii=False))
-    add = len(json.dumps(sh, ensure_ascii=False))
+    # 复核 P1-4：真实增量 = 整段 JSON 减去基座（含 `, "state_header": ` 18 字符）
+    add = len(json.dumps(resp, ensure_ascii=False)) - base
     check(add / base <= 0.20, f"T 增量 ≤20%（+{add}/{base}={add/base:.1%}）")
 
     # 5) 没有 v2 边（只有旧沿革）→ v2 开也不出段（不拿假沿革凑）

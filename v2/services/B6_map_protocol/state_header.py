@@ -19,7 +19,7 @@
 **为什么必须先修 work 键（WP3.1）再打开**
 =========================================
 沿革表现在的 work 键是「terms[0]」（主主题词），不是「同一件可取值的实事
-（对象+属性）」。实测存量 40 条边初判真换值只有 2 条（5%），假链 81~91%。
+（对象+属性）」。实测存量 40 条边初判真换值 2 条，复核后保留 1 条（另一条 Electron 是假换值已撤回）；假链率 81~91%。
 键是错的，状态头就会把**不相干的两条**说成「已作废 / 现行」—— 11-06 A/B 实测
 「字段错时交付状态字段是负收益（18 题翻 1 题）」。所以本模块代码可以先上线，
 但开关**保持默认关**，等 WP3.1 键修完、沙箱三臂 ≥3 轮同向后再灰度。
@@ -393,7 +393,7 @@ def _candidate(work: str, snippet_chars: int, max_expired: int, stats: dict):
 # ③b work 键 v2：直接从 `succession_v2` 出状态（只在 features.workkey_v2 开时走）
 # ---------------------------------------------------------------------------
 def _v2_candidates(items: list, snippet_chars: int, max_expired: int, stats: dict) -> list:
-    """按人工确认过的 v2 边出状态：命中任一侧就说得清「谁是现行、谁是作废」。
+    """按用户授权确认过的 v2 边出状态（未逐条复核）：命中任一侧就说得清「谁是现行、谁是作废」。
 
     与旧路径的区别：不经过 terms[0] / work 键聚合（那正是 81~91% 假沿革的来源），
     而是直接查 `succession_v2(memory_id, superseded_by, object, property, ...)`。
@@ -640,8 +640,8 @@ def attach(resp: dict) -> dict:
     stats = _new_stats()
     try:
         lim = _limits()
-        # ★ WP3.3（2026-12-04）：work 键 v2 开关开着时，直接从人工确认过的
-        #   `succession_v2` 出状态（避开 terms[0] 聚合造成的 81~91% 假沿革）；
+        # ★ WP3.3（2026-12-04）：work 键 v2 开关开着时，直接从用户授权确认过的
+        #   `succession_v2` 出状态（避开 terms[0] 聚合造成的 81~91% 假沿革；边是用户授权按初判执行后保留的，未逐条复核）；
         #   关着（默认）时走旧路径，交付与 1.4.5 逐字一致。
         from services.shared import features as _features
         if _features.enabled("workkey_v2"):

@@ -24,7 +24,7 @@
   `bin/libmem-workkey-edges.py`（四条规则合成候选边）。
 - **WP2 人工抽检工具**：`bin/libmem-repeat-review.py`（重复交代误报率抽检 + 复算）。
 - **WP3.1 写表**：`succession_v2` 表 + `bin/libmem-workkey-apply.py`（四条判据校验、幂等、
-  不碰旧 `succession`）；已写入 2 条人工确认的真换值边（13/13 机制断言）。
+  不碰旧 `succession`）；已写入 1 条真换值边（用户授权按模型初判执行、未逐条复核；13/13 机制断言）。
 - **WP3.3 读路径接 v2**：`features.workkey_v2` 开时 `state_header` 直接读 `succession_v2`
   （命中才出段、不退回旧假沿革），默认关；`memory_state` 同口径接入；16/16 机制断言。
 - **WP3.3 沙箱三臂（复核修正版）**：12 题×3 轮；A 控制组假状态 9/9→0/9、真换值题 A=O=3/3；
