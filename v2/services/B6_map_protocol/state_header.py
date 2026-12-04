@@ -390,6 +390,85 @@ def _candidate(work: str, snippet_chars: int, max_expired: int, stats: dict):
 
 
 # ---------------------------------------------------------------------------
+# ③b work 键 v2：直接从 `succession_v2` 出状态（只在 features.workkey_v2 开时走）
+# ---------------------------------------------------------------------------
+def _v2_candidates(items: list, snippet_chars: int, max_expired: int, stats: dict) -> list:
+    """按人工确认过的 v2 边出状态：命中任一侧就说得清「谁是现行、谁是作废」。
+
+    与旧路径的区别：不经过 terms[0] / work 键聚合（那正是 81~91% 假沿革的来源），
+    而是直接查 `succession_v2(memory_id, superseded_by, object, property, ...)`。
+    没有 v2 边的命中条目不产生状态段（宁可不给，不编造）。
+    """
+    ids = [it.get("memory_id") for it in items
+           if isinstance(it, dict) and it.get("memory_id")]
+    ids = list(dict.fromkeys(i for i in ids if i))
+    if not ids:
+        return []
+    stats["db_connects"] += 1
+    conn = _conn()
+    try:
+        if not _table_exists(conn, "succession_v2"):
+            return []
+        edges = []
+        seen = set()
+        for chunk in _chunks(ids):
+            ph = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                "SELECT memory_id, superseded_by, object, property, old_value, new_value, "
+                "valid_from, superseded_at FROM succession_v2 "
+                f"WHERE memory_id IN ({ph}) OR superseded_by IN ({ph})", chunk + chunk)
+            for row in rows:
+                key = (row[0], row[1])
+                if key in seen:
+                    continue
+                seen.add(key)
+                edges.append(row)
+        if not edges:
+            return []
+        # 摘要（current/expired 的 summary 行）与指针
+        all_ids = list({r[0] for r in edges} | {r[1] for r in edges})
+        summaries = {}
+        for chunk in _chunks(all_ids):
+            ph = ",".join("?" * len(chunk))
+            for mid, summary in conn.execute(
+                    f"SELECT memory_id, summary FROM memories WHERE memory_id IN ({ph})",
+                    chunk):
+                summaries[mid] = summary or ""
+        ptrs = _pointers(all_ids, snippet_chars, stats)
+        cands = []
+        for old_id, new_id, obj, prop, old_val, new_val, valid_from, superseded_at in edges:
+            cur_ptr = ptrs.get(new_id)
+            exp_ptr = ptrs.get(old_id)
+            if not cur_ptr or not exp_ptr:
+                continue                       # 指针凑不齐 → 整条断言不给
+            work = f"{obj}·{prop}"
+            cands.append({
+                "work": work,
+                "current": {"memory_id": new_id,
+                            "summary": _one_line(summaries.get(new_id, "")),
+                            "valid_from": str(superseded_at or "")},
+                "as_of": str(superseded_at or valid_from or ""),
+                "pairs": [(
+                    {"memory_id": old_id,
+                     "summary": _one_line(summaries.get(old_id, "")),
+                     "valid_from": str(valid_from or ""),
+                     "valid_to": str(superseded_at or ""),
+                     "superseded_by": new_id},
+                    dict(exp_ptr, role="expired",
+                         claim=f"已作废（{str(superseded_at or '?')[:10]} 起被 {new_id[:12]} 取代；"
+                               f"{obj}/{prop}：{old_val} → {new_val}）"),
+                )],
+                "current_evidence": dict(
+                    cur_ptr, role="current",
+                    claim=f"现行（{obj}/{prop} = {new_val}，{str(superseded_at or '?')[:10]} 起）"),
+            })
+        return cands
+    finally:
+        conn.close()
+
+
+
+# ---------------------------------------------------------------------------
 # ④ 预算裁剪：状态段字符 ≤ 原交付字符 × 20%（T ≤ +20%）
 # ---------------------------------------------------------------------------
 def _delivery_cost(cost: dict) -> dict | None:
@@ -499,20 +578,29 @@ def attach(resp: dict) -> dict:
     stats = _new_stats()
     try:
         lim = _limits()
-        works = _hit_works(items, stats)
-        if not works:
-            return resp
-        # ★ 复核修复（reviewer P1-1）：候选计算要受 max_works 约束。
-        #   原实现按命中顺序给**每个**多值 work 都跑一次 `succession.state()`；
-        #   50 条各属不同 work 时实测 117ms / 101 条 DB 连接。这里先截到 max_works，
-        #   再逐个算候选 —— 最坏 3 次 state()，与 `_fit` 的实际容量一致（多算也没用）。
-        cands = []
-        for work in works[: lim["max_works"]]:
-            cand = _candidate(work, lim["snippet"], lim["max_expired"], stats)
-            if cand:
-                cands.append(cand)
-        if not cands:
-            return resp
+        # ★ WP3.3（2026-12-04）：work 键 v2 开关开着时，直接从人工确认过的
+        #   `succession_v2` 出状态（避开 terms[0] 聚合造成的 81~91% 假沿革）；
+        #   关着（默认）时走旧路径，交付与 1.4.5 逐字一致。
+        from services.shared import features as _features
+        if _features.enabled("workkey_v2"):
+            cands = _v2_candidates(items, lim["snippet"], lim["max_expired"], stats)
+            if not cands:
+                return resp
+        else:
+            works = _hit_works(items, stats)
+            if not works:
+                return resp
+            # ★ 复核修复（reviewer P1-1）：候选计算要受 max_works 约束。
+            #   原实现按命中顺序给**每个**多值 work 都跑一次 `succession.state()`；
+            #   50 条各属不同 work 时实测 117ms / 101 条 DB 连接。这里先截到 max_works，
+            #   再逐个算候选 —— 最坏 3 次 state()，与 `_fit` 的实际容量一致（多算也没用）。
+            cands = []
+            for work in works[: lim["max_works"]]:
+                cand = _candidate(work, lim["snippet"], lim["max_expired"], stats)
+                if cand:
+                    cands.append(cand)
+            if not cands:
+                return resp
         cost = _finish_stats(stats)
         sh = _fit(cands, base_chars, lim, cost)
         if sh:
