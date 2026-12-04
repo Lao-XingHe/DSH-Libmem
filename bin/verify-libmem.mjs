@@ -288,6 +288,28 @@ async function main () {
   checkCopy()
 
   console.log('\n== 2. 模块与配置 ==')
+  // ★ 2026-12-04：**防「BOM 导致插件整个不挂载」**。
+  //   当天我改版本号时用 PowerShell `Set-Content -Encoding utf8` 写 package.json，
+  //   文件被写成「UTF-8 with BOM」；Node 的 JSON.parse 不认 BOM，DSH 加载 bundle
+  //   清单时直接解析失败 → 插件在宿主里**完全没挂载**（桥 8768 也不起）。
+  //   这类故障没有任何插件侧日志，极难查；所以把它变成自检项：清单必须是严格 JSON。
+  const pkgPath = path.join(PACKAGE, 'package.json')
+  const pkgBytes = fs.readFileSync(pkgPath)
+  const hasBom = pkgBytes[0] === 0xef && pkgBytes[1] === 0xbb && pkgBytes[2] === 0xbf
+  check(!hasBom, 'package.json 无 UTF-8 BOM（BOM 会让 JSON.parse 失败 → 插件不挂载）',
+    hasBom ? '请用「UTF-8 无 BOM」重写 package.json' : '')
+  let pkg = null
+  try {
+    pkg = JSON.parse(pkgBytes.toString('utf8').replace(/^\uFEFF/, ''))
+    check(true, 'package.json 是合法 JSON', `version=${pkg.version}`)
+  } catch (error) {
+    check(false, 'package.json 是合法 JSON', String(error))
+  }
+  if (pkg) {
+    const patchRel = pkg.dsh?.bundle?.patch
+    check(typeof patchRel === 'string' && fs.existsSync(path.join(PACKAGE, patchRel)),
+      'package.json 的 dsh.bundle.patch 指向真实文件', String(patchRel))
+  }
   const mod = await import(pathToFileURL(path.join(PACKAGE, 'lib', 'index.js')).href)
   check(mod.name === 'libmem', '导出 name = libmem')
   check(Array.isArray(mod.inject) && mod.inject.includes('tools'), '导出 inject 含 tools')
