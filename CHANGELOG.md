@@ -3,6 +3,32 @@
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.6] - 2026-12-04
+
+### 修复
+- **插件在 DSH 里整个不挂载（根因）**：1.4.5 改版本号时 `package.json` 被写成
+  UTF-8 with BOM，Node `JSON.parse` 不认 BOM → 宿主读不到 bundle 清单，插件与桥
+  （8768）都不起。已去 BOM（功能代码零改动），并加自检：`verify-libmem` 现在检查
+  「无 BOM / 合法 JSON / dsh.bundle.patch 文件存在」三项，防复发。
+- **停摆期记忆补漏**：12-02 15:55 → 12-04 17:19 停摆期间逐轮比对，补写 4 轮
+  （会话结束最后一轮没释放配对）；其余轮次经内容去重确认早已在冷库。补漏后
+  memories 1473→1477（补漏 4 + 提炼并发），孤儿索引 46 / 重复摘要 5 均为补漏前既有、未变化。
+
+### 新增（默认关，等灰度）
+- **WP3.2 读路径状态头 + 依据指针**：`memory_search` / `memory_state` 可附
+  「现行/已作废 + 生效日期 + 依据指针（memory_id/content_path/char_start/char_end/600 字片段）」。
+  开关 `features.state_header` 默认 False；关时交付与 1.4.5 逐字一致；T +17%（≤20%）。
+  工作键未修（WP3.1）前不许开。
+- **WP3.1 工具（只读）**：`bin/libmem-workkey-review.py`（沿革边人工复核表）、
+  `bin/libmem-workkey-extract.py`（本地模型辅助抽三元组）、
+  `bin/libmem-workkey-edges.py`（四条规则合成候选边）。
+- **WP2 人工抽检工具**：`bin/libmem-repeat-review.py`（重复交代误报率抽检 + 复算）。
+
+### 文档
+- `docs/LibMem-三项交付书-进度-20261204.md`（WP1/WP2/WP3 逐条状态）
+- `docs/LibMem-WP3.2-状态头-实现说明.md`（含独立复核 P0=0 / P1×2 已修）
+- `docs/reports/补漏记录-20261204.md`
+
 ## [1.4.5] · 2026-12-04
 
 > **主题：产品健康层度量 —— 把 CHARTER 的三个真指标变成每周可复跑的数。**
