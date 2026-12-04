@@ -21,6 +21,9 @@
 - **`bin/libmem-rebuild.py`**：一条命令重建派生层（`raw_rebuild` + `warm_indexer.index_warm`），
   默认 dry-run；重建后逐项比对行数与三个非空率，下降即报红。
 - **`bin/w1-sample.py`**：W1 抓取率抽样标注表生成 + 复算（含 Wilson 区间），供人工过一遍。
+  2026-12-04 同日加 **`--html` 网页标注页**：点选「该不该记 / 抓到了没」，
+  「保存到文件夹」由浏览器建 `W1-标注-<时间>/`，写入 `answers.json` + 已填 CSV + 说明；
+  `--score` 直接支持读那个文件夹（也兼容 CSV / JSON）。
 - **`bin/write-copy-patch-1.4.4.json`**：把 11-25 口水词策略（pairing.js）与 12-01/12-02
   总开关、session_id 透传（index.js）三处**此前未登记**的写侧改动冻结成行级补丁。
 
