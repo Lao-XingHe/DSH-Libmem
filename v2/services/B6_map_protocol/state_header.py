@@ -1,0 +1,548 @@
+# -*- coding: utf-8 -*-
+"""B6 · 读路径「状态头」—— 现行/已作废 + 生效日期 + 依据指针（WP3.2，1.5.0）
+
+**它解决什么**
+=============
+检索交付的是「最像的 N 条」；如果同一件事有新、旧两个值，N 条会**同时**把
+旧结论和新结论交出去，主模型挑中哪条全看排序 —— 实测「误采旧值率 21~24%」。
+本模块在交付结果上**只加一个 `state_header` 段**：对命中条目涉及的 work 键，
+说清「现在有效的是哪条、哪些已被推翻、从哪天起生效」，并且**每条状态断言都带
+可复核的依据指针**（memory_id + content_path + char_start/char_end + 原文片段）。
+
+**三条硬边界（违反就是负收益，见 docs/LibMem-三项交付书-20261204.md §3.3）**
+1. **只加段**：不动 `items`、不增删条数、不动排序 —— 锚点挤名额实测 −5.6pp；
+2. **无指针 = 不给断言**：任何一条断言缺 memory_id/content_path/char_start/
+   char_end/snippet 就整条丢掉（宁可少给，不许出现无法复核的断言）；
+3. **默认关**：`features.enabled("state_header")` 为 False 时 `attach()` 原样返回，
+   交付与 1.4.x **逐字一致**。开关在 `services/shared/features.py`，本模块只读。
+
+**为什么必须先修 work 键（WP3.1）再打开**
+=========================================
+沿革表现在的 work 键是「terms[0]」（主主题词），不是「同一件可取值的实事
+（对象+属性）」。实测存量 40 条边初判真换值只有 2 条（5%），假链 81~91%。
+键是错的，状态头就会把**不相干的两条**说成「已作废 / 现行」—— 11-06 A/B 实测
+「字段错时交付状态字段是负收益（18 题翻 1 题）」。所以本模块代码可以先上线，
+但开关**保持默认关**，等 WP3.1 键修完、沙箱三臂 ≥3 轮同向后再灰度。
+
+**实现取向**
+===========
+- **接已有出口，不新建层**：状态判定直接调 `B8_catalog.succession.state()`；
+  指针的原文定位复用 `B3_header_engine.cold_locate` 的 id 算法与 `source_text()`。
+- **只读**：本模块只有 SELECT + 读冷库文件；不写任何表（succession.state 里的
+  `CREATE TABLE IF NOT EXISTS` 在生产库已有表时是 no-op）。
+- **T ≤ +20%**：状态段的字符数按「原交付 JSON 字符数 × 20%」动态裁剪（先保现行
+  断言，再按时间倒序补已作废），超预算的断言宁可不给。`tokens_used` 不改——
+  状态段不算进正文预算（与 `snippet` 同样口径）。
+- 成本：每次 attach 多约 2 次库连接 + 每个 work 1 次 `state()` + 1 次指针查询，
+  冷库文件按路径缓存只读一遍。属旁路增强，任何异常都由调用方吞掉。
+
+**不做的事**
+===========
+不做归纳、不用卡片作答、不扩 top-15、不碰 B4 排序/召回/阈值（冻结清单 #19）。
+"""
+from __future__ import annotations
+
+import json
+import os
+
+__all__ = ["attach", "attach_state", "MAX_SNIPPET_CHARS"]
+
+#: 证据指针的五个必备字段 —— 缺任何一个，这条断言就不许出现在交付里。
+_POINTER_FIELDS = ("memory_id", "content_path", "char_start", "char_end", "snippet")
+
+#: snippet 的硬上限（交付书 §3.2 第 3 条：600 字级）。默认 600，允许环境变量
+#: 调小，但**不许**超过 700 —— 超了就不是「片段」而是又一份正文。
+MAX_SNIPPET_CHARS = 700
+
+_NOTE = ("状态头：命中条目涉及的 work 键，给出「现行/已作废 + 生效日期」；"
+         "每条断言都带依据指针（content_path + 字符区间 + 原文片段），可直接回原文复核。"
+         "本段只附信息，不占 top-15 正文名额。")
+
+
+# ---------------------------------------------------------------------------
+# 参数（环境变量只为沙箱调参；生产走默认值）
+# ---------------------------------------------------------------------------
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except Exception:                                        # noqa: BLE001
+        return default
+
+
+def _limits() -> dict:
+    snippet = _int_env("LIBMEM_STATE_HEADER_SNIPPET", 600)
+    try:
+        budget = float(os.environ.get("LIBMEM_STATE_HEADER_BUDGET", "0.20"))
+    except Exception:                                        # noqa: BLE001
+        budget = 0.20
+    return {
+        "snippet": max(1, min(MAX_SNIPPET_CHARS, snippet)),
+        "max_works": max(1, _int_env("LIBMEM_STATE_HEADER_MAX_WORKS", 3)),
+        # 交付书点名「最多 3 条」：已作废条目再多也不给，避免状态段盖过正文。
+        "max_expired": 3,
+        "max_evidence": max(1, _int_env("LIBMEM_STATE_HEADER_MAX_EVIDENCE", 9)),
+        "budget": max(0.0, min(budget, 1.0)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+def _chunks(seq: list, size: int = 400):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _table_exists(conn, name: str) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            (name,)).fetchone() is not None
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def _work_of_terms(terms_json) -> str:
+    """与 `succession._work_of` 同口径：work 键 = terms[0]。"""
+    try:
+        terms = json.loads(terms_json or "[]")
+    except Exception:                                        # noqa: BLE001
+        return ""
+    return (str(terms[0]).strip() if terms else "")
+
+
+def _one_line(text, limit: int = 120) -> str:
+    """摘要压成一行（状态段是提示，不是第二份正文）。"""
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _conn():
+    from services.B3_header_engine.sqlite_store import get_conn
+    return get_conn()
+
+
+# ---------------------------------------------------------------------------
+# ① 命中条目 → 涉及的 work 键（只要「同一 work 出现第二个值」的，与写侧同口径）
+# ---------------------------------------------------------------------------
+def _hit_works(items: list, stats: dict) -> list:
+    ids = [it.get("memory_id") for it in items
+           if isinstance(it, dict) and it.get("memory_id")]
+    ids = list(dict.fromkeys(i for i in ids if i))
+    if not ids:
+        return []
+    stats["db_connects"] += 1
+    conn = _conn()
+    try:
+        if not _table_exists(conn, "succession"):
+            return []
+        mid_work = {}
+        for chunk in _chunks(ids):
+            ph = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                    f"SELECT memory_id, work FROM succession WHERE memory_id IN ({ph})",
+                    chunk):
+                w = str(row[1] or "").strip()
+                if w:
+                    mid_work[row[0]] = w
+        # 兜底：没进沿革表的条目用 descriptions.terms[0]（与 succession.build 同源）
+        missing = [i for i in ids if i not in mid_work]
+        if missing and _table_exists(conn, "descriptions"):
+            for chunk in _chunks(missing):
+                ph = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                        f"SELECT item_id, terms FROM descriptions WHERE item_id IN ({ph})",
+                        chunk):
+                    w = _work_of_terms(row[1])
+                    if w:
+                        mid_work[row[0]] = w
+        ordered = []
+        for mid in ids:                       # 按命中顺序，命中越靠前越优先
+            w = mid_work.get(mid)
+            if w and w not in ordered:
+                ordered.append(w)
+        if not ordered:
+            return []
+        # 触发口径：只对「同一 work 出现第二个值」的 work 打标（避坑指南 三#4）
+        multi = set()
+        for chunk in _chunks(ordered):
+            ph = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                    f"SELECT work, COUNT(*) FROM succession WHERE work IN ({ph}) "
+                    f"GROUP BY work HAVING COUNT(*)>=2", chunk):
+                multi.add(row[0])
+        return [w for w in ordered if w in multi]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# ② 冷库原文定位：把 memory_id 映射成「文件里的字符区间 + 解析后的条目」
+# ---------------------------------------------------------------------------
+def _scan_file(path: str, stats: dict):
+    """读一次冷库文件，建 `{memory_id: (start, end, entry)}`（attach 内按路径缓存）。
+
+    偏移量是**解码后文本的字符下标**，`text[start:end]` 就是那一行原始 JSON。
+    这样指针对「行内 JSON 转义」也成立：复核时切出来能 json.loads 回原条目。
+    """
+    cache = stats.setdefault("_files", {})
+    if path in cache:
+        return cache[path]
+    stats["file_reads"] += 1
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except Exception:                                        # noqa: BLE001
+        cache[path] = None
+        return None
+    from services.B3_header_engine.cold_locate import date_from_path, memory_id_for
+    date_str = date_from_path(path)
+    by_id = {}
+    pos = 0
+    if date_str:
+        for line in text.splitlines(keepends=True):
+            raw = line.strip()
+            if raw:
+                try:
+                    obj = json.loads(raw)
+                except Exception:                            # noqa: BLE001
+                    obj = None
+                if isinstance(obj, dict):
+                    rid = str(obj.get("id") or obj.get("entry_id") or "")
+                    if rid:
+                        mid = memory_id_for(date_str, rid)
+                        if mid not in by_id:
+                            by_id[mid] = (pos, pos + len(line.rstrip("\r\n")), obj)
+            pos += len(line)
+    cache[path] = {"text": text, "by_id": by_id, "date": date_str}
+    return cache[path]
+
+
+def _span_is_usable(text: str, start, end, memory_id: str, date_str) -> bool:
+    """items 表给的区间能不能当真？切出来必须能解析、且反算 id 正好是这一条。"""
+    try:
+        start, end = int(start), int(end)
+    except Exception:                                        # noqa: BLE001
+        return False
+    if not (0 <= start < end <= len(text)):
+        return False
+    try:
+        obj = json.loads(text[start:end])
+    except Exception:                                        # noqa: BLE001
+        return False
+    if not isinstance(obj, dict) or not date_str:
+        return False
+    from services.B3_header_engine.cold_locate import memory_id_for
+    rid = str(obj.get("id") or obj.get("entry_id") or "")
+    return bool(rid) and memory_id_for(date_str, rid) == memory_id
+
+
+def _pointer_of(row: dict, snippet_chars: int, stats: dict):
+    """一条记忆 → 一条依据指针；任何一环凑不齐就返回 None（宁可不给断言）。"""
+    memory_id = str(row.get("memory_id") or "").strip()
+    path = str(row.get("content_path") or "").strip()
+    if not memory_id or not path or not os.path.isfile(path):
+        return None
+    scan = _scan_file(path, stats)
+    if not scan:
+        return None
+    text, by_id, date_str = scan["text"], scan["by_id"], scan["date"]
+    span = by_id.get(memory_id)
+    if span is None:
+        return None                       # 定位不到这一行 → 指针不成立，不给
+    line_start, line_end, entry = span
+    from services.B3_header_engine.cold_locate import source_text
+    body, body_src = source_text(entry)
+    body = (body or "").strip()
+    if not body:
+        return None
+    # 优先用 items 表的字符区间（若切出来能反算回同一条），否则用冷库行区间
+    if _span_is_usable(text, row.get("char_start"), row.get("char_end"),
+                       memory_id, date_str):
+        start, end = int(row["char_start"]), int(row["char_end"])
+    else:
+        start, end = line_start, line_end
+    snippet = body[:snippet_chars]
+    return {
+        "memory_id": memory_id,
+        "content_path": path,
+        "char_start": start,
+        "char_end": end,
+        "snippet": snippet,
+        # 下面三项只是让复核者知道「片段是怎么来的」，不是断言本身
+        "snippet_src": body_src,
+        "snippet_truncated": len(body) > len(snippet),
+        "source_date": row.get("source_date") or "",
+    }
+
+
+def _pointers(ids: list, snippet_chars: int, stats: dict) -> dict:
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return {}
+    stats["db_connects"] += 1
+    conn = _conn()
+    rows = {}
+    try:
+        for chunk in _chunks(ids):
+            ph = ",".join("?" * len(chunk))
+            try:
+                rows_sql = (
+                    "SELECT m.memory_id, m.content_path, m.summary, m.source_date, "
+                    "i.char_start, i.char_end FROM memories m "
+                    f"LEFT JOIN items i ON i.item_id = m.memory_id "
+                    f"WHERE m.memory_id IN ({ph})")
+                for r in conn.execute(rows_sql, chunk):
+                    rows[r[0]] = dict(r)
+            except Exception:                                # noqa: BLE001 - 老库没 items 表
+                for r in conn.execute(
+                        "SELECT memory_id, content_path, summary, source_date "
+                        f"FROM memories WHERE memory_id IN ({ph})", chunk):
+                    d = dict(r)
+                    d.setdefault("char_start", None)
+                    d.setdefault("char_end", None)
+                    rows[r[0]] = d
+    finally:
+        conn.close()
+    out = {}
+    for mid in ids:
+        row = rows.get(mid)
+        if not row:
+            continue
+        ptr = _pointer_of(row, snippet_chars, stats)
+        if ptr and all(ptr.get(k) not in (None, "") for k in _POINTER_FIELDS):
+            out[mid] = ptr
+    return out
+
+
+# ---------------------------------------------------------------------------
+# ③ 一个 work 的状态：现行 + 已作废（只给带指针的断言）
+# ---------------------------------------------------------------------------
+def _candidate_from_state(state: dict, snippet_chars: int, max_expired: int,
+                          stats: dict):
+    """把 `succession.state()` 的返回加工成「一条 work 状态 + 指针证据」。
+
+    返回 None = 这个 work 不给（现行断言拿不到指针，或没有现行条目）。
+    """
+    cur = state.get("current") or {}
+    cur_id = str(cur.get("memory_id") or "").strip()
+    if not cur_id:
+        return None
+    history = state.get("history") or []
+    expired = []
+    for x in history:
+        mid = str(x.get("memory_id") or "").strip()
+        if not mid or mid == cur_id or x.get("is_current"):
+            continue
+        # 「未定段不给」（决定表 #19）：没有明确 superseded_by / valid_to 的，
+        # 只是同键更早，**没有确认被推翻**，不许说成「已作废」。
+        if not (str(x.get("superseded_by") or "").strip()
+                or str(x.get("valid_to") or "").strip()):
+            continue
+        expired.append(x)
+        if len(expired) >= max_expired:
+            break
+
+    ids = [cur_id] + [x["memory_id"] for x in expired]
+    ptrs = _pointers(ids, snippet_chars, stats)
+    if cur_id not in ptrs:
+        return None
+    cur_ptr = ptrs[cur_id]
+    as_of = (str(cur.get("valid_from") or "").strip()
+             or str(cur_ptr.get("source_date") or "").strip())
+    current = {
+        "memory_id": cur_id,
+        "summary": _one_line(cur.get("summary")),
+        "valid_from": str(cur.get("valid_from") or ""),
+    }
+    cur_ev = dict(cur_ptr, role="current", claim="现行（is_current=1）")
+    pairs = []                                   # [(已作废摘要行, 指针)]
+    for x in expired:
+        ptr = ptrs.get(x["memory_id"])
+        if not ptr:
+            continue                             # 指针凑不齐 → 丢掉这条断言
+        pairs.append((
+            {
+                "memory_id": x["memory_id"],
+                "summary": _one_line(x.get("summary")),
+                "valid_from": str(x.get("valid_from") or ""),
+                "valid_to": str(x.get("valid_to") or ""),
+                "superseded_by": str(x.get("superseded_by") or ""),
+            },
+            dict(ptr, role="expired",
+                 claim=("已作废（valid_to=%s，被 %s 取代）"
+                        % (str(x.get("valid_to") or "?"),
+                           str(x.get("superseded_by") or "?")[:12]))),
+        ))
+    return {"work": state.get("work") or "", "current": current, "as_of": as_of,
+            "pairs": pairs, "current_evidence": cur_ev}
+
+
+def _candidate(work: str, snippet_chars: int, max_expired: int, stats: dict):
+    """按 work 键算一条候选状态：**接已有 succession.state() 出口，不新建层**。"""
+    from services.B8_catalog import succession
+    stats["state_calls"] += 1
+    state = succession.state(work, limit=20)
+    if not isinstance(state, dict) or not state.get("found"):
+        return None
+    return _candidate_from_state(state, snippet_chars, max_expired, stats)
+
+
+# ---------------------------------------------------------------------------
+# ④ 预算裁剪：状态段字符 ≤ 原交付字符 × 20%（T ≤ +20%）
+# ---------------------------------------------------------------------------
+def _header_size(works: list, lim: dict, cost: dict) -> int:
+    """状态段的实测 JSON 增量：`out` 里多出的字符数（`', "state_header": '` + 值）。"""
+    sh = {"works": works, "n_works": len(works),
+          "n_evidence": sum(len(w.get("evidence") or []) for w in works),
+          "snippet_chars": lim["snippet"], "cost": cost, "note": _NOTE}
+    return 18 + len(json.dumps(sh, ensure_ascii=False))
+
+
+def _fit(cands: list, base_chars: int, lim: dict, cost: dict):
+    """按预算从候选里选断言：先保每个 work 的「现行」，再按时间倒序补「已作废」。"""
+    budget = int(base_chars * lim["budget"])
+    works_out, total_ev = [], 0
+    for cand in cands:
+        if len(works_out) >= lim["max_works"]:
+            break
+        if total_ev + 1 > lim["max_evidence"]:
+            break
+        entry = {
+            "work": cand["work"],
+            "current": cand["current"],
+            "expired": [],
+            "as_of": cand["as_of"],
+            "evidence": [cand["current_evidence"]],
+        }
+        if _header_size(works_out + [entry], lim, cost) > budget:
+            continue                          # 这条 work 连现行都装不下 → 跳过它
+        total_ev += 1
+        for exp_row, exp_ev in cand["pairs"]:
+            if len(entry["expired"]) >= lim["max_expired"]:
+                break
+            if total_ev + 1 > lim["max_evidence"]:
+                break
+            trial = {
+                "work": entry["work"],
+                "current": entry["current"],
+                "expired": entry["expired"] + [exp_row],
+                "as_of": entry["as_of"],
+                "evidence": entry["evidence"] + [exp_ev],
+            }
+            if _header_size(works_out + [trial], lim, cost) > budget:
+                break                         # 预算不够 → 更早的已作废也不给了
+            entry, total_ev = trial, total_ev + 1
+        works_out.append(entry)
+    if not works_out:
+        return None
+    return {"works": works_out, "n_works": len(works_out),
+            "n_evidence": total_ev, "snippet_chars": lim["snippet"],
+            "cost": cost, "note": _NOTE}
+
+
+def _new_stats() -> dict:
+    import time
+    return {"db_connects": 0, "file_reads": 0, "state_calls": 0,
+            "t0": time.perf_counter(), "_files": {}}
+
+
+def _finish_stats(stats: dict) -> dict:
+    import time
+    return {"db_connects": stats["db_connects"], "file_reads": stats["file_reads"],
+            "state_calls": stats["state_calls"],
+            "elapsed_ms": round((time.perf_counter() - stats["t0"]) * 1000, 1)}
+
+
+# ---------------------------------------------------------------------------
+# ⑤ 对外入口
+# ---------------------------------------------------------------------------
+def attach(resp: dict) -> dict:
+    """给检索结果 dict **只加**一个 `state_header` 段；开关关时原样返回。
+
+    - 不改 `items`（条数/顺序/摘要都不动）、不动 `tokens_used`；
+    - 没有命中任何「多值 work」→ 不加这个键（不编造空状态段）；
+    - 任何异常都自己吞掉并原样返回，**绝不让检索失败**（旁路增强）。
+    """
+    if not isinstance(resp, dict):
+        return resp
+    try:
+        from services.shared import features
+        if not features.enabled("state_header"):
+            return resp
+    except Exception:                                        # noqa: BLE001
+        return resp
+    items = resp.get("items") or []
+    if not items:
+        return resp
+    try:
+        base_chars = len(json.dumps(resp, ensure_ascii=False))
+    except Exception:                                        # noqa: BLE001
+        base_chars = 0
+    stats = _new_stats()
+    try:
+        lim = _limits()
+        works = _hit_works(items, stats)
+        if not works:
+            return resp
+        cands = []
+        for work in works:
+            cand = _candidate(work, lim["snippet"], lim["max_expired"], stats)
+            if cand:
+                cands.append(cand)
+        if not cands:
+            return resp
+        cost = _finish_stats(stats)
+        sh = _fit(cands, base_chars, lim, cost)
+        if sh:
+            resp["state_header"] = sh
+    except Exception as error:                               # noqa: BLE001
+        print(f"[state_header] 跳过: {type(error).__name__}: {error}")
+    return resp
+
+
+def attach_state(state_resp: dict) -> dict:
+    """给 `memory_state` 的结果追加同一个 `state_header` 段（开关关时原样返回）。
+
+    与 `attach()` 共用状态判定和指针逻辑。区别：**状态专用入口默认不套检索正文的
+    20% 预算**（T 判据针对检索交付的 top-15 材料），只受「最多 3 个 work / 9 条证据」
+    上限约束；若要按同一口径卡，设 `LIBMEM_STATE_HEADER_STATE_BUDGET=0.20` 即可
+    （卡的话，3k 字符的 state 结果基本装不下 1 条 600 字片段 → 宁可不给）。
+    """
+    if not isinstance(state_resp, dict):
+        return state_resp
+    try:
+        from services.shared import features
+        if not features.enabled("state_header"):
+            return state_resp
+    except Exception:                                        # noqa: BLE001
+        return state_resp
+    if not state_resp.get("found") or not state_resp.get("work"):
+        return state_resp
+    stats = _new_stats()
+    try:
+        lim = _limits()
+        cand = _candidate_from_state(state_resp, lim["snippet"],
+                                     lim["max_expired"], stats)
+        if not cand:
+            return state_resp
+        cost = _finish_stats(stats)
+        # 默认 0 = 不限额（只受条数上限）；>0 时按 T 同口径卡状态入口。
+        try:
+            ratio = float(os.environ.get("LIBMEM_STATE_HEADER_STATE_BUDGET", "0") or 0)
+        except Exception:                                    # noqa: BLE001
+            ratio = 0.0
+        if ratio > 0:
+            try:
+                base_chars = len(json.dumps(state_resp, ensure_ascii=False))
+            except Exception:                                # noqa: BLE001
+                base_chars = 0
+            lim = dict(lim, budget=max(0.0, min(ratio, 1.0)))
+        else:
+            base_chars = 10 ** 9
+        sh = _fit([cand], base_chars, lim, cost)
+        if sh:
+            state_resp["state_header"] = sh
+    except Exception as error:                               # noqa: BLE001
+        print(f"[state_header] 跳过: {type(error).__name__}: {error}")
+    return state_resp

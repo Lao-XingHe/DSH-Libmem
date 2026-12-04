@@ -379,6 +379,17 @@ def memory_search(query: str, top_k: int = 20, depth: str = "L1",
                 }
     except Exception:                                    # noqa: BLE001
         pass                                             # 旁路增强，坏了不能让检索失败
+
+    # ★ 1.5.0（2026-12-04，三项交付书 WP3.2）：**读路径状态头**（默认关）。
+    #   对命中条目涉及的 work 键附「现行/已作废 + 生效日期 + 依据指针」。
+    #   硬边界：只加 `state_header` 一段，不动 items/条数/排序/tokens_used；
+    #   开关关时 attach() 原样返回 → 交付逐字回到 1.4.x（回滚：features.state_header=false）。
+    #   任何异常都吞掉：状态头是旁路增强，坏了绝不能让检索失败。
+    try:
+        from services.B6_map_protocol import state_header as _state_header
+        out = _state_header.attach(out)
+    except Exception:                                    # noqa: BLE001
+        pass                                             # 旁路增强，坏了不能让检索失败
     return out
 
 
@@ -1431,7 +1442,7 @@ def authority_build(dry_run: bool = True) -> dict:
     return A.build_private(dry_run=dry_run)
 
 
-def memory_state(work: str, limit: int = 20) -> dict:
+def memory_state(work: str, limit: int = 20, include_header: bool = True) -> dict:
     """**现在是什么状态** —— 一个作品当前有效的那条 + 沿革 + 证据。
 
     ★ 2026-11-03（沿革）：这是整套改造里**唯一能回答"现在是多少"**的入口。
@@ -1446,9 +1457,21 @@ def memory_state(work: str, limit: int = 20) -> dict:
     Args:
         work: 作品键（一般是该条的主主题词，例如 `自动记录`、`守护进程`）。
         limit: 最多回多少条历史。
+        include_header: 状态头（`state_header` 段，每个断言带依据指针）。默认 True，
+            但**开关关着时（features.state_header=False，默认）完全不加字段** ——
+            输出与 1.4.x 逐字一致。回滚：features.state_header=false。
     """
     from services.B8_catalog import succession as _succ
-    return _succ.state(work, limit=limit)
+    out = _succ.state(work, limit=limit)
+    if include_header:
+        # ★ 1.5.0（WP3.2）：状态专用入口也接同一段「现行/已作废 + 依据指针」。
+        #   旁路增强，任何异常吞掉；开关关时 attach_state 原样返回。
+        try:
+            from services.B6_map_protocol import state_header as _state_header
+            out = _state_header.attach_state(out)
+        except Exception:                                # noqa: BLE001
+            pass
+    return out
 
 
 def memory_state_stats() -> dict:
