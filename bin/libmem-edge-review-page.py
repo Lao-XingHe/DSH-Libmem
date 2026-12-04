@@ -1,29 +1,18 @@
-r"""WP3.1 沿革边抽检 · 网页生成器（2026-12-04）
+r"""WP3.1 沿革边抽检 · 网页生成器（2026-12-04，v2 讲人话版）
 
-**用途**：把「候选真换值边」做成一个可在浏览器里逐条点选（真换值 / 假链 / 拿不准）的页面。
-用户标完保存到文件夹，我再跑 `--score <文件夹>` 算真换值率（交付书 §3.3 #1：抽检 ≥30 条、≥80%）。
+**用途**：把「候选真换值边」做成浏览器里逐条点选的页面（改了 / 没改 / 拿不准）。
+用户标完保存到文件夹，我再跑 `--score <文件夹>` 算真换值率（交付书 §3.3 #1）。
 
 **怎么抽样（写死、可复现）**
-============================
-* 锚点 2 条：定稿复核里已知的「1 真（重排模型选型）+ 1 假（Electron，已撤回）」——
-  用来校准用户判断与我们的记录是否一致。
-* 候选池 28 条：`scratch/libmem-wp/workkey-extract/candidate-edges.csv`（LLM 抽三元组 + 四条规则合成，
-  共 57 条）随机抽 28 条，固定种子 20261204。
-* 合计 30 条。真换值率 = 真换值 / 已判条数（不含「拿不准」），带 Wilson 区间。
+* 锚点 2 条放在最前（1 真 1 假），当成校准题，让用户先熟悉题型。
+* 候选池 28 条：`scratch/libmem-wp/workkey-extract/candidate-edges.csv` 随机抽（种子 20261204）。
+* 合计 30 条；真换值率 = 改了 / (改了 + 没改)，不含「拿不准」。
 
-**页面里每条给什么**
-====================
-* 对象/属性 + 旧值/新值（AI 抽的，供参考）
-* 旧条、新条的**完整摘要**（不截断）
-* 能定位到原文时给**原文片段**（用户+助手各 600 字），摘要只认事、判断要看原文
-* 「AI 初判」折叠块（默认收起，避免先入为主）
-* 键盘 1/2/3 选，←/→ 翻页，自动存 localStorage；「保存到文件夹」生成
-  `沿革边抽检-已填/`（answers.json + CSV + 给豆包.txt）
-
+**页面只问一句话**：晚的那条，有没有把早的那条改掉？
 用法：
-    python bin/libmem-edge-review-page.py                  # 生成页面
-    python bin/libmem-edge-review-page.py --serve 8799     # 生成并起本地静态服务
-    python bin/libmem-edge-review-page.py --score <文件夹>  # 标完后算真换值率
+    python bin/libmem-edge-review-page.py
+    python bin/libmem-edge-review-page.py --serve 8799
+    python bin/libmem-edge-review-page.py --score <文件夹>
 """
 from __future__ import annotations
 
@@ -62,8 +51,7 @@ def _load_memories(ids: set) -> dict:
         conn.close()
 
 
-def _orig_text(row: dict, max_chars: int = 700) -> str:
-    """按 memory_id 在 content_path 原文里定位那一行，返回 user+assistant 片段。"""
+def _orig_text(row: dict, max_chars: int = 900) -> str:
     path = (row or {}).get("content_path") or ""
     mid = (row or {}).get("memory_id") or ""
     if not path or not os.path.isfile(path) or not mid:
@@ -93,23 +81,19 @@ def _row_of(src: dict, seq: int, kind: str) -> dict:
     old_id = src.get("旧id") or src.get("旧memory_id") or ""
     new_id = src.get("新id") or src.get("新memory_id") or ""
     return {
-        "seq": seq,
-        "kind": kind,                       # anchor / candidate
-        "object": src.get("对象") or src.get("object") or "",
-        "property": src.get("属性") or src.get("property") or "",
-        "old_value": src.get("旧值") or src.get("old_value") or "",
-        "new_value": src.get("新值") or src.get("new_value") or "",
+        "seq": seq, "kind": kind,
+        "object": src.get("对象") or "",
+        "property": src.get("属性") or "",
+        "old_value": src.get("旧值") or "",
+        "new_value": src.get("新值") or "",
         "old_date": src.get("旧日期") or "",
         "new_date": src.get("新日期") or "",
-        "old_id": old_id,
-        "new_id": new_id,
+        "old_id": old_id, "new_id": new_id,
         "old_summary": (src.get("旧摘要") or "").strip(),
         "new_summary": (src.get("新摘要") or "").strip(),
-        "old_text": "",
-        "new_text": "",
-        "ai_verdict": src.get("人工判定") or src.get("规则初判") or "",
-        "ai_reason": src.get("人工备注") or src.get("规则理由") or "",
-        "source_ref": src.get("来源") or "",
+        "old_text": "", "new_text": "",
+        "ai_verdict": src.get("人工判定") or "",
+        "ai_reason": src.get("人工备注") or "",
     }
 
 
@@ -124,7 +108,6 @@ def _wilson(k: float, n: int, z: float = 1.96):
 
 
 def build_rows() -> list[dict]:
-    # 锚点来自定稿复核
     anchors = []
     fix = list(csv.DictReader(open(os.path.join(OUT_DIR, "沿革边复核-定稿.csv"), encoding="utf-8-sig")))
     by_seq = {r["序号"]: r for r in fix}
@@ -133,23 +116,20 @@ def build_rows() -> list[dict]:
         row = _row_of({"旧id": r["旧memory_id"], "新id": r["新memory_id"],
                        "旧日期": r["旧日期"], "新日期": r["新日期"],
                        "旧摘要": r["旧摘要"], "新摘要": r["新摘要"],
-                       "人工判定": r["人工判定"],
-                       "人工备注": "锚点：" + (r.get("人工备注") or "")[:180],
+                       "人工判定": r["人工判定"], "人工备注": r.get("人工备注") or "",
                        "对象": "重排模型" if seq == "9" else "Electron 打包形态",
                        "属性": "选型" if seq == "9" else "打包方式"}, 0, kind)
         anchors.append(row)
-
-    # 候选池随机抽 28
     cand = list(csv.DictReader(open(os.path.join(SCRATCH, "workkey-extract", "candidate-edges.csv"),
                                     encoding="utf-8-sig")))
     rng = random.Random(SEED)
     picked = rng.sample(cand, min(N_CANDIDATE, len(cand)))
-    rows = anchors + [_row_of(r, 0, "candidate") for r in picked]
-    rng.shuffle(rows)                     # 打散，锚点不固定在前
+    candidates = [_row_of(r, 0, "candidate") for r in picked]
+    rng.shuffle(candidates)
+    rows = anchors + candidates            # 锚点固定在前两条，先熟悉题型
     for i, r in enumerate(rows, 1):
         r["seq"] = i
 
-    # 补摘要与原文
     ids = set()
     for r in rows:
         ids |= {r["old_id"], r["new_id"]}
@@ -167,17 +147,16 @@ def build_rows() -> list[dict]:
 TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>沿革边抽检 · 30 条</title>
+<title>记忆对错抽检 · 30 对</title>
 <style>
 :root{--bg:#0f1419;--card:#161b22;--card2:#1b2430;--line:#2a3441;--fg:#e6edf3;--dim:#9aa7b4;
 --blue:#58a6ff;--green:#3fb950;--red:#f85149;--amber:#d29922}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
 .top{display:flex;align-items:center;gap:14px;padding:10px 22px;border-bottom:1px solid var(--line);
 background:#11161c;position:sticky;top:0;z-index:9}
 .brand{font-weight:700;letter-spacing:.5px}
 .brand small{color:var(--dim);font-weight:400;margin-left:8px}
-.fill{flex:1}
 .bar{height:6px;background:#222b36;border-radius:3px;width:220px;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:var(--green);transition:width .2s}
 .pcount{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -185,39 +164,41 @@ background:#11161c;position:sticky;top:0;z-index:9}
 padding:8px 14px;font-size:14px;cursor:pointer}
 .btn:hover{border-color:var(--blue)}
 .btn.primary{background:var(--green);border-color:var(--green);color:#06220d;font-weight:700}
-.btn.small{padding:5px 10px;font-size:13px}
 .roundbar{padding:9px 22px;background:rgba(88,166,255,.10);border-bottom:1px solid var(--line);font-size:13px}
 .roundbar b{color:var(--blue)}
-main{max-width:1180px;margin:0 auto;padding:22px}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:16px}
-.panel h2{margin:0 0 8px;font-size:17px}
+main{max-width:1120px;margin:0 auto;padding:22px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-bottom:16px}
+.panel h2{margin:0 0 10px;font-size:20px}
 .muted{color:var(--dim);font-size:13px}
 .tag{display:inline-block;font-size:12px;padding:2px 9px;border-radius:20px;border:1px solid var(--line);color:var(--dim)}
-.seq{font-size:13px;color:var(--dim);font-variant-numeric:tabular-nums}
-.obj{font-size:18px;font-weight:700}
-.obj em{font-style:normal;color:var(--blue)}
-.qa{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
-.side{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.side h4{margin:0 0 6px;font-size:12px;color:var(--dim);font-weight:600;letter-spacing:.4px}
-.side .date{font-size:12px;color:var(--amber);margin-bottom:4px}
-.side .sum{font-size:14px}
-.side details{margin-top:8px}
-.side summary{cursor:pointer;color:var(--blue);font-size:12px}
+.ex{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:10px 0}
+.ex b{color:var(--blue)}
+.ex .q{color:var(--dim);font-size:13px;margin-top:4px}
+.seq{font-size:14px;color:var(--dim);font-variant-numeric:tabular-nums}
+.qa{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px}
+.side{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:14px 16px;position:relative}
+.side h4{margin:0 0 2px;font-size:15px;color:var(--fg)}
+.side .date{font-size:13px;color:var(--amber);margin-bottom:8px}
+.side .sum{font-size:15px;line-height:1.7}
 .side .orig{white-space:pre-wrap;font-size:13px;color:#c9d4de;background:#0d1217;border:1px solid var(--line);
-border-radius:8px;padding:10px;margin-top:8px;max-height:340px;overflow:auto}
-.qtitle{font-size:15px;margin:18px 0 10px;font-weight:600}
+border-radius:8px;padding:10px 12px;margin-top:10px;max-height:300px;overflow:auto}
+.side .more{margin-top:6px}
+.side .more summary{cursor:pointer;color:var(--blue);font-size:12px}
+.qtitle{font-size:19px;margin:22px 0 6px;font-weight:700}
+.hint{color:var(--dim);font-size:13px;margin:0 0 14px}
+.hint b{color:var(--fg)}
 .answers{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
-.ans{text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--card2);
-cursor:pointer;color:var(--fg);font-size:15px}
-.ans b{display:block;font-size:15px;margin-bottom:2px}
-.ans small{color:var(--dim);font-size:12px;display:block}
-.ans[data-v="真换值"]:hover{border-color:var(--green)}
-.ans[data-v="假链"]:hover{border-color:var(--red)}
+.ans{text-align:left;padding:14px 16px;border-radius:10px;border:1px solid var(--line);background:var(--card2);
+cursor:pointer;color:var(--fg)}
+.ans b{display:block;font-size:17px;margin-bottom:3px}
+.ans small{color:var(--dim);font-size:12px;display:block;line-height:1.45}
+.ans[data-v="改了"]:hover{border-color:var(--green)}
+.ans[data-v="没改"]:hover{border-color:var(--red)}
 .ans[data-v="拿不准"]:hover{border-color:var(--amber)}
-.ans.sel[data-v="真换值"]{border-color:var(--green);background:rgba(63,185,80,.12)}
-.ans.sel[data-v="假链"]{border-color:var(--red);background:rgba(248,81,73,.12)}
+.ans.sel[data-v="改了"]{border-color:var(--green);background:rgba(63,185,80,.12)}
+.ans.sel[data-v="没改"]{border-color:var(--red);background:rgba(248,81,73,.12)}
 .ans.sel[data-v="拿不准"]{border-color:var(--amber);background:rgba(210,153,34,.12)}
-.note{margin-top:12px;width:100%;background:#0d1217;border:1px solid var(--line);border-radius:8px;
+.note{margin-top:14px;width:100%;background:#0d1217;border:1px solid var(--line);border-radius:8px;
 color:var(--fg);padding:9px 12px;font:14px/1.5 inherit;resize:vertical;min-height:44px}
 .foot{display:flex;align-items:center;gap:12px;margin-top:16px}
 .foot .muted{margin-left:auto}
@@ -231,28 +212,37 @@ kbd{background:#0d1217;border:1px solid var(--line);border-radius:5px;padding:0 
 @media(max-width:800px){.qa{grid-template-columns:1fr}.answers{grid-template-columns:1fr}}
 </style></head><body>
 <header class="top">
-  <div class="brand">WP3.1 沿革边抽检 <small>30 条 · 真换值率</small></div>
+  <div class="brand">记忆对错抽检 <small>30 对 · 改没改</small></div>
   <div class="bar"><i id="bar"></i></div><div class="pcount" id="pcount">0/30</div>
   <button class="btn primary" id="save">保存到文件夹</button>
 </header>
 <div id="roundbar" class="roundbar" hidden></div>
 <main>
   <section id="intro" class="panel">
-    <h2>开始之前：只看一件事</h2>
-    <p><b>这两条记忆，是不是「同一件东西的同一个属性」的值，被后一条改掉了？</b></p>
-    <ul>
-      <li><b>真换值</b>：同一个对象、同一个属性，后一条明确把值改了（如「每 3 小时」→「每 30 分钟」、「用 bge」→「换 Qwen3」）。</li>
-      <li><b>假链</b>：只是同主题/同词出现、讲的是不同事；或者只是复述同一方案；或者值根本没变。</li>
-      <li><b>拿不准</b>：两条原文都看了还是定不了 —— 选这个，不要硬猜。</li>
-    </ul>
-    <p class="muted">建议：先看摘要，再点「看原文」核对；两边的原文和日期都给了。共 30 条，标完自动存，可随时点右上角保存到文件夹。</p>
-    <p class="muted">键盘：<kbd>1</kbd> 真换值 · <kbd>2</kbd> 假链 · <kbd>3</kbd> 拿不准 · <kbd>←</kbd><kbd>→</kbd> 翻页。</p>
-    <p><button class="btn primary" id="start">开始抽检</button></p>
+    <h2>这是一道很简单的题：<u>晚的那条，有没有把早的那条改掉？</u></h2>
+    <p>每个题给你两条记忆：一条早的、一条晚的。你只需要回答：<b>晚的那条，是不是把早的那条说的「同一件事」改了？</b></p>
+    <div class="ex"><b>例 1 · 改了</b><br>
+      早：「重排模型最终选 <b>Qwen3-Reranker-0.6B</b>」<br>
+      晚：「实测后推翻，最终决定不换模型，<b>保留 bge-reranker-v2-m3</b>」<br>
+      <div class="q">同一个东西（重排模型选哪个），晚的把早的决定换掉了 → 点「改了」。</div></div>
+    <div class="ex"><b>例 2 · 没改</b><br>
+      早：「书房 OS 只有 319KB，体积小，适合当宣传素材」<br>
+      晚：「书房 OS v0.1 准备面世，前端 UI 已就绪」<br>
+      <div class="q">两条说的不是同一件事（一个是体积/素材，一个是发布进度）→ 点「没改」。</div></div>
+    <div class="ex"><b>例 3 · 没改（只是又说了一遍）</b><br>
+      早：「决定用 v2 方案（分块入库）替代 v1」<br>
+      晚：「决定采用 v2 方案（分块入库）」<br>
+      <div class="q">同一个结论说了两遍，值没变 → 点「没改」。</div></div>
+    <p class="muted">判断顺序：① 两条是不是在说同一个东西的同一件事？ → ② 晚的那条的结论/数字和早的不一样吗？<br>
+      两个都是「是」= 改了；不是同一个东西 = 没改；看完原文还分不清 = 拿不准（选这个不丢人，不要硬猜）。</p>
+    <p class="muted">最前面 2 对是我已知答案的「校准题」，你可以照常判；后面 28 对是随机抽的。
+      建议点开「看原话」核对，摘要可能写得偏。键盘：<kbd>1</kbd> 改了 · <kbd>2</kbd> 没改 · <kbd>3</kbd> 拿不准 · <kbd>←</kbd><kbd>→</kbd> 翻页。</p>
+    <p><button class="btn primary" id="start">开始（共 30 对）</button></p>
   </section>
   <section id="quiz" class="hidden"></section>
   <section id="done" class="panel done hidden">
     <h2>标完了 ✅</h2>
-    <p class="muted">点右上角「保存到文件夹」把结果交给我；也可直接下载。</p>
+    <p class="muted">点右上角「保存到文件夹」把结果交给我；也可以直接下载。</p>
     <p><button class="btn primary" id="save2">保存到文件夹</button></p>
   </section>
 </main>
@@ -260,43 +250,57 @@ kbd{background:#0d1217;border:1px solid var(--line);border-radius:5px;padding:0 
 <script>
 var DATA = JSON.parse(document.getElementById('data').textContent);
 var rows = DATA.rows, meta = DATA.meta;
-var LS_KEY = 'libmem-edge-review-v1-' + meta.version;
+var LS_KEY = 'libmem-edge-review-v2-' + meta.version;
 var state = {};
 try { state = JSON.parse(localStorage.getItem(LS_KEY) || '{}') || {}; } catch(e){ state = {}; }
 var idx = 0;
 document.getElementById('roundbar').innerHTML = meta.banner;
 document.getElementById('roundbar').hidden = false;
-
 function $(id){ return document.getElementById(id); }
-function pcount(){ var n=0; rows.forEach(function(r){ if(state[r.seq]) n++; }); return n; }
+function pcount(){ var n=0; rows.forEach(function(r){ if(state[r.seq] && state[r.seq].v) n++; }); return n; }
 function persist(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){} }
 function refreshBar(){ var n=pcount(); $('bar').style.width=(n/rows.length*100)+'%'; $('pcount').textContent=n+'/'+rows.length; }
-
 function esc(s){ return (s||'').replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+function sideHTML(who, date, summary, text, value, open){
+  var h = '<div class="side"><h4>' + who + '</h4>';
+  if (date) h += '<div class="date">' + esc(date) + '</div>';
+  h += '<div class="sum">' + (summary ? esc(summary) : '<span class="muted">（没有摘要）</span>') + '</div>';
+  if (text) {
+    var head = text.slice(0, 260);
+    h += '<div class="orig">' + esc(head) + (text.length > 260 ? '…' : '') + '</div>';
+    if (text.length > 260) h += '<details class="more"><summary>展开完整原话（共 ' + text.length + ' 字）</summary><div class="orig">' + esc(text) + '</div></details>';
+  }
+  if (value) h += '<div class="muted" style="margin-top:8px">AI 从这句里抽到的值：' + esc(value) + '</div>';
+  return h + '</div>';
+}
+function ansHTML(v, label, sub){
+  return '<button class="ans" data-v="' + v + '"><b>' + label + '</b><small>' + sub + '</small></button>';
+}
 
 function render(){
   var r = rows[idx], s = state[r.seq];
-  var h = '';
-  h += '<div class="panel">';
+  var h = '<div class="panel">';
   h += '<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">';
-  h += '<span class="seq">' + (idx+1) + ' / ' + rows.length + '</span>';
-  h += '<span class="obj">' + esc(r.object) + ' <em>· ' + esc(r.property) + '</em></span>';
-  h += '<span class="tag">' + (r.kind.indexOf('anchor')===0 ? '锚点' : '候选') + '</span>';
+  h += '<span class="seq">第 ' + (idx+1) + ' 对 / 共 ' + rows.length + ' 对</span>';
+  h += '<span class="tag">' + (r.kind.indexOf('anchor')===0 ? '校准题' : '随机抽') + '</span>';
   h += '</div>';
   h += '<div class="qa">';
-  h += sideHTML('旧条（被取代的那条）', r.old_date, r.old_summary, r.old_text, r.old_value);
-  h += sideHTML('新条（后来那条）', r.new_date, r.new_summary, r.new_text, r.new_value);
+  h += sideHTML('① 早的那条', r.old_date, r.old_summary, r.old_text, r.old_value);
+  h += sideHTML('② 晚的那条', r.new_date, r.new_summary, r.new_text, r.new_value);
   h += '</div>';
-  h += '<div class="qtitle">这两条是「同一对象 + 同一属性 + 值被后一条改了」吗？</div>';
+  h += '<div class="qtitle">晚的那条，有没有把早的那条改掉？</div>';
+  h += '<p class="hint">先看两条是不是在说<b>同一个东西的同一件事</b>（同一个模型、同一个配置、同一个方案…）；再看晚的那条结论/数字是不是和早的不一样。</p>';
   h += '<div class="answers">';
-  h += ansHTML('真换值','是真换值：值被后一条推翻/改掉','真换值',s);
-  h += ansHTML('假链','不是：同主题不同事、复述、或值没变','假链',s);
-  h += ansHTML('拿不准','两条都看了，还是定不了','拿不准',s);
+  h += ansHTML('改了','改了','同一个东西，晚的把结论/数字换掉了');
+  h += ansHTML('没改','没改','不是同一件事，或只是把同一件事又说了一遍');
+  h += ansHTML('拿不准','拿不准','看完原话还是分不清（不硬猜）');
   h += '</div>';
-  h += '<textarea class="note" id="note" placeholder="备注（可选，比如：这其实是同一个方案说了两遍）">' + esc((s&&s.note)||'') + '</textarea>';
-  h += '<details class="ai"><summary>AI 初判（参考，可能会错，别被带偏）</summary><div class="box">' + esc(r.ai_verdict || '无') + (r.ai_reason ? '：' + esc(r.ai_reason) : '') + '</div></details>';
-  h += '<div class="foot"><button class="btn" id="prev">← 上一条</button><button class="btn" id="next">下一条 →</button>';
-  h += '<span class="muted">' + (s ? '这条已标：' + esc(s.v) : '还没标') + '</span></div>';
+  h += '<textarea class="note" id="note" placeholder="备注（可选）">' + esc((s&&s.note)||'') + '</textarea>';
+  h += '<details class="ai"><summary>AI 认为这一对在比什么（可能抽错，以原话为准）</summary><div class="box">'
+     + esc(r.object) + ' · ' + esc(r.property) + '（AI 初判：' + esc(r.ai_verdict||'无') + '）</div></details>';
+  h += '<div class="foot"><button class="btn" id="prev">← 上一对</button><button class="btn" id="next">下一对 →</button>';
+  h += '<span class="muted">' + (s && s.v ? '已标：' + esc(s.v) : '还没标') + '</span></div>';
   h += '</div>';
   $('quiz').innerHTML = h;
   $('quiz').classList.remove('hidden');
@@ -305,22 +309,8 @@ function render(){
   for (var i=0;i<sel.length;i++) (function(btn){ btn.addEventListener('click', function(){ pick(btn.getAttribute('data-v')); }); })(sel[i]);
   $('prev').addEventListener('click', function(){ go(-1); });
   $('next').addEventListener('click', function(){ go(1); });
-  $('note').addEventListener('input', function(e){ var st=state[r.seq]||(state[r.seq]={v:''}); st.note=e.target.value; persist(); });
-  if (s && idx === rows.length-1) maybeDone();
+  $('note').addEventListener('input', function(e){ var st=state[r.seq]||(state[r.seq]={}); st.note=e.target.value; persist(); });
   refreshBar();
-}
-function sideHTML(title, date, summary, text, value){
-  var h = '<div class="side"><h4>' + title + '</h4>';
-  if (date) h += '<div class="date">' + esc(date) + '</div>';
-  h += '<div class="sum">' + (summary ? esc(summary) : '<span class="muted">（无摘要）</span>') + '</div>';
-  if (text) h += '<details><summary>看原文（前 700 字）</summary><div class="orig">' + esc(text) + '</div></details>';
-  if (value) h += '<div class="muted" style="margin-top:8px">AI 抽的值：' + esc(value) + '</div>';
-  h += '</div>';
-  return h;
-}
-function ansHTML(v, label, sub, s){
-  var cls = 'ans' + (s && s.v === v ? ' sel' : '');
-  return '<button class="' + cls + '" data-v="' + v + '"><b>' + label + '</b><small>' + sub + '</small></button>';
 }
 function pick(v){
   var r = rows[idx];
@@ -332,28 +322,23 @@ function pick(v){
 }
 function go(d){ var n=idx+d; if(n<0||n>=rows.length) return; idx=n; render(); }
 function maybeDone(){
-  var n = pcount();
-  if (n < rows.length) return;
-  $('quiz').classList.add('hidden'); $('done').classList.remove('hidden'); $('intro').classList.add('hidden');
+  if (pcount() < rows.length) return;
+  $('quiz').classList.add('hidden'); $('done').classList.remove('hidden');
 }
 
 function exportFolder(){
   var payload = buildPayload();
   if (window.showDirectoryPicker) {
     window.showDirectoryPicker({ mode: 'readwrite' }).then(function(dir){
-      return dir.getDirectoryHandle('沿革边抽检-已填', { create: true }).then(function(sub){
-        return writeAll(sub, payload);
-      });
+      return dir.getDirectoryHandle('沿革边抽检-已填', { create: true }).then(function(sub){ return writeAll(sub, payload); });
     }).then(function(){ alert('已保存到文件夹：沿革边抽检-已填/'); })
     .catch(function(e){ if (String(e).indexOf('AbortError')<0) { alert('保存失败，改用下载：' + e); download(payload); } });
   } else { download(payload); }
 }
 function writeAll(dir, payload){
-  var files = [
-    ['answers.json', JSON.stringify(payload, null, 2)],
-    ['沿革边抽检-30条-已填.csv', payload.csv],
-    ['给豆包.txt', payload.txt]
-  ];
+  var files = [['answers.json', JSON.stringify(payload, null, 2)],
+               ['沿革边抽检-30条-已填.csv', payload.csv],
+               ['给豆包.txt', payload.txt]];
   return files.reduce(function(p, f){
     return p.then(function(){ return dir.getFileHandle(f[0], {create:true}).then(function(fh){
       return fh.createWritable().then(function(w){ return w.write(f[1]).then(function(){ return w.close(); }); });
@@ -371,27 +356,24 @@ function download(payload){
 }
 function csvCell(s){ s = String(s==null?'':s); return '"' + s.replace(/"/g, '""') + '"'; }
 function buildPayload(){
-  var lines = ['序号,对象,属性,旧条日期,新条日期,旧摘要,新摘要,AI初判,人工判定,人工备注,来源,旧id,新id'];
+  var lines = ['序号,早条日期,晚条日期,早条摘要,晚条摘要,AI认为在比什么,AI初判,我的判断,备注,类型,早id,晚id'];
   rows.forEach(function(r){
     var s = state[r.seq] || {};
-    lines.push([r.seq, r.object, r.property, r.old_date, r.new_date, r.old_summary, r.new_summary,
-      r.ai_verdict, s.v || '', s.note || '', r.kind, r.old_id, r.new_id].map(csvCell).join(','));
+    lines.push([r.seq, r.old_date, r.new_date, r.old_summary, r.new_summary,
+      r.object + '·' + r.property, r.ai_verdict, s.v || '', s.note || '', r.kind, r.old_id, r.new_id].map(csvCell).join(','));
   });
-  var txt = '沿革边抽检结果\n'
-    + '数据集：' + meta.title + '\n'
-    + '已标：' + pcount() + ' / ' + rows.length + '\n'
-    + '判据：真换值=同对象+同属性+值被后一条改了；假链=同主题不同事/复述/值没变；拿不准=定不了。\n'
-    + '保存时间：' + new Date().toLocaleString('zh-CN') + '\n';
-  return { meta: meta, answers: state, rowCount: rows.length, answered: pcount(), csv: lines.join('\n'), txt: txt,
-           savedAt: new Date().toISOString() };
+  var txt = '记忆对错抽检结果\n数据集：' + meta.title + '\n已标：' + pcount() + ' / ' + rows.length
+    + '\n题目：晚的那条，有没有把早的那条改掉？（改了/没改/拿不准）\n保存时间：' + new Date().toLocaleString('zh-CN') + '\n';
+  return { meta: meta, answers: state, rowCount: rows.length, answered: pcount(),
+           csv: lines.join('\n'), txt: txt, savedAt: new Date().toISOString() };
 }
 $('start').addEventListener('click', function(){ render(); });
 $('save').addEventListener('click', exportFolder);
 $('save2').addEventListener('click', exportFolder);
 document.addEventListener('keydown', function(e){
   if (e.target.tagName === 'TEXTAREA') return;
-  if (e.key === '1') pick('真换值');
-  else if (e.key === '2') pick('假链');
+  if (e.key === '1') pick('改了');
+  else if (e.key === '2') pick('没改');
   else if (e.key === '3') pick('拿不准');
   else if (e.key === 'ArrowLeft') go(-1);
   else if (e.key === 'ArrowRight') go(1);
@@ -407,62 +389,60 @@ def _score(folder: str) -> int:
     data = json.load(open(path, encoding="utf-8-sig"))
     answers = data.get("answers") or {}
     rows = build_rows()
-    real = fake = unsure = 0
-    detail = []
+    changed = same = unsure = 0
     for r in rows:
-        a = answers.get(str(r["seq"])) or {}
-        v = (a.get("v") or "").strip()
-        detail.append((r["seq"], r["kind"], v))
-        if v == "真换值":
-            real += 1
-        elif v == "假链":
-            fake += 1
+        v = ((answers.get(str(r["seq"])) or {}).get("v") or "").strip()
+        if v == "改了":
+            changed += 1
+        elif v == "没改":
+            same += 1
         elif v == "拿不准":
             unsure += 1
-    judged = real + fake
-    print(f"已判 {judged} 条 = 真换值 {real} + 假链 {fake}；拿不准 {unsure}")
+    judged = changed + same
+    print(f"已判 {judged} 条 = 改了 {changed} + 没改 {same}；拿不准 {unsure}")
     if judged == 0:
         print("❌ 没有已判样本")
         return 1
-    rate = real / judged
-    lo, hi = _wilson(real, judged)
-    print(f"真换值率 = {real}/{judged} = {rate:.1%}  Wilson 95% [{lo:.1%}, {hi:.1%}]")
-    verdict = "✅ 达标（≥80%）" if judged >= 30 and rate >= 0.80 else (
-        "⚠️ 已判样本不足 30 条，只报区间" if judged < 30 else "❌ 未达标（<80%），按交付书报实际值")
-    print(verdict)
+    rate = changed / judged
+    lo, hi = _wilson(changed, judged)
+    print(f"真换值率 = {changed}/{judged} = {rate:.1%}  Wilson 95% [{lo:.1%}, {hi:.1%}]")
+    if judged >= 30 and rate >= 0.80:
+        print("✅ 达标（≥80%）")
+    elif judged < 30:
+        print(f"⚠️ 已判样本不足 30 条（{judged}），只报区间")
+    else:
+        print("❌ 未达标（<80%），按交付书报实际值")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="WP3.1 沿革边抽检网页")
+    ap = argparse.ArgumentParser(description="WP3.1 沿革边抽检网页（讲人话版）")
     ap.add_argument("--out", default=os.path.join(OUT_DIR, "沿革边抽检-30条.html"))
-    ap.add_argument("--serve", type=int, default=0, help="生成后起本地静态服务（端口）")
-    ap.add_argument("--score", metavar="FOLDER", help="标完后算真换值率")
+    ap.add_argument("--serve", type=int, default=0)
+    ap.add_argument("--score", metavar="FOLDER")
     args = ap.parse_args()
     if args.score:
         return _score(args.score)
-
     rows = build_rows()
-    # 数据版本：让浏览器缓存/旧进度不串
     import hashlib
     version = hashlib.md5(json.dumps([r["old_id"] + r["new_id"] for r in rows],
                                      ensure_ascii=False).encode()).hexdigest()[:8]
     meta = {
-        "title": "WP3.1 沿革边抽检（30 条）",
+        "title": "记忆对错抽检（30 对）",
         "version": version,
-        "banner": ("<b>WP3.1 沿革边抽检 · 30 条</b> —— 判断「两条记忆是不是同一对象同一属性的值被后一条改了」。"
-                   "锚点 2 条 + 候选池随机 28 条（种子 20261204）。标完点右上角保存到文件夹。"),
+        "banner": ("<b>只看一件事：晚的那条，有没有把早的那条改掉？</b> —— 改了 / 没改 / 拿不准。"
+                   "最前 2 对是校准题，后面 28 对随机抽；标完点右上角「保存到文件夹」。"),
     }
     html = TEMPLATE.replace("__DATA__", json.dumps({"meta": meta, "rows": rows}, ensure_ascii=False))
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
     print(f"✅ 抽检页已生成：{args.out}")
-    print(f"   共 {len(rows)} 条（锚点 {sum(1 for r in rows if r['kind'].startswith('anchor'))} + "
-          f"候选 {sum(1 for r in rows if r['kind'] == 'candidate')}）；有原文 {sum(1 for r in rows if r['old_text'] or r['new_text'])} 条")
+    print(f"   共 {len(rows)} 对（锚点 {sum(1 for r in rows if r['kind'].startswith('anchor'))} + "
+          f"候选 {sum(1 for r in rows if r['kind']=='candidate')}）；有原文 {sum(1 for r in rows if r['old_text'] or r['new_text'])} 对")
     if args.serve:
-        import http.server
         import functools
+        import http.server
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.path.dirname(args.out))
         print(f"   服务：http://127.0.0.1:{args.serve}/{os.path.basename(args.out)}")
         http.server.ThreadingHTTPServer(("127.0.0.1", args.serve), handler).serve_forever()
