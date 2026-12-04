@@ -23,6 +23,9 @@
   `bin/libmem-workkey-extract.py`（本地模型辅助抽三元组）、
   `bin/libmem-workkey-edges.py`（四条规则合成候选边）。
 - **WP2 人工抽检工具**：`bin/libmem-repeat-review.py`（重复交代误报率抽检 + 复算）。
+- **WP3.1 写表**：`succession_v2` 表 + `bin/libmem-workkey-apply.py`（四条判据校验、幂等、
+  不碰旧 `succession`）；已写入 2 条人工确认的真换值边（13/13 机制断言）。
+- **遗留清理（数据）**：删 46 条孤儿索引 + 5 条重复摘要（删前有备份），`chain_check` 归零。
 
 ### 文档
 - `docs/LibMem-三项交付书-进度-20261204.md`（WP1/WP2/WP3 逐条状态）
