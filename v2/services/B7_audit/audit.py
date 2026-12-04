@@ -22,7 +22,10 @@ def _integrity_hash(header_snapshot: str, payload_ref: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-ACTIONS = {"search", "write", "drilldown", "export", "delete"}
+# 审计动作白名单。2026-12-04（WP2 · 三项交付书 §2.2）新增 `repeat_tell`：
+# 重复交代检测事件（纯规则，零 LLM）落审计，供产品度量回算/计数。**只加不改**：
+# 原有 5 个动作与 `log()` / hash 语义逐字未动；非白名单动作本来就只跳过不报错。
+ACTIONS = {"search", "write", "drilldown", "export", "delete", "repeat_tell"}
 
 
 class AuditLogger:
