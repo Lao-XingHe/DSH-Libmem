@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """B6 · 读路径「状态头」—— 现行/已作废 + 生效日期 + 依据指针（WP3.2，1.5.0）
 
 **它解决什么**
@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 __all__ = ["attach", "attach_state", "MAX_SNIPPET_CHARS"]
 
@@ -391,11 +392,24 @@ def _candidate(work: str, snippet_chars: int, max_expired: int, stats: dict):
 # ---------------------------------------------------------------------------
 # ④ 预算裁剪：状态段字符 ≤ 原交付字符 × 20%（T ≤ +20%）
 # ---------------------------------------------------------------------------
+def _delivery_cost(cost: dict) -> dict | None:
+    """诊断成本只在调试开关下随交付返回。
+
+    复核意见（P2-3）：`cost.elapsed_ms` 每次不同，会让同一查询的交付**不能逐字复现**，
+    还白占 20% 预算。所以默认不进交付；排查时设 `LIBMEM_STATE_HEADER_DEBUG=1`。
+    """
+    flag = (os.environ.get("LIBMEM_STATE_HEADER_DEBUG") or "").strip().lower()
+    return cost if flag in ("1", "true", "yes", "on") else None
+
+
 def _header_size(works: list, lim: dict, cost: dict) -> int:
     """状态段的实测 JSON 增量：`out` 里多出的字符数（`', "state_header": '` + 值）。"""
     sh = {"works": works, "n_works": len(works),
           "n_evidence": sum(len(w.get("evidence") or []) for w in works),
-          "snippet_chars": lim["snippet"], "cost": cost, "note": _NOTE}
+          "snippet_chars": lim["snippet"], "note": _NOTE}
+    c = _delivery_cost(cost)
+    if c is not None:
+        sh["cost"] = c
     return 18 + len(json.dumps(sh, ensure_ascii=False))
 
 
@@ -436,9 +450,12 @@ def _fit(cands: list, base_chars: int, lim: dict, cost: dict):
         works_out.append(entry)
     if not works_out:
         return None
-    return {"works": works_out, "n_works": len(works_out),
-            "n_evidence": total_ev, "snippet_chars": lim["snippet"],
-            "cost": cost, "note": _NOTE}
+    out = {"works": works_out, "n_works": len(works_out),
+           "n_evidence": total_ev, "snippet_chars": lim["snippet"], "note": _NOTE}
+    c = _delivery_cost(cost)
+    if c is not None:
+        out["cost"] = c
+    return out
 
 
 def _new_stats() -> dict:
@@ -485,8 +502,12 @@ def attach(resp: dict) -> dict:
         works = _hit_works(items, stats)
         if not works:
             return resp
+        # ★ 复核修复（reviewer P1-1）：候选计算要受 max_works 约束。
+        #   原实现按命中顺序给**每个**多值 work 都跑一次 `succession.state()`；
+        #   50 条各属不同 work 时实测 117ms / 101 条 DB 连接。这里先截到 max_works，
+        #   再逐个算候选 —— 最坏 3 次 state()，与 `_fit` 的实际容量一致（多算也没用）。
         cands = []
-        for work in works:
+        for work in works[: lim["max_works"]]:
             cand = _candidate(work, lim["snippet"], lim["max_expired"], stats)
             if cand:
                 cands.append(cand)
@@ -497,7 +518,7 @@ def attach(resp: dict) -> dict:
         if sh:
             resp["state_header"] = sh
     except Exception as error:                               # noqa: BLE001
-        print(f"[state_header] 跳过: {type(error).__name__}: {error}")
+        print(f"[state_header] 跳过: {type(error).__name__}: {error}", file=sys.stderr)
     return resp
 
 
@@ -544,5 +565,7 @@ def attach_state(state_resp: dict) -> dict:
         if sh:
             state_resp["state_header"] = sh
     except Exception as error:                               # noqa: BLE001
-        print(f"[state_header] 跳过: {type(error).__name__}: {error}")
+        print(f"[state_header] 跳过: {type(error).__name__}: {error}", file=sys.stderr)
     return state_resp
+
+
