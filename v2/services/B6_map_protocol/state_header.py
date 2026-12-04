@@ -468,6 +468,68 @@ def _v2_candidates(items: list, snippet_chars: int, max_expired: int, stats: dic
 
 
 
+def _v2_candidate_for_work(work: str, snippet_chars: int, max_expired: int, stats: dict):
+    """`memory_state(work)` 的 v2 分支：work 名 → `succession_v2` 边（匹配 对象/属性）。
+
+    复核 P1-3：不接这条会出现「search 不编、memory_state 照旧编」两种口径。
+    匹配规则：work 归一后出现在 对象、属性 或「对象·属性」里就算命中；
+    命中多条只取第一条（memory_state 是状态专用入口，一次问一个对象）。
+    """
+    from services.B8_catalog.authority import _key as auth_key
+    from services.B3_header_engine.sqlite_store import get_conn
+    want = auth_key(work or "")
+    if not want:
+        return None
+    stats["db_connects"] += 1
+    conn = get_conn()
+    try:
+        if not _table_exists(conn, "succession_v2"):
+            return None
+        rows = list(conn.execute(
+            "SELECT memory_id, superseded_by, object, property, old_value, new_value, "
+            "valid_from, superseded_at FROM succession_v2"))
+    finally:
+        conn.close()
+    edge = None
+    for r in rows:
+        obj, prop = auth_key(r[2] or ""), auth_key(r[3] or "")
+        if want and (want in obj or obj in want or want in prop or want == auth_key(f"{r[2]}·{r[3]}")):
+            edge = r
+            break
+    if edge is None:
+        return None
+    old_id, new_id, obj, prop, old_val, new_val, valid_from, superseded_at = edge
+    ptrs = _pointers([new_id, old_id], snippet_chars, stats)
+    if new_id not in ptrs or old_id not in ptrs:
+        return None
+    conn2 = _conn()
+    try:
+        summaries = {}
+        for mid, summary in conn2.execute(
+                "SELECT memory_id, summary FROM memories WHERE memory_id IN (?, ?)",
+                (old_id, new_id)):
+            summaries[mid] = summary or ""
+    finally:
+        conn2.close()
+    return {
+        "work": f"{obj}·{prop}",
+        "current": {"memory_id": new_id,
+                    "summary": _one_line(summaries.get(new_id, "")),
+                    "valid_from": str(superseded_at or "")},
+        "as_of": str(superseded_at or valid_from or ""),
+        "pairs": [(
+            {"memory_id": old_id, "summary": _one_line(summaries.get(old_id, "")),
+             "valid_from": str(valid_from or ""), "valid_to": str(superseded_at or ""),
+             "superseded_by": new_id},
+            dict(ptrs[old_id], role="expired",
+                 claim=f"已作废（{obj}/{prop}：{old_val} → {new_val}）"),
+        )],
+        "current_evidence": dict(
+            ptrs[new_id], role="current",
+            claim=f"现行（{obj}/{prop} = {new_val}）"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # ④ 预算裁剪：状态段字符 ≤ 原交付字符 × 20%（T ≤ +20%）
 # ---------------------------------------------------------------------------
@@ -631,10 +693,20 @@ def attach_state(state_resp: dict) -> dict:
     stats = _new_stats()
     try:
         lim = _limits()
-        cand = _candidate_from_state(state_resp, lim["snippet"],
-                                     lim["max_expired"], stats)
-        if not cand:
-            return state_resp
+        # ★ 复核 P1-3：workkey_v2 开时 memory_state 也走 v2（否则 search 不编、
+        #   memory_state 照旧编假沿革，两种口径）。v2 没有对应边就**不出段**，
+        #   不退回旧 `succession`（那正是假沿革来源）。
+        from services.shared import features as _features
+        if _features.enabled("workkey_v2"):
+            cand = _v2_candidate_for_work(state_resp.get("work") or "",
+                                          lim["snippet"], lim["max_expired"], stats)
+            if not cand:
+                return state_resp
+        else:
+            cand = _candidate_from_state(state_resp, lim["snippet"],
+                                         lim["max_expired"], stats)
+            if not cand:
+                return state_resp
         cost = _finish_stats(stats)
         # 默认 0 = 不限额（只受条数上限）；>0 时按 T 同口径卡状态入口。
         try:

@@ -18,6 +18,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "v2"))
+sys.stdout.reconfigure(encoding="utf-8")
 
 from services.B6_map_protocol import state_header as SH  # noqa: E402
 from services.shared import features as FEATURES  # noqa: E402
@@ -136,11 +137,35 @@ def main() -> int:
     check(add / base <= 0.20, f"T 增量 ≤20%（+{add}/{base}={add/base:.1%}）")
 
     # 5) 没有 v2 边（只有旧沿革）→ v2 开也不出段（不拿假沿革凑）
-    conn = _conn()
-    conn.execute("DELETE FROM succession_v2")
-    SH._conn = lambda: conn
+    #    复核 P2-3：原来的替身用的是被 attach 关过的连接（恒 False，空跑）。
+    #    这里每次 _conn() 都新建一个「有旧沿革、无 v2 行」的库，才是真测。
+    conn5 = _conn()
+    conn5.execute("DELETE FROM succession_v2")
+    SH._conn = lambda: conn5
     resp = SH.attach(_resp())
     check("state_header" not in resp, "v2 开、无 v2 边：不出状态段（不退回旧假沿革）")
+
+    # 5b) memory_state 也走 v2（复核 P1-3：不能 search 不编、memory_state 照编）
+    SH._conn = lambda: _conn()
+    state_resp = {"found": True, "work": "重排模型",
+                  "current": {"memory_id": NEW_ID, "summary": "新值摘要",
+                              "valid_from": "2026-11-06"},
+                  "history": [{"memory_id": OLD_ID, "summary": "旧值摘要",
+                               "is_current": 0, "superseded_by": NEW_ID,
+                               "valid_from": "2026-11-06", "valid_to": "2026-11-06"}]}
+    st = SH.attach_state(state_resp)
+    shs = st.get("state_header") or {}
+    check(bool(shs) and (shs.get("works") or [{}])[0].get("work") == "重排模型·选型",
+          "memory_state v2：附 v2 状态段（对象·属性）", json.dumps(shs, ensure_ascii=False)[:160])
+    state["workkey_v2"] = False
+    SH._conn = lambda: _conn()
+    st2 = SH.attach_state({"found": True, "work": "重排模型",
+                           "current": {"memory_id": NEW_ID, "summary": "新值摘要"},
+                           "history": []})
+    sh2 = st2.get("state_header") or {}
+    check(bool(sh2) and "·" not in str((sh2.get("works") or [{}])[0].get("work")),
+          "memory_state v2 关：仍走旧路径（无对象·属性标签）", json.dumps(sh2, ensure_ascii=False)[:160])
+    state["workkey_v2"] = True
 
     # 6) v2 表不存在 → 不崩、不出段
     SH._conn = lambda: _conn(with_v2=False)

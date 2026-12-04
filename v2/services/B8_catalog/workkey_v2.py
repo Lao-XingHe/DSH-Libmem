@@ -16,11 +16,13 @@
 
 归一化复用 `B8_catalog.authority._key`（与词表/度量同一份实现），不另写一套。
 
-**输入必须是人工确认过的边**
-============================
-本模块不做抽取、不猜——边由 `scratch/libmem-wp/workkey-review/confirmed-edges.json`
-给出（2026-12-04 从 40 条复核定稿里取 2 条真换值）。提取/候选由
-`bin/libmem-workkey-extract.py` + `bin/libmem-workkey-edges.py` 负责，确认由人做。
+**输入必须是「用户授权后确认」的边（不是逐条人工确认）**
+====================================================
+2026-12-04 用户授权「不用逐条看，按模型初判走」；随后独立复核发现 2 条里 1 条
+（Electron）是假换值 → **已撤回**。所以措辞必须是「授权按初判执行、未逐条复核」，
+灰度前仍需补 ≥30 条真人工抽检（交付书 §3.3 #1）。边由
+`scratch/libmem-wp/workkey-review/confirmed-edges.json` 给出；提取/候选由
+`bin/libmem-workkey-extract.py` + `bin/libmem-workkey-edges.py` 负责。
 
 **开关**
 ========
@@ -111,16 +113,22 @@ def apply(edges: list[dict], dry_run: bool = True, conn=None) -> dict:
         from services.B3_header_engine.sqlite_store import get_conn
         conn = get_conn()
     try:
-        ensure_table(conn)
+        # ★ 复核 P2-5：干跑不许有建表副作用（原来 dry_run 也先 ensure_table）。
+        has_table = bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='succession_v2'").fetchone())
+        if not dry_run:
+            ensure_table(conn)
         planned, refused, unchanged = [], [], 0
         for edge in edges:
             ok, why = validate(edge)
             if not ok:
                 refused.append({"memory_id": edge.get("memory_id"), "reason": why})
                 continue
-            exists = conn.execute(
-                "SELECT COUNT(*) FROM succession_v2 WHERE memory_id=? AND superseded_by=?",
-                (edge["memory_id"], edge["superseded_by"])).fetchone()[0]
+            exists = 0
+            if has_table:
+                exists = conn.execute(
+                    "SELECT COUNT(*) FROM succession_v2 WHERE memory_id=? AND superseded_by=?",
+                    (edge["memory_id"], edge["superseded_by"])).fetchone()[0]
             if exists:
                 unchanged += 1
                 continue

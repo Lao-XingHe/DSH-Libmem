@@ -12,6 +12,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "v2"))
+sys.stdout.reconfigure(encoding="utf-8")
 
 from services.B8_catalog import workkey_v2 as W  # noqa: E402
 
@@ -79,6 +80,15 @@ def main() -> int:
     dry = W.apply([EDGE], dry_run=True, conn=conn)
     check(dry["planned"] == 1 and dry["written"] == 0, "干跑：只计划不写", json.dumps(dry))
     check(W.stats(conn).get("rows", 0) == 0, "干跑后表里 0 行")
+    # 复核 P2-5：干跑不许顺手建表
+    fresh = sqlite3.connect(":memory:")
+    fresh.executescript("CREATE TABLE memories (memory_id TEXT PRIMARY KEY, summary TEXT, "
+                        "source_date TEXT, content_path TEXT);")
+    W.apply([EDGE], dry_run=True, conn=fresh)
+    created = fresh.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                            "AND name='succession_v2'").fetchone()[0]
+    check(created == 0, "干跑不建 succession_v2 表（无副作用）")
+    fresh.close()
 
     real = W.apply([EDGE], dry_run=False, conn=conn)
     check(real["written"] == 1, "写入 1 条", json.dumps(real))

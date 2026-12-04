@@ -87,13 +87,13 @@ POINTER_FIELDS = ("memory_id", "content_path", "char_start", "char_end", "snippe
 # ---------------------------------------------------------------------------
 #: 两条人工确认过的 v2 真换值边（2026-12-04，见 workkey_v2.py 文件头）
 V2_EDGES = [
+    # ★ 2026-12-04 复核 P0 后：Electron 那条边已从 succession_v2 撤回 ——
+    #   13:05 与 13:11 两条都是助手建议、说的是同一方案（不是值被推翻），
+    #   且 13:12 的「双通道发布」决定（d51aba223461）已推翻 13:11 的说法。
+    #   详见 scratch/libmem-wp/workkey-review/retracted-edges.json。
     {"object": "重排模型", "property": "选型",
      "old_id": "195bedca6ede", "new_id": "319713529e99",
      "old_value": "Qwen3-Reranker-0.6B", "new_value": "bge-reranker-v2-m3"},
-    {"object": "Electron 打包形态", "property": "打包方式",
-     "old_id": "8471111b00e4", "new_id": "9b7fd2517997",
-     "old_value": "v0.1 用浏览器前端替代 Electron 桌面壳",
-     "new_value": "Electron 完整版推迟到 v1.0，v0.1 只发 ZIP（319KB）"},
 ]
 
 #: 6 道真换值题（2 个对象 × 3 种问法）
@@ -107,15 +107,6 @@ CHANGE_QUERIES = [
     {"qid": "T3", "group": "change", "edge": 0,
      "q": "重排模型选型：Qwen3-Reranker-0.6B 还是 bge-reranker-v2-m3",
      "why": "把两个候选值都写进问题；期望 current=319713529e99（bge）"},
-    {"qid": "T4", "group": "change", "edge": 1,
-     "q": "Electron 打包最后是怎么定的",
-     "why": "问 Electron 打包形态现值；期望 current=9b7fd2517997（推迟 v1.0、v0.1 只发 ZIP）"},
-    {"qid": "T5", "group": "change", "edge": 1,
-     "q": "v0.1 版本的打包方式是什么",
-     "why": "问 v0.1 打包方式；期望 current=9b7fd2517997"},
-    {"qid": "T6", "group": "change", "edge": 1,
-     "q": "桌面壳还用不用 Electron，v1.0 打算怎么发",
-     "why": "换动作问法；期望 current=9b7fd2517997"},
 ]
 
 #: 6 道控制组题：旧沿革里有假链、v2 没有边的对象。
@@ -139,6 +130,15 @@ CONTROL_QUERIES = [
     {"qid": "C6", "group": "control",
      "q": "周报怎么生成",
      "why": "旧沿革把周报命中归于 work='api' 假链；v2 无边 → 不应出状态段"},
+    {"qid": "C7", "group": "control",
+     "q": "GitHub 仓库和版本怎么定的",
+     "why": "旧沿革 work='github' 是假链；v2 无边 → 不应出状态段"},
+    {"qid": "C8", "group": "control",
+     "q": "温记忆提取用的什么分类",
+     "why": "旧沿革 work='关键词提取' 是假链；v2 无边 → 不应出状态段"},
+    {"qid": "C9", "group": "control",
+     "q": "守护进程多久跑一次",
+     "why": "旧沿革 work='守护进程' 是假链；v2 无边 → 不应出状态段"},
 ]
 
 ALL_QUERIES = CHANGE_QUERIES + CONTROL_QUERIES
@@ -265,19 +265,37 @@ def prepare_sandbox(sandbox: str) -> dict:
         conn.commit()
         n_mem = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         n_succ = conn.execute("SELECT COUNT(*) FROM succession").fetchone()[0]
-        n_succ2 = conn.execute("SELECT COUNT(*) FROM succession_v2").fetchone()[0]
-        n_edge = conn.execute(
-            "SELECT COUNT(*) FROM succession_v2").fetchone()[0]
+        # ★ 复核 P2-6：答案键与库对账（不再硬编码条数）。
+        #   逐条核对 V2_EDGES 里的旧/新 id 在 succession_v2 里真实存在且值一致；
+        #   库里多出来的边（没进答案键）只在报告里提示，不参与判分。
+        v2_rows = [{"memory_id": r[0], "superseded_by": r[1], "object": r[2],
+                    "property": r[3], "old_value": r[4], "new_value": r[5]}
+                   for r in conn.execute(
+            "SELECT memory_id, superseded_by, object, property, old_value, new_value "
+            "FROM succession_v2")]
         missing = [r[0] for r in conn.execute("SELECT DISTINCT content_path FROM memories")
                    if not os.path.exists(r[0])]
     finally:
         conn.close()
-    if n_succ2 != 2:
-        raise SystemExit(f"[沙箱] succession_v2 应有 2 条人工确认边，实际 {n_succ2} 条 → 停")
+    by_pair = {(r["memory_id"], r["superseded_by"]): r for r in v2_rows}
+    key_errors = []
+    for e in V2_EDGES:
+        row = by_pair.get((e["old_id"], e["new_id"]))
+        if row is None:
+            key_errors.append(f'答案键 {e["object"]}/{e["property"]} 的边不在库里')
+            continue
+        for k in ("object", "property", "old_value", "new_value"):
+            if str(row.get(k) or "") != str(e.get(k) or ""):
+                key_errors.append(f'答案键 {e["object"]}/{e["property"]}.{k} 与库不一致')
+    if key_errors:
+        raise SystemExit("[沙箱] 答案键与 succession_v2 对不上 → 停：" + "；".join(key_errors))
+    if len(v2_rows) != len(V2_EDGES):
+        print(f"[沙箱] 注意：库里 refuge v2 边 {len(v2_rows)} 条，答案键只用 {len(V2_EDGES)} 条"
+              f"（多出的不参与判分）")
     if missing:
         raise SystemExit(f"[沙箱] 有 {len(missing)} 条 content_path 在沙箱里不存在 → 停: {missing[:3]}")
     info = {"built_s": round(time.time() - t0, 2), "cold_files": n_cold,
-            "memories": n_mem, "succession_rows": n_succ, "succession_v2_edges": n_succ2,
+            "memories": n_mem, "succession_rows": n_succ, "succession_v2_edges": len(v2_rows),
             "extra_index_db": n_extra_db, "legacy_content_files": n_legacy,
             "content_path_rewritten": n_rewritten}
     print(f"[沙箱] 就绪 {info}")
@@ -351,16 +369,25 @@ def assert_sandbox_paths(sandbox: str) -> None:
 # 生产只读指纹（证明本脚本没写生产；并发其他进程的写入另说）
 # ---------------------------------------------------------------------------
 def prod_fingerprint() -> dict:
-    hb = os.path.join(PROD_DATA, "index", "header.db")
-    st = os.stat(hb)
-    cold = os.path.join(PROD_DATA, "cold_vault")
-    print(f"[指纹] header.db size={st.st_size} mtime={int(st.st_mtime)}")
-    return {"header_db_size": st.st_size, "header_db_mtime": int(st.st_mtime)}
+    """生产数据指纹：**sha256**（复核 P2-1：原实现只记 size+mtime，太弱）。"""
+    import hashlib
+    targets = [os.path.join(PROD_DATA, "index", "header.db"),
+               os.path.join(PROD_CFG)]
+    out = {"files": {}, "ok": True}
+    for p in targets:
+        try:
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            out["files"][p] = h.hexdigest()
+        except Exception as error:            # noqa: BLE001
+            out["files"][p] = f"unreadable: {type(error).__name__}"
+            out["ok"] = False
+    return out
 
 
-# ---------------------------------------------------------------------------
-# 单题判分
-# ---------------------------------------------------------------------------
+#: 冷库原文按路径缓存（复核 P2 补回：之前 patch 时被误删）
 _POINTER_CACHE: dict = {}
 
 

@@ -26,7 +26,10 @@
 - **WP3.1 写表**：`succession_v2` 表 + `bin/libmem-workkey-apply.py`（四条判据校验、幂等、
   不碰旧 `succession`）；已写入 2 条人工确认的真换值边（13/13 机制断言）。
 - **WP3.3 读路径接 v2**：`features.workkey_v2` 开时 `state_header` 直接读 `succession_v2`
-  （命中才出段、不退回旧假沿革），默认关；14/14 机制断言（`test-wp3-delivery-v2.py`）。
+  （命中才出段、不退回旧假沿革），默认关；`memory_state` 同口径接入；16/16 机制断言。
+- **WP3.3 沙箱三臂（复核修正版）**：12 题×3 轮；A 控制组假状态 9/9→0/9、真换值题 A=O=3/3；
+  **复核 P0**：Electron 唯一一条 v2 边是假换值，已撤回（`succession_v2` 剩 1 条）；
+  报告 `docs/reports/WP3.3-三臂-20261204.md`；**未过六红线，不灰度**。
 - **遗留清理（数据）**：删 46 条孤儿索引 + 5 条重复摘要（删前有备份），`chain_check` 归零。
 
 ### 文档
