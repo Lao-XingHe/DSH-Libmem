@@ -51,7 +51,7 @@ ATTRS = {
 SPEECH_ACT = ("declare", "mutate", "narrate", "hypothesize", "procedure")
 SPEECH_OK = ("declare", "mutate")
 
-_UNIT = r"(?:条|个|次|秒|分钟|小时|天|周|月|年|%|万|k|K|MB|GB|ms|毫秒|token|tokens|题|轮|版|份|页|人|核|层|倍|元|字)"
+_UNIT = r"(?:条|个|次|秒|分钟|小时|天|周|月|年|%|万|k|K|MB|GB|ms|毫秒|token|tokens|题|轮|版|份|页|人|核|层|倍|元|字|行|词|位|分|点)"
 _PATTERNS = {
     "version": re.compile(r"^(?:[vV]?\d+(?:\.\d+){0,3}|build\s*\d+)$"),
     "number_unit": re.compile(r"^\d+(?:\.\d+)?(?:\s*" + _UNIT + r")?$"),
@@ -240,7 +240,8 @@ def grounded(decl: dict, texts: list[str]) -> bool:
     2) 同句「值 + 状态标记」才算；
     3) 若该句带历史转述词（那天/回顾/汇总…），必须有强现在时标记，否则拒绝。
     """
-    val = str(decl.get("value") or "").strip()
+    val = re.sub(r"^[约≈~～]|^大约", "", str(decl.get("value") or "").strip())
+    val = val.strip("`'\"“”。，, ")
     if not val or any(x in val for x in ("→", "->", "=>")):
         return False
     cores = _value_cores(val)
