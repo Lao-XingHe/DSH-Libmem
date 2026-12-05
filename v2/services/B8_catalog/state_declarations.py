@@ -68,7 +68,8 @@ _DDL = """
 CREATE TABLE IF NOT EXISTS state_declarations (
   id              TEXT PRIMARY KEY,   -- md5(memory_id|object_key|attr|value|speech_act)[:16]
   memory_id       TEXT NOT NULL,
-  object          TEXT NOT NULL,      -- 受控词表里的规范名
+  object          TEXT NOT NULL,      -- 规范名；provisional 时为原文归一写法
+  object_status   TEXT DEFAULT 'canonical',  -- canonical（词表内）/ provisional（长尾）
   object_key      TEXT NOT NULL,      -- 归一键（查表相等用）
   attribute       TEXT NOT NULL,      -- 闭集
   value           TEXT NOT NULL,
@@ -109,6 +110,21 @@ def _key(text: str) -> str:
 
 
 _ATTR_SUFFIXES = ("选型", "版本", "开关", "状态", "数量", "路径", "许可", "阈值", "调度", "名称")
+
+#: 泛化词不作为对象（长尾也不能收）
+_GENERIC_OBJECTS = {"记忆", "系统", "配置", "方案", "内容", "项目", "事情", "东西", "数据",
+                    "信息", "功能", "问题", "状态", "结果", "过程", "内容", "文本"}
+
+
+def plausible_object(name: str) -> bool:
+    """长尾对象的最低门槛：2~6 个汉字/字母/数字，不含空白与标点，不是泛化词（更长的多半是句子）。"""
+    import re as _re
+    name = (name or "").strip()
+    if not (2 <= len(name) <= 6):
+        return False
+    if name in _GENERIC_OBJECTS:
+        return False
+    return bool(_re.fullmatch(r"[\u4e00-\u9fa5A-Za-z0-9·\-]+", name))
 
 
 def _object_canonical(name: str) -> str:
@@ -153,6 +169,10 @@ def _value_ok(attr: str, value: str) -> tuple[bool, str]:
 
 def ensure_table(conn) -> None:
     conn.executescript(_DDL)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(state_declarations)")]
+    if "object_status" not in cols:
+        conn.execute("ALTER TABLE state_declarations ADD COLUMN object_status TEXT DEFAULT 'canonical'")
+        conn.commit()
 
 
 def mark_legacy_unverified(conn) -> dict:
@@ -188,8 +208,12 @@ def normalize_attr(object_name: str, attribute: str) -> str:
     return attr
 
 
-def validate(decl: dict) -> tuple[bool, str]:
-    """校验一条声明。返回 (是否可落表, 理由)。"""
+def validate(decl: dict, allow_provisional: bool = False) -> tuple[bool, str]:
+    """校验一条声明。返回 (是否可落表, 理由)。
+
+    allow_provisional=True：对象未命中词表时，只要像具体名词（2~12 字、非泛化词）
+    就允许落库（object_status=provisional），但**不参与建边**（建边只认 canonical）。
+    """
     for key in ("memory_id", "object", "attribute", "value", "speech_act"):
         if not str(decl.get(key) or "").strip():
             return False, f"缺字段：{key}"
@@ -203,7 +227,8 @@ def validate(decl: dict) -> tuple[bool, str]:
     if not ok:
         return False, why
     if not _object_canonical(str(decl.get("object") or "")):
-        return False, f"对象不在受控词表：{decl.get('object')}"
+        if not (allow_provisional and plausible_object(str(decl.get("object") or ""))):
+            return False, f"对象不在受控词表：{decl.get('object')}"
     return True, "ok"
 
 
@@ -267,7 +292,8 @@ def _decl_id(decl: dict) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None) -> dict:
+def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
+                        allow_provisional: bool = False) -> dict:
     """校验并落表（只落 declare/mutate 且 schema 合格的）。"""
     own = conn is None
     if own:
@@ -278,17 +304,22 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None) -> d
             ensure_table(conn)
         accepted, refused = [], []
         for decl in decls:
-            ok, why = validate(decl)
+            ok, why = validate(decl, allow_provisional=allow_provisional)
             if not ok:
                 refused.append({"object": decl.get("object"), "attribute": decl.get("attribute"),
                                 "speech_act": decl.get("speech_act"), "reason": why})
                 continue
             canonical = _object_canonical(decl["object"])
+            object_status = "canonical"
+            if not canonical and allow_provisional:
+                canonical = str(decl["object"]).strip()
+                object_status = "provisional"
             row = {
                 "id": _decl_id(decl),
                 "memory_id": decl["memory_id"],
                 "object": canonical,
                 "object_key": _key(canonical),
+                "object_status": object_status,
                 "attribute": normalize_attr(decl["object"], decl["attribute"]),
                 "value": decl["value"].strip(),
                 "value_type": ATTRS[normalize_attr(decl["object"], decl["attribute"])],
@@ -301,17 +332,20 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None) -> d
                 "created_at": _now(),
             }
             accepted.append(row)
-        out = {"dry_run": dry_run, "accepted": len(accepted), "refused": refused, "written": 0}
+        out = {"dry_run": dry_run, "accepted": len(accepted),
+               "provisional": sum(1 for r in accepted if r["object_status"] == "provisional"),
+               "refused": refused, "written": 0}
         if dry_run or not accepted:
             return out
         before = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         conn.executemany(
-            "INSERT OR IGNORE INTO state_declarations (id, memory_id, object, object_key, attribute, "
-            "value, value_type, speech_act, effective_time, content_path, char_start, char_end, "
-            "source_turn, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(r["id"], r["memory_id"], r["object"], r["object_key"], r["attribute"], r["value"],
-              r["value_type"], r["speech_act"], r["effective_time"], r["content_path"],
-              r["char_start"], r["char_end"], r["source_turn"], r["created_at"]) for r in accepted])
+            "INSERT OR IGNORE INTO state_declarations (id, memory_id, object, object_key, "
+            "object_status, attribute, value, value_type, speech_act, effective_time, content_path, "
+            "char_start, char_end, source_turn, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(r["id"], r["memory_id"], r["object"], r["object_key"], r["object_status"],
+              r["attribute"], r["value"], r["value_type"], r["speech_act"], r["effective_time"],
+              r["content_path"], r["char_start"], r["char_end"], r["source_turn"],
+              r["created_at"]) for r in accepted])
         conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         out["written"] = after - before
@@ -334,7 +368,8 @@ def build_edges(dry_run: bool = True, conn=None) -> dict:
                  "speech_act": r[4], "effective_time": r[5]}
                 for r in conn.execute(
                     "SELECT id, object_key, attribute, value, speech_act, effective_time "
-                    "FROM state_declarations ORDER BY object_key, attribute, effective_time")]
+                    "FROM state_declarations WHERE COALESCE(object_status,'canonical')='canonical' "
+                    "ORDER BY object_key, attribute, effective_time")]
         groups = {}
         for r in rows:
             groups.setdefault((r["object_key"], r["attribute"]), []).append(r)
@@ -393,7 +428,11 @@ def stats(conn=None) -> dict:
             return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         out = {"declarations": _count("state_declarations"),
                "edges": _count("declaration_edges"),
-               "by_attribute": {}, "by_speech_act": {}}
+               "by_attribute": {}, "by_speech_act": {}, "by_object_status": {}}
+        if out["declarations"]:
+            out["by_object_status"] = dict(conn.execute(
+                "SELECT COALESCE(object_status,'canonical'), COUNT(*) FROM state_declarations "
+                "GROUP BY COALESCE(object_status,'canonical')"))
         if out["declarations"]:
             out["by_attribute"] = dict(conn.execute(
                 "SELECT attribute, COUNT(*) FROM state_declarations GROUP BY attribute"))

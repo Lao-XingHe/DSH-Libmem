@@ -83,6 +83,13 @@ def main() -> int:
     check(D.validate(_decl(object="重排模型选型", attribute="选型"))[0],
           "对象粒度：属性后缀拼进对象名 → 剥掉后命中词表")
 
+    # 1c) 长尾对象：落库但不建边（业界调研建议：词表从落表闸门改建边白名单）
+    long_tail = _decl(object="热层缓存", attribute="状态", value="关闭", speech_act="declare")
+    check(not D.validate(long_tail)[0], "长尾对象默认拒（严格模式）")
+    check(D.validate(long_tail, allow_provisional=True)[0], "长尾对象 provisional 模式可落库")
+    check(not D.validate(_decl(object="系统"), allow_provisional=True)[0], "泛化词 provisional 也拒")
+    check(D.plausible_object("热层缓存") and not D.plausible_object("写死在两处可以"), "对象像不像名词的机械门槛")
+
     # 2) 落表：合格入、不合格拒
     conn = _conn()
     r = D.insert_declarations([_decl(memory_id="m1"), _decl(memory_id="m2", speech_act="narrate")],
@@ -126,6 +133,17 @@ def main() -> int:
               effective_time="2026-12-02T10:00:00"),
     ], dry_run=False, conn=conn4)
     check(D.build_edges(dry_run=False, conn=conn4)["edges"] == 0, "属性不同 → 不建边")
+
+    # 3b) provisional：落库但不参与建边
+    conn5 = _conn()
+    r5 = D.insert_declarations([
+        _decl(memory_id="p1", object="热层缓存", attribute="状态", value="关闭",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="p2", object="热层缓存", attribute="状态", value="开启",
+              speech_act="mutate", effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn5, allow_provisional=True)
+    check(r5["accepted"] == 2 and r5["provisional"] == 2, "provisional 声明落库 2 条", str(r5))
+    check(D.build_edges(dry_run=False, conn=conn5)["edges"] == 0, "provisional 声明不建边")
 
     # 4) 存量隔离
     iso = D.mark_legacy_unverified(conn2)

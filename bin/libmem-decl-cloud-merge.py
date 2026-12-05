@@ -137,7 +137,7 @@ def main() -> int:
             decl["effective_time"] = str(rec.get("time") or date)
         except Exception:                                    # noqa: BLE001
             decl["effective_time"] = date
-        vok, vwhy = D.validate(decl)
+        vok, vwhy = D.validate(decl, allow_provisional=True)
         if vok:
             gok = D.grounded(decl, [body])
         else:
@@ -181,7 +181,8 @@ def main() -> int:
                 sconn.executescript("DROP TABLE IF EXISTS declaration_edges;"
                                     "DROP TABLE IF EXISTS state_declarations;")
                 sconn.commit()
-                res = D.insert_declarations(accepted_decls, dry_run=False, conn=sconn)
+                res = D.insert_declarations(accepted_decls, dry_run=False, conn=sconn,
+                                            allow_provisional=True)
                 edges = D.build_edges(dry_run=False, conn=sconn)
                 print("沙箱声明:", json.dumps(res, ensure_ascii=False)[:200])
                 print("沙箱边:", json.dumps({k: v for k, v in edges.items() if k != "sample"}, ensure_ascii=False))
