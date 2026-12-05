@@ -46,3 +46,6 @@ __pycache__/
 # WorkBuddy 本机工作笔记（不属于发布树）。
 .workbuddy/
 
+
+# 子代理/临时实验产物（2026-12-05）
+scratch/
