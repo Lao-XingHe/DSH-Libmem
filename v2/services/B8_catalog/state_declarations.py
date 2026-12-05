@@ -57,11 +57,11 @@ _PATTERNS = {
     "number_unit": re.compile(r"^\d+(?:\.\d+)?\s*" + _UNIT + r"$"),
     "path": re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]|\.{1,2}[\\/])|[\w.\-]+[\\/][\w.\-]+"),
     "bool": re.compile(r"^(?:开启|关闭|启用|禁用|开|关|true|false|是|否)$", re.I),
-    "selection": re.compile(r"^\S.{0,60}$"),
+    "selection": re.compile(r"^\S{1,40}$"),
     "schedule": re.compile(r"(?:每|每天|每周|每月|每轮|\d)"),
-    "name": re.compile(r"^\S.{0,80}$"),
+    "name": re.compile(r"^\S{1,40}$"),
     "status_enum": re.compile(r"^(?:开启|关闭|启用|禁用|进行中|已完成|待定|上线|下线|生效|失效)$"),
-    "license": re.compile(r"^\S.{0,40}$"),
+    "license": re.compile(r"^\S{1,24}$"),
 }
 
 _DDL = """
@@ -108,12 +108,31 @@ def _key(text: str) -> str:
     return auth_key(text or "")
 
 
+_ATTR_SUFFIXES = ("选型", "版本", "开关", "状态", "数量", "路径", "许可", "阈值", "调度", "名称")
+
+
 def _object_canonical(name: str) -> str:
-    """对象必须命中受控词表：返回规范名；不命中返回 ""（不落表）。"""
+    """对象必须命中受控词表：返回规范名；不命中返回 ""（不落表）。
+
+    v4（2026-12-05 标定）：模型常把属性拼进对象名（「重排模型选型」「去重默认开关」），
+    这里机械剥掉尾部属性词再查一次词表；仍不命中才拒绝。
+    """
     from services.B8_catalog.authority import resolve
-    hit = resolve(name or "")
+    name = (name or "").strip()
+    if not name:
+        return ""
+    hit = resolve(name)
     if isinstance(hit, dict) and hit.get("canonical"):
         return str(hit["canonical"])
+    stripped = name
+    for suffix in _ATTR_SUFFIXES:
+        if stripped.endswith(suffix) and len(stripped) > len(suffix):
+            stripped = stripped[: -len(suffix)].strip()
+            break
+    if stripped and stripped != name:
+        hit = resolve(stripped)
+        if isinstance(hit, dict) and hit.get("canonical"):
+            return str(hit["canonical"])
     return ""
 
 
@@ -150,6 +169,22 @@ def mark_legacy_unverified(conn) -> dict:
     return out
 
 
+_ATTR_REMAP = {"许可证": {"选型": "许可", "名称": "许可"},
+               "重排模型": {"名称": "选型"},
+               "提炼模型": {"名称": "选型"},
+               "向量源": {"名称": "选型"}}
+
+
+def normalize_attr(object_name: str, attribute: str) -> str:
+    """按对象做属性归一（受控小表，不是自由映射）。"""
+    obj = str(object_name or "").strip()
+    attr = str(attribute or "").strip()
+    for key, mapping in _ATTR_REMAP.items():
+        if key in obj and attr in mapping:
+            return mapping[attr]
+    return attr
+
+
 def validate(decl: dict) -> tuple[bool, str]:
     """校验一条声明。返回 (是否可落表, 理由)。"""
     for key in ("memory_id", "object", "attribute", "value", "speech_act"):
@@ -160,7 +195,7 @@ def validate(decl: dict) -> tuple[bool, str]:
         return False, f"speech_act 不在枚举：{speech}"
     if speech not in SPEECH_OK:
         return False, f"非 declare/mutate（{speech}），不落表（宁漏勿假）"
-    attr = str(decl.get("attribute") or "").strip()
+    attr = normalize_attr(str(decl.get("object") or ""), str(decl.get("attribute") or ""))
     ok, why = _value_ok(attr, str(decl.get("value") or ""))
     if not ok:
         return False, why
@@ -173,7 +208,8 @@ def validate(decl: dict) -> tuple[bool, str]:
 _MARKERS = ("现在", "当前", "目前", "已经", "已改为", "已设", "改为", "改成", "设为",
             "设置为", "换回", "换成", "推翻", "统一为", "定为", "变为", "更新为", "版本是",
             "用的是", "在用的是", "不再用", "停用", "启用", "选用", "决定用", "保留",
-            "最终选", "改判", "调整为", "替换为", "上调为", "下调为", "回退到")
+            "最终选", "改判", "调整为", "替换为", "上调为", "下调为", "回退到",
+            "结论", "选定", "最终定")
 
 
 def _value_cores(value: str) -> list[str]:
@@ -188,19 +224,35 @@ def _value_cores(value: str) -> list[str]:
     return [c for c in dict.fromkeys(cores) if len(c) >= 3]
 
 
-def grounded(decl: dict, texts: list[str]) -> bool:
-    """机械接地：原文里必须有一句同时出现「值（或值核心 token）+ 状态标记」。
+#: 历史转述/汇总上下文：出现这些词说明可能在「回顾旧事」，需要更强的现在时标记
+_HISTORY = ("那天", "当天", "回顾", "汇总", "总结", "覆盖", "复盘", "之前", "此前", "历史上")
+_STRONG = ("现在是", "当前是", "现在用", "当前用", "已生效", "已经生效", "现在已经", "目前是")
 
-    对象不要求出现（上下文隐含）；值允许用核心 token（bge-reranker-v2-m3 → bge）。
-    代价是放宽一档，靠「值+标记同句」挡「只是提到」。
+
+def grounded(decl: dict, texts: list[str]) -> bool:
+    """机械接地 v4（2026-12-05 标定后）：
+
+    1) 值里出现箭头表达式（A → B）→ 拒绝（是引述对比，不是声明值）；
+    2) 同句「值 + 状态标记」才算；
+    3) 若该句带历史转述词（那天/回顾/汇总…），必须有强现在时标记，否则拒绝。
     """
-    cores = _value_cores(str(decl.get("value") or ""))
+    val = str(decl.get("value") or "").strip()
+    if not val or any(x in val for x in ("→", "->", "=>")):
+        return False
+    cores = _value_cores(val)
     if not cores:
         return False
     for text in texts:
         for sent in re.split(r"[。；;\n！？!?]", text or ""):
-            if any(c in sent for c in cores) and any(m in sent for m in _MARKERS):
-                return True
+            if not any(c in sent for c in cores):
+                continue
+            if not any(m in sent for m in _MARKERS):
+                continue
+            if any(h in sent for h in _HISTORY) and not any(s in sent for s in _STRONG):
+                continue
+            if "|" in sent and not any(s in sent for s in _STRONG):
+                continue          # 表格行/汇总行（如「| 1 | 许可证从 PolyForm 改为 MIT |」）
+            return True
     return False
 
 
@@ -232,9 +284,9 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None) -> d
                 "memory_id": decl["memory_id"],
                 "object": canonical,
                 "object_key": _key(canonical),
-                "attribute": decl["attribute"].strip(),
+                "attribute": normalize_attr(decl["object"], decl["attribute"]),
                 "value": decl["value"].strip(),
-                "value_type": ATTRS[decl["attribute"].strip()],
+                "value_type": ATTRS[normalize_attr(decl["object"], decl["attribute"])],
                 "speech_act": decl["speech_act"].strip(),
                 "effective_time": (decl.get("effective_time") or _now()).strip(),
                 "content_path": decl.get("content_path") or "",

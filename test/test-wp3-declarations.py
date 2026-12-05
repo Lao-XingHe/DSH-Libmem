@@ -72,6 +72,16 @@ def main() -> int:
     check(D.grounded(d, ["记忆插件在讨论升级。现在版本是 v1.4 了"]), "接地：值+标记同句 → 通过")
     check(D.grounded(d, ["决定选用 v1.4"]), "接地：选用 也算状态标记")
     check(not D.grounded(d, ["页面是用 1.4.4 做的"]), "接地：仅提到（无状态标记）→ 不接地")
+    check(not D.grounded(_decl(value="Qwen3 → bge"), ["重排模型改成 Qwen3 → bge"]),
+          "接地：箭头表达式（引述对比）→ 拒绝")
+    check(not D.grounded(d, ["那天版本是 v1.4"]), "接地：历史转述（无强标记）→ 拒绝")
+    check(D.grounded(d, ["那天版本是 v1.4，现在是 v1.6"]), "接地：历史转述 + 强现在时 → 通过")
+    check(not D.grounded(d, ["| 1 | 版本从 v1.3 改为 v1.4 |"]), "接地：表格/汇总行 → 拒绝")
+    check(D.validate(_decl(object="许可证", attribute="选型", value="MIT"))[0],
+          "属性归一：许可证.选型 → 许可")
+    check(D.validate(_decl(object="许可证", attribute="选型", value="MIT"))[0], "归一后可过值域")
+    check(D.validate(_decl(object="重排模型选型", attribute="选型"))[0],
+          "对象粒度：属性后缀拼进对象名 → 剥掉后命中词表")
 
     # 2) 落表：合格入、不合格拒
     conn = _conn()

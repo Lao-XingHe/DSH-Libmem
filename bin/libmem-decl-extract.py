@@ -29,21 +29,46 @@ sys.path.insert(0, V2)
 PROMPT = """你是记忆系统的「状态声明抽取器」。输入是一轮真实对话（用户 + 助手全文）。
 只抽取**显式状态声明**，输出 JSON：{"declarations":[...]}，不要解释、不要代码块。
 
-每条：{"object":"具体对象","attribute":"版本|数量|路径|开关|选型|阈值|调度|名称|状态|许可","value":"取值本身","speech_act":"declare 或 mutate"}
+每条：{"object":"单个具体名词","attribute":"版本|数量|路径|开关|选型|阈值|调度|名称|状态|许可","value":"取值本身","speech_act":"declare|mutate|narrate|hypothesize|procedure"}
 
-判定规则：
+判定：
 - declare：明确说「现在/当前/已经 是什么值」。
 - mutate：明确说「原值被改掉」（改为/改成/换回/换成/推翻/不再用/停用/启用/调整为/更新为/替换为/改回）。
-- 叙述事件、跑测试、删文件、开会、假设、操作流程、只是提到某值 → **一律不输出**。
-- object 必须是原文里的具体名词（重排模型/提示词策略/守护进程/向量源/检索池/记忆插件），
-  不要用泛化词（记忆/系统/配置/方案），也不要拿文件名当对象。
-- value 只写取值（bge-reranker-v2-m3 / v1.4 / 每 3 小时 / MIT / 50 条），不要写句子。
-- 关键例：「上午决定选 A，下午实测推翻，最终保留 B」→ mutate 重排模型.选型 = B（一条，不要两条 declare）。
-- 最多 3 条；抽不出输出 {"declarations":[]}。
+- narrate：只是叙述发生了什么（跑测试、删文件、开会、删模型）→ 输出 narrate（会被丢弃）。
+- hypothesize：假设句（如果你需要，可以换成 X）→ 输出 hypothesize（会被丢弃）。
+- procedure：操作流程说明（回滚就是把开关改回关）→ 输出 procedure（会被丢弃）。
+- **总结/回顾/引述旧事**（「10-24 那天…」「汇总：…」「许可证从 PolyForm 改为 MIT｜2 条」）→ 不算声明，输出空数组。
+
+约束：
+- object 只能是**一个具体名词**（重排模型 / 提示词策略 / 守护进程 / 向量源 / 检索池 / 许可证），
+  **不许把属性拼进去**（反例：重排模型选型、去重默认开关），不要用泛化词，不要用英文标识符/文件名。
+- value 只写取值（bge-reranker-v2-m3 / v1.4 / 每 3 小时 / MIT / 50 条）；**不许写 A → B 箭头表达式**、不许写句子。
+- 最多输出 3 条。
 
 【用户】{user}
 【助手】{assistant}
 """
+
+
+_MUTATE_HINTS = ("推翻", "不换", "否决", "改成", "改为", "换回", "换成", "不再用",
+                 "停用", "启用", "回退", "改回", "否定", "最终保留")
+
+
+def _looks_mutate(decl: dict, texts: list[str]) -> bool:
+    """机械复核：「值所在句」里出现推翻/改成类动词 → 言语行为升级为 mutate。
+
+    为什么需要（2026-12-05 标定）：4B 会把「推翻早上建议、最终保留 bge」误标成 declare，
+    而这句话本身就明确是「改判」，用规则兜底比让模型猜稳。
+    """
+    val = str(decl.get("value") or "").strip()
+    if not val:
+        return False
+    cores = [val] + ([c for c in val.replace("_", "-").split("-") if len(c) >= 3] if "-" in val else [])
+    for text in texts:
+        for sent in __import__("re").split(r"[。；;\n！？!?]", text or ""):
+            if any(c in sent for c in cores) and any(h in sent for h in _MUTATE_HINTS):
+                return True
+    return False
 
 
 def _dedupe_decls(decls: list[dict]) -> list[dict]:
@@ -139,7 +164,8 @@ def main() -> int:
         except Exception as error:                           # noqa: BLE001
             errors.append({"memory_id": e["memory_id"], "error": f"{type(error).__name__}: {error}"})
             continue
-        for d in decls if isinstance(decls, list) else []:
+        # ★ 标定建议：提示词里的「最多 3 条」模型不遵守 → 机械截断
+        for d in (decls if isinstance(decls, list) else [])[:3]:
             if not isinstance(d, dict):
                 continue
             decl = dict(d)
@@ -151,6 +177,9 @@ def main() -> int:
             ok, why = D.validate(decl)
             if ok and not D.grounded(decl, [e["user"], e["assistant"]]):
                 ok, why = False, "原文不接地（没有一句同时出现 值+状态标记）"
+            if ok and decl.get("speech_act") == "declare" and \
+                    _looks_mutate(decl, [e["user"], e["assistant"]]):
+                decl["speech_act"] = "mutate"      # 规则兜底：明确「推翻/改成」的按 mutate
             if ok:
                 found.append(decl)
             else:
