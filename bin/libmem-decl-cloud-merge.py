@@ -84,6 +84,8 @@ def restore_sandbox(decls: list[dict]) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--dir", default=CLOUD_DIR, help="批次目录（默认 decl-cloud）")
+    ap.add_argument("--pattern", default="batch-*.jsonl")
     args = ap.parse_args()
     from services.B8_catalog import state_declarations as D
     from services.B3_header_engine.sqlite_store import get_conn
@@ -100,7 +102,7 @@ def main() -> int:
             print("  ", row)
         return 0
 
-    files = sorted(glob.glob(os.path.join(CLOUD_DIR, "batch-*.jsonl")))
+    files = sorted(glob.glob(os.path.join(args.dir, args.pattern)))
     if not files:
         print("没有 batch-*.jsonl，先让云端抽")
         return 1

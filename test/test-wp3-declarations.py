@@ -90,6 +90,14 @@ def main() -> int:
     check(not D.validate(_decl(object="系统"), allow_provisional=True)[0], "泛化词 provisional 也拒")
     check(D.plausible_object("热层缓存") and not D.plausible_object("写死在两处可以"), "对象像不像名词的机械门槛")
 
+    # 1d) v7 值域（实验台验证发现必须支持）
+    check(D.validate(_decl(attribute="状态", value="已推翻"))[0], "开放状态值（2~8 字）可过")
+    check(D.validate(_decl(attribute="数量", value="118~140ms"))[0], "范围值（118~140ms）可过")
+    check(D.validate(_decl(attribute="阈值", value="<1e-6"))[0], "科学计数/比较符可过")
+    check(D.validate(_decl(attribute="开关", value="on"))[0], "布尔变体 on 可过")
+    check(not D.validate(_decl(attribute="状态", value="写死在两处，而且不会自动整理"))[0],
+          "长句状态仍拒")
+
     # 2) 落表：合格入、不合格拒
     conn = _conn()
     r = D.insert_declarations([_decl(memory_id="m1"), _decl(memory_id="m2", speech_act="narrate")],
