@@ -98,6 +98,45 @@ def main() -> int:
     check(not D.validate(_decl(attribute="状态", value="写死在两处，而且不会自动整理"))[0],
           "长句状态仍拒")
 
+    # 1e) v5 分级接地（P1，2026-12-05）：R1~R8 的接受/拒绝边界
+    g = _decl(value="v1.4")
+    check(D.grounded(g, ["记忆插件版本升到 v1.4 了"]), "R1 标记补全：升到 → 接受")
+    check(not D.grounded(g, ["计划升到 v1.4"]), "R1 计划句：升到 + 计划 → 拒绝")
+    check(D.grounded(g, ["记忆插件已经升级完。v1.4 跑在生产上"]),
+          "R2 中证据：同段相邻两句、字距 ≤60 → 接受")
+    check(not D.grounded(g, ["记忆插件已经升级完。v1.4 跑在生产上"], levels=("strong",)),
+          "R2 中证据可按级别关掉（只开 strong → 拒绝）")
+    check(not D.grounded(g, ["记忆插件已经升级完。接下来准备上 v1.4"]),
+          "R2 中证据遇「接下来/准备」→ 拒绝")
+    check(D.grounded(_decl(object="许可证", attribute="许可", value="CC-BY-NC-4.0"),
+                     ["Jina Reranker v3.5 是 CC-BY-NC-4.0（非商用）"]),
+          "R3 判断句：是 + 值 → 接受")
+    check(D.grounded(_decl(object="许可证", attribute="许可", value="MIT"),
+                     ["bge-m3 模型卡（MIT 许可）"]), "R4 属性锚：许可 → 接受")
+    check(D.grounded(_decl(object="记忆插件", attribute="状态", value="不会自动重新整理"),
+                     ["## 现在插件**不会**自动重新整理"]), "R5 值写法：去 Markdown 强调 → 接受")
+    check(D.grounded(_decl(object="日期过滤", attribute="状态", value="已生效"),
+                     ["T7 修复线上已经生效了"]), "R5 值别名：已生效 ↔ 已经生效 → 接受")
+    check(D.grounded(_decl(value="1.4.2"), ["这次 = １.４.２，小版本"]),
+          "R5 全角/大小写归一 → 接受")
+    check(D.grounded(_decl(object="记忆插件", attribute="数量", value="1415 条"),
+                     ["条目有日期：1415 条全部有日期"]), "R6 计数句 → 接受")
+    check(D.grounded(_decl(object="判分器", attribute="版本", value="v2"),
+                     ["- 判分器 v2：grade_exam_v2.py"]), "R7 对象+值相邻 → 接受")
+    check(not D.grounded(_decl(object="全查开关", attribute="开关", value="开"),
+                         ["所以“开了新会话你还记得”这件事，跟 DSH 无关"]),
+          "R8 单字守卫：开了新会话 → 拒绝")
+    check(D.grounded(_decl(object="全查开关", attribute="开关", value="开"),
+                     ["它的默认值是开"]), "R8 单字守卫：默认值是开 → 接受")
+    check(not D.grounded(g, ["| 1 | 版本从 v1.3 改为 v1.4 |"]), "表格行默认一票否决（现状保留）")
+    check(D.grounded(g, ["| 1 | 版本从 v1.3 改为 v1.4 |"],
+                     levels=("strong", "judgment", "medium", "table")),
+          "表格行 opt-in（table 级，默认关）→ 接受")
+    check(D.grounded(_decl(object="交付策略", attribute="选型", value="三段式"),
+                     ["结论先行：选方案2（三段式）"]), "「结论」只算中证据 + 决策词 → 接受")
+    check(not D.grounded(_decl(object="交付策略", attribute="选型", value="三段式"),
+                         ["结论：三段式可能更好，还要再讨论"]), "「结论」纯讨论句 → 拒绝")
+
     # 2) 落表：合格入、不合格拒
     conn = _conn()
     r = D.insert_declarations([_decl(memory_id="m1"), _decl(memory_id="m2", speech_act="narrate")],

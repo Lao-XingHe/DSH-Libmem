@@ -26,9 +26,11 @@ import datetime
 import hashlib
 import json
 import re
+import unicodedata
 
 __all__ = [
-    "ATTRS", "SPEECH_OK", "ensure_table", "validate", "grounded",
+    "ATTRS", "SPEECH_OK", "GROUND_LEVELS", "GROUND_LEVELS_OPT_IN",
+    "ensure_table", "validate", "grounded",
     "insert_declarations",
     "build_edges", "mark_legacy_unverified", "stats",
 ]
@@ -239,13 +241,47 @@ def validate(decl: dict, allow_provisional: bool = False) -> tuple[bool, str]:
     return True, "ok"
 
 
-#: 状态断言标记（接地守卫用）：一句里同时出现「对象 + 值 + 这些词之一」才算声明
-_MARKERS = ("现在", "当前", "目前", "已经", "已改为", "已设", "改为", "改成", "设为",
-            "设置为", "换回", "换成", "推翻", "统一为", "定为", "变为", "更新为", "版本是",
-            "用的是", "在用的是", "不再用", "停用", "启用", "选用", "决定用", "保留",
-            "最终选", "改判", "调整为", "替换为", "上调为", "下调为", "回退到",
-            "结论", "选定", "最终定", "生效", "调到", "调为", "留着", "不换",
-            "变成", "增加", "减少", "降为", "升为", "上调", "下调")
+#: 接地证据级别（2026-12-05 P1 分级）
+#:
+#: - strong：同句「值 + 状态标记」= 强证据（v4 现状口径，标记词表按归因报告补全）；
+#: - judgment：结构证据（判断句「是/=/为 + 值」、属性锚、计数句、对象+值相邻、配置赋值、
+#:   单字布尔值的状态语境）——都是「现在是什么」的机械形态，不靠计划义动词；
+#: - medium：同段「值 + 标记」相邻两句、字距 ≤60，且**没有未来时/计划义标记**（否则拒）。
+#: - table：表格行证据（默认**不开**，保留 v4「表格行一票否决」现状；见报告 P1）。
+GROUND_LEVELS = ("strong", "judgment", "medium")
+GROUND_LEVELS_OPT_IN = ("table",)
+
+#: 状态断言标记（强证据）：同句同时出现「值 + 这些词之一」才算声明。
+#: 每个词都是「状态/变更已完成」义；「准备/计划/将要/下一步」这类计划义词**不**在此表。
+_MARKERS = (
+    "现在", "当前", "目前", "已经", "已改为", "已设", "改为", "改成", "设为",
+    "设置为", "换回", "换成", "推翻", "统一为", "定为", "变为", "更新为", "版本是",
+    "用的是", "在用的是", "不再用", "停用", "启用", "选用", "决定用", "保留",
+    "最终选", "改判", "调整为", "替换为", "上调为", "下调为", "回退到",
+    "选定", "最终定", "生效", "调到", "调为", "留着", "不换",
+    "变成", "增加", "减少", "降为", "升为", "上调", "下调",
+    # —— R1 补充（2026-12-05）：全部是「状态/变更已完成」义，不是「打算做」义 ——
+    "升到", "升级到", "冻结", "已冻结", "已实现", "已提交", "已上生产", "已上线",
+    "默认", "关着", "开着", "已开", "处于", "仍是", "仍然", "依旧", "一直",
+    "来自", "跑的是", "标成", "统一走", "配置开", "不变", "没变", "行为不变",
+    "保持", "叫做", "预定叫做",
+)
+
+#: 只算「中证据」的决策词：这些词本身不证明「现在是什么」，只能和值在同一段里做辅证。
+_MARKERS_MEDIUM_ONLY = ("结论",)
+
+#: 未来时/计划义标记：中证据与结构证据遇到它们一律不当「现在是什么」（R2 的否决条件）。
+_PLAN_MARKERS = (
+    "接下来", "接着", "准备", "计划", "将要", "待办", "下一步", "即将", "后续",
+    "打算", "预计", "建议", "应该", "可以", "如果", "若", "假如", "要是",
+    "目标", "暂时", "还没", "待定", "考虑", "讨论", "权衡",
+)
+
+#: 强证据句里只否「纯未来」词（「建议/可以」常和已完成陈述同句，如「按交付书建议升到了」，不在此列）
+_STRONG_PLAN = (
+    "接下来", "接着", "准备", "计划", "将要", "待办", "下一步", "即将", "后续",
+    "打算", "预计", "如果", "若", "假如", "要是",
+)
 
 
 def _value_cores(value: str) -> list[str]:
@@ -265,32 +301,426 @@ def _value_cores(value: str) -> list[str]:
 _HISTORY = ("那天", "当天", "回顾", "汇总", "总结", "覆盖", "复盘", "之前", "此前", "历史上")
 _STRONG = ("现在是", "当前是", "现在用", "当前用", "已生效", "已经生效", "现在已经", "目前是")
 
+#: 值写法归一（R5）：同一语义的口语/开关/别名写法（长→短只做机械映射，不做语义猜测）
+_VALUE_ALIASES = {
+    "开启": ("开", "已开", "打开", "启用", "true", "on", "1"),
+    "关闭": ("关", "关着", "关闭", "关掉", "停用", "禁用", "false", "off", "0", "砍掉"),
+    "开": ("开启", "已开", "打开", "启用"),
+    "关": ("关闭", "关着", "关掉", "停用", "禁用"),
+    "已生效": ("已经生效",),
+    "已修复": ("已修好", "修好了"),
+    "未挂载": ("没挂载", "没有挂载", "未挂上"),
+    "未启动": ("没启动", "没有启动", "没起"),
+    "全空": ("全为空", "全是空"),
+    "summary": ("摘要",),
+    "raw": ("原文",),
+}
 
-def grounded(decl: dict, texts: list[str]) -> bool:
-    """机械接地 v4（2026-12-05 标定后）：
+#: 属性锚（R4）：属性本身在句中出现即可当结构证据（不做对象词表匹配）
+_ATTR_ANCHORS = {
+    "许可": ("许可", "协议", "授权", "license"),
+    "版本": ("版本", "version", "版号"),
+    "路径": ("路径", "目录", "位置", "根目录", "根：", "存放"),
+    "名称": ("名称", "名字", "标签名", "题目", "标题", "叫做", "命名"),
+}
 
-    1) 值里出现箭头表达式（A → B）→ 拒绝（是引述对比，不是声明值）；
-    2) 同句「值 + 状态标记」才算；
-    3) 若该句带历史转述词（那天/回顾/汇总…），必须有强现在时标记，否则拒绝。
+#: 计数词（R6）：计数事实本身就是状态
+_COUNT_WORDS = ("条", "个", "行", "段", "次", "份", "页", "题", "人", "项", "共", "合计",
+                "有", "剩", "最多", "上限", "阈值", "数量", "总量")
+
+#: 英文状态白名单（R3 判断句用）
+_EN_STATUS = ("on", "off", "up", "down", "ok", "unloaded", "loaded", "running",
+              "stopped", "true", "false", "enabled", "disabled")
+
+
+def _norm_text(text) -> str:
+    """接地比对文本归一：全角→半角（NFKC）+ 去 Markdown 强调/行内代码符号。
+
+    为什么：原文里大量 `**已冻结**`、`` `v1.4` `` 会把「值/标记」切断，属于「值写法差异」，
+    不是「没写」；归一后仍是逐字比对，不引入语义猜测。
     """
-    val = re.sub(r"^[约≈~～]|^大约", "", str(decl.get("value") or "").strip())
-    val = val.strip("`'\"“”。，, ")
+    t = unicodedata.normalize("NFKC", str(text or ""))
+    for ch in ("**", "__", "~~", "`"):
+        t = t.replace(ch, "")
+    return t
+
+
+def _ground_value(value) -> str:
+    """接地比对用的值：全角→半角、去引号/价格前缀（约/≈/～）。"""
+    v = unicodedata.normalize("NFKC", str(value or "")).strip().strip("`'\"“”。，, ")
+    for prefix in ("大约", "约", "≈", "~", "～"):
+        if v.startswith(prefix):
+            v = v[len(prefix):].strip()
+            break
+    return v
+
+
+def _value_variants(val: str) -> list[tuple[str, bool]]:
+    """值 → [(变体, 是否弱变体)]；弱变体（核心 token / 口语别名）额外要求对象同句。"""
+    out = [(val, False)]
+    for core in _value_cores(val):
+        if core and core != val:
+            out.append((core, True))
+    for canon, aliases in _VALUE_ALIASES.items():
+        if val == canon:
+            out.extend((a, True) for a in aliases if a and a != val)
+    seen, uniq = set(), []
+    for v, alias in out:
+        v = v.replace(" ", "").strip()
+        if v and v not in seen:
+            seen.add(v)
+            uniq.append((v, alias))
+    return uniq
+
+
+def _find_hits(sent: str, variants: list[tuple[str, bool]]) -> list[tuple[int, int, str, bool]]:
+    """在扁平句子里找值（及其变体）的所有出现位置。"""
+    low = sent.lower()
+    hits = []
+    for v, alias in variants:
+        vlow = v.lower()
+        if not vlow:
+            continue
+        start = 0
+        while True:
+            i = low.find(vlow, start)
+            if i < 0:
+                break
+            hits.append((i, i + len(vlow), v, alias))
+            start = i + 1
+    hits.sort(key=lambda h: (h[0], h[1]))
+    return hits
+
+
+def _has_marker(sent: str, start: int, end: int, markers, value: str = "") -> str:
+    """同句里、且**不落在值内部**的状态标记（避免「值=暂停、标记=暂停」这种自证）。
+
+    例外：标记落在**值的口语变体**里但本身不是值的一部分（如值「已生效」、原文「已经生效」里的
+    「已经」），算合法状态标记——这是 R5 值写法归一的配套，不是自证。
+    """
+    for m in markers:
+        i = sent.find(m)
+        while i >= 0:
+            if i + len(m) <= start or i >= end:
+                return m
+            if value and m not in value:
+                return m
+            i = sent.find(m, i + 1)
+    return ""
+
+
+def _bool_hit_ok(sent: str, start: int, end: int, val: str) -> bool:
+    """R8 单字守卫：值只有「开/关/是/否」时，必须落在「默认/已/配置/状态/：true」语境里。
+
+    反例：「开了新会话」「跟 DSH 无关」——单字在别的词里出现，不能当状态证据。
+    """
+    prev = sent[start - 1] if start > 0 else ""
+    nxt = sent[end] if end < len(sent) else ""
+    ctx = sent[max(0, start - 5): end + 6]
+    if val == "开":
+        if prev == "关" or nxt == "了":       # 「开关」「开了新会话」不是状态断言
+            return False
+        if re.search(r"(?:开启|开着|打开|已开)", ctx):
+            return True
+        return bool(re.search(r"(?:默认|已|配置|状态|是|为|[：:=（(|])\s*开", ctx))
+    if val == "关":
+        if prev == "开":                       # 「开关」
+            return False
+        if prev in "无相有关" or nxt in "注系于键怀联照":   # 无关/相关/有关/关注/关系/关于…
+            return False
+        if re.search(r"(?:关闭|关着|关掉|已关|默认关)", ctx):
+            return True
+        return bool(re.search(r"(?:默认|已|配置|状态|是|为|[：:=（(|])\s*关", ctx))
+    if val in "是否10":
+        return bool(re.search(r"(?:默认|状态|是|为|[：:=（(|])\s*" + re.escape(val), ctx))
+    return False
+
+
+def _token_boundary_ok(sent: str, start: int, end: int, variant: str) -> bool:
+    """数字值必须独立成 token：值「3」不能匹配到「34 条」「3.5」里。"""
+    if not variant.isdigit():
+        return True
+    prev = sent[start - 1] if start > 0 else ""
+    nxt = sent[end] if end < len(sent) else ""
+    if prev and (prev.isdigit() or prev in ".,"):
+        return False
+    if nxt and (nxt.isdigit() or nxt in ".,%"):
+        return False
+    return True
+
+
+def _hit_guards(attr: str, sent: str, start: int, end: int, variant: str, alias: bool,
+                obj_terms: list[str]) -> bool:
+    """任何「值」命中都要过的基础守卫：数字 token 边界；开关单字的状态语境；短别名要有对象同句。"""
+    if not _token_boundary_ok(sent, start, end, variant):
+        return False
+    if len(variant) == 1 and attr == "开关":
+        if not _bool_hit_ok(sent, start, end, variant):
+            return False
+        if alias and not any(t and t in sent for t in obj_terms):
+            return False
+    return True
+
+
+def _object_terms(decl: dict) -> list[str]:
+    """声明的对象在原文里可能出现的写法（原文名 / 词表规范名）。"""
+    raw = str(decl.get("object") or "").strip()
+    terms = []
+    if raw:
+        terms.append(raw)
+    canon = ""
+    try:
+        canon = _object_canonical(raw)
+    except Exception:                                         # noqa: BLE001
+        canon = ""
+    if canon and canon not in terms:
+        terms.append(canon)
+    return terms
+
+
+def _plan_blocked(window: str) -> bool:
+    return any(p in window for p in _PLAN_MARKERS)
+
+
+#: 「下一步/计划」类小标题：跨段继承的计划上下文（只认标题词，避免上一段无关的「如果/可以」误伤）
+_HEADING_PLAN = ("下一步", "接下来", "计划", "待办", "即将", "后续")
+
+
+def _heading_plan(tail: str) -> bool:
+    return any(p in tail for p in _HEADING_PLAN)
+
+
+def _history_blocked(window: str) -> bool:
+    return any(h in window for h in _HISTORY) and not any(s in window for s in _STRONG)
+
+
+def _object_adjacent(sent: str, start: int, end: int, obj_terms: list[str], gap_max: int = 10) -> bool:
+    """R7 对象+值相邻：同一句里对象名与值字距 ≤10（「判分器 v2：」「会话日志根：<路径>」）。"""
+    for t in obj_terms:
+        i = sent.find(t)
+        while i >= 0:
+            j = i + len(t)
+            gap = start - j if j <= start else i - end
+            if 0 <= gap <= gap_max:
+                return True
+            i = sent.find(t, i + 1)
+    return False
+
+
+def _copula_evidence(attr: str, sent: str, start: int, val: str) -> bool:
+    """R3 判断句/等号：值紧跟在「是 /= / 为 / 来自」之后 ≤12 字，且属性值形态对得上。"""
+    low = val.lower()
+    if attr == "版本":
+        shape = bool(re.fullmatch(r"[vV]?\d+(?:\.\d+){0,3}", val)
+                     or re.fullmatch(r"build\d+", low) or re.fullmatch(r"b\d{4,}", low))
+    elif attr == "许可":
+        shape = bool(re.search(r"MIT|Apache|BSD|GPL|CC-|PolyForm|MPL|AGPL|商业|非商用|License",
+                               val, re.I))
+    elif attr in ("数量", "阈值"):
+        shape = any(c.isdigit() for c in val)
+    elif attr == "状态":
+        shape = low in _EN_STATUS or any(w in val for w in
+                                         ("已", "未", "在", "开", "关", "停", "默认", "暂停",
+                                          "封存", "跑", "模拟", "挂载", "启动"))
+    elif attr == "开关":
+        shape = low in ("true", "false", "on", "off", "1", "0", "开", "关")
+    else:
+        return False
+    if not shape:
+        return False
+    for marker in ("是", "=", "为", "来自"):
+        for m in re.finditer(re.escape(marker), sent):
+            i = m.start()
+            prev = sent[i - 1] if i else ""
+            if marker == "是" and prev in "但只还于或就都总可因":
+                continue
+            if marker == "为" and prev in "因认作成行以较人":
+                continue
+            gap = start - (i + len(marker))
+            if 0 <= gap <= 12:
+                if marker != "=" and any(ch in sent[i:m.start() + gap + 1] for ch in "用拿做由从"):
+                    continue       # 「页面是用 v1.4 做的」不是「版本是 v1.4」
+                if attr in ("数量", "阈值") and marker != "=":
+                    continue       # 数量/阈值只认等号，不认裸「是」
+                return True
+    return False
+
+
+def _bool_phrase(sent: str, val: str) -> bool:
+    """开关的口语状态短语（「默认关」「关着」「开启」）——只对 attr=开关 且对象同句时用。"""
+    if val in ("开启", "开", "启用", "true", "on", "1"):
+        return bool(re.search(r"已开|开启|开着|打开|启用|true|(?<![a-z])on(?![a-z])", sent, re.I))
+    if val in ("关闭", "关", "停用", "禁用", "false", "off", "0"):
+        return bool(re.search(r"关着|关闭|关掉|已关|默认关|停用|禁用|false|(?<![a-z])off(?![a-z])|砍掉",
+                              sent, re.I))
+    return False
+
+
+def _judgment_ok(attr: str, sent: str, start: int, end: int, val: str,
+                 alias: bool, obj_terms: list[str]) -> bool:
+    """结构证据（judgment 级）：全是「现在是什么」的机械形态，不做语义推断。"""
+    if not _hit_guards(attr, sent, start, end, val, alias, obj_terms):
+        return False
+    if _copula_evidence(attr, sent, start, val):                      # R3 判断句/等号
+        return True
+    anchors = _ATTR_ANCHORS.get(attr) or ()
+    if anchors and any(a in sent for a in anchors):                   # R4 属性锚
+        return True
+    if (attr in ("数量", "阈值") and any(c.isdigit() for c in val)
+            and any(w in sent for w in _COUNT_WORDS)):                # R6 计数句
+        return True
+    if _object_adjacent(sent, start, end, obj_terms):                 # R7 对象+值相邻
+        return True
+    if (re.fullmatch(r"[A-Za-z0-9._\-/]+", val)
+            and re.search(r"[A-Za-z_][\w.\-]*\s*[:=]\s*$", sent[:start])):   # 配置赋值 key: value
+        return True
+    if attr == "开关" and any(t and t in sent for t in obj_terms) and _bool_phrase(sent, val):
+        return True                                                   # R8 口语布尔短语
+    if len(val) == 1 and val in "开关是否":                             # R8 单字布尔状态语境
+        return True
+    return False
+
+
+#: 表格行里的确认符（opt-in table 级用）
+_ROW_CONFIRM = ("✅", "✔", "✓", "❌")
+
+
+def _table_row_ok(attr: str, line: str, start: int, end: int, val: str, alias: bool,
+                  obj_terms: list[str], lead: str) -> bool:
+    """opt-in：表格行证据（默认关，保留「表格行一票否决」的现状口径）。"""
+    if not _hit_guards(attr, line, start, end, val, alias, obj_terms):
+        return False
+    if _has_marker(line, start, end, _MARKERS + _MARKERS_MEDIUM_ONLY, val):
+        return True
+    if any(c in line for c in _ROW_CONFIRM):
+        return True
+    if re.search(r"[A-Za-z_][\w.\-]*\s*[:=]\s*[^\s|]+", line):
+        return True
+    arrow = max(line.find("→"), line.find("->"))
+    if arrow >= 0 and start > arrow:
+        return True
+    if _object_adjacent(line, start, end, obj_terms):
+        return True
+    if any(x in lead for x in ("改成", "改为", "设为", "换成", "统一为", "决定", "结论", "定为")):
+        return True
+    return False
+
+
+def grounded(decl: dict, texts: list[str], levels=None) -> bool:
+    """机械接地 v5（2026-12-05 P1 分级接地）：只救「规则误杀」，不放松到计划句/跨句臆测。
+
+    证据分级（`levels` 默认 strong + judgment + medium；table 为 opt-in，默认关）：
+
+    1) **strong**：同句「值 + 状态标记」；标记词表只收「状态/变更已完成」义；
+       历史转述句（那天/回顾/汇总…）必须带强现在时；表格行含「|」一票否决
+       （与 v4 一致，除非句内出现强现在时）。
+    2) **judgment**：结构证据——判断句（是/=/为 + 值）、属性锚、计数句、对象+值相邻、
+       配置赋值、单字布尔的状态语境；遇到「接下来/准备/计划/将要/待办/下一步」等
+       未来时标记则不作数。
+    3) **medium**：同段相邻两句（或同句）里「值 + 标记」字距 ≤60，且没有未来时标记、
+       没有历史转述、对象名在同一窗口出现。
+    4) **table**（默认关）：表格行内出现标记 / ✅ / `key: value` / 箭头 / 对象相邻。
+    """
+    levels = tuple(GROUND_LEVELS) if levels is None else tuple(levels)
+    val = _ground_value(decl.get("value"))
     if not val or any(x in val for x in ("→", "->", "=>")):
         return False
-    cores = _value_cores(val)
-    if not cores:
+    variants = _value_variants(val)
+    if not variants:
         return False
-    for text in texts:
-        for sent in re.split(r"[。；;\n！？!?]", text or ""):
-            if not any(c in sent for c in cores):
+    attr = str(decl.get("attribute") or "").strip()
+    obj_terms = _object_terms(decl)
+    for text in texts or []:
+        for sents, prev_tail in _iter_blocks(text):
+            para_flat = "".join(s for s, _, _ in sents)
+            for idx, (sent, s_start, s_end) in enumerate(sents):
+                hits = _find_hits(sent, variants)
+                if not hits:
+                    continue
+                lead = prev_tail[-80:] + para_flat[max(0, s_start - 80):s_start]
+                # 表格行：含「|」默认一票否决（强现在时例外，沿用 v4）
+                if "|" in sent and not any(x in sent for x in _STRONG):
+                    if "table" in levels and any(
+                            _table_row_ok(attr, sent, h[0], h[1], h[2], h[3], obj_terms, lead)
+                            for h in hits):
+                        return True
+                    continue
+                sent_hist = _history_blocked(sent)
+                sent_plan = any(p in sent for p in _STRONG_PLAN)
+                if "strong" in levels and not sent_hist and not sent_plan:
+                    for start, end, variant, alias in hits:
+                        if not _hit_guards(attr, sent, start, end, variant, alias, obj_terms):
+                            continue
+                        if _has_marker(sent, start, end, _MARKERS, val):
+                            return True
+                if "judgment" in levels:
+                    plan_window = sent + para_flat[max(0, s_start - 80):s_start]
+                    if (not _plan_blocked(plan_window) and not _heading_plan(prev_tail[-40:])
+                            and not sent_hist):
+                        for h in hits:
+                            if _judgment_ok(attr, sent, h[0], h[1], h[2], h[3], obj_terms):
+                                return True
+                if "medium" in levels and _medium_ok(
+                        attr, sents, idx, hits, para_flat, prev_tail, obj_terms):
+                    return True
+    return False
+
+
+def _iter_blocks(text):
+    """把一段文本切成「段落 → 句子」：产出 (sents, prev_tail)。
+
+    sents：[(扁平句子, 段内起点, 段内终点)]；扁平化 = 去空白，便于「值写法差异」比对；
+    prev_tail：上一段末尾 120 字，用于识别「## 下一步」这类计划上下文（中证据/结构证据的否决）。
+    """
+    prev_tail = ""
+    for para in re.split(r"\n\s*\n", _norm_text(text)):
+        sents, pos = [], 0
+        for line in para.split("\n"):
+            for seg in re.split(r"[。；;！？!?]", line):
+                seg = seg.replace(" ", "").replace("\t", "").strip()
+                if not seg:
+                    continue
+                sents.append((seg, pos, pos + len(seg)))
+                pos += len(seg)
+        if sents:
+            yield sents, prev_tail
+        prev_tail = "".join(s for s, _, _ in sents)[-120:]
+
+
+def _medium_ok(attr: str, sents, idx: int, hits, para_flat: str, prev_tail: str,
+               obj_terms: list[str]) -> bool:
+    """中证据（medium 级）：同段相邻两句内「值 + 标记」字距 ≤60，且无计划义/历史转述。
+
+    「结论」只在中证据里算数；且要求窗口里有对象名，或窗口里出现决策词（选/定/决定/方案），
+    这样「结论：v1.4 可能更好」这种纯讨论句过不去。
+    """
+    for start, end, variant, alias in hits:
+        visit = sents[idx][0]
+        astart, aend = sents[idx][1] + start, sents[idx][1] + end
+        for j in (idx - 1, idx, idx + 1):
+            if not (0 <= j < len(sents)):
                 continue
-            if not any(m in sent for m in _MARKERS):
-                continue
-            if any(h in sent for h in _HISTORY) and not any(s in sent for s in _STRONG):
-                continue
-            if "|" in sent and not any(s in sent for s in _STRONG):
-                continue          # 表格行/汇总行（如「| 1 | 许可证从 PolyForm 改为 MIT |」）
-            return True
+            osent, ostart, _oend = sents[j]
+            for m in _MARKERS + _MARKERS_MEDIUM_ONLY:
+                k = osent.find(m)
+                while k >= 0:
+                    mstart, mend = ostart + k, ostart + k + len(m)
+                    overlap = mstart < aend and mend > astart
+                    gap = (astart - mend) if mend <= astart else (mstart - aend)
+                    if not overlap and 0 <= gap <= 60:
+                        lo = max(0, min(astart, mstart) - 60)
+                        hi = max(aend, mend) + 60
+                        window = prev_tail[-60:] + para_flat[lo:hi]
+                        has_obj = any(t and t in window for t in obj_terms)
+                        if (m in _MARKERS_MEDIUM_ONLY and not has_obj
+                                and any(w in window for w in ("选", "定", "决定", "采用", "方案", "确认"))):
+                            has_obj = True
+                        if (has_obj and not _plan_blocked(window)
+                                and not _heading_plan(prev_tail[-40:])
+                                and not _history_blocked(window)
+                                and _hit_guards(attr, visit, start, end, variant, alias, obj_terms)):
+                            return True
+                    k = osent.find(m, k + 1)
     return False
 
 

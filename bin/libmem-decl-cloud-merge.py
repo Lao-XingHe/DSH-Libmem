@@ -10,9 +10,18 @@
   3. 接地守卫（值+状态标记同句）；
   4. 去重后建边，打印统计与样例。
 
+P2 言语行为兜底（2026-12-05，默认开）：
+  narrate/hypothesize/procedure 里，若「值所在句」出现变更动词 → 升级 mutate；
+  出现「结论/决定/采用/定为/设为/现在是/当前是/已经是/默认是」且同句无变更动词 → 升级 declare。
+  表格行（含 |）与历史转述句（那天/回顾/汇总…）不升级。
+  每次升级写 `speech_act_orig` / `upgrade_basis` 到沙箱表，并落 `speech-upgrades.json`；
+  `--rollback-upgrades` 可按审计文件回滚（沙箱 header 用 `--no-speech-fallback` 重跑重建）。
+
 用法：
-    python bin/libmem-decl-cloud-merge.py            # 合并 + 校验 + 写沙箱
+    python bin/libmem-decl-cloud-merge.py            # 合并 + 校验 + 言语行为兜底 + 写沙箱
+    python bin/libmem-decl-cloud-merge.py --no-speech-fallback   # 关兜底（对照/回滚）
     python bin/libmem-decl-cloud-merge.py --stats     # 只看沙箱现状
+    python bin/libmem-decl-cloud-merge.py --rollback-upgrades    # 按审计文件回滚升级
 """
 from __future__ import annotations
 
@@ -20,6 +29,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sqlite3
 import sys
 
@@ -55,30 +65,196 @@ def _cold_texts(date: str) -> dict:
     return out
 
 
-def restore_sandbox(decls: list[dict]) -> dict:
-    from services.B8_catalog import state_declarations as D
-    conn = sqlite3.connect(SANDBOX_DB)
-    conn.execute("CREATE TABLE IF NOT EXISTS cloud_declarations ("
-                 "id TEXT PRIMARY KEY, date TEXT, memory_id TEXT, record_id TEXT, "
-                 "object TEXT, attribute TEXT, value TEXT, speech_act TEXT, "
-                 "confidence TEXT, evidence_quote TEXT, accepted INTEGER, reason TEXT)")
+# ---------------------------------------------------------------------------
+# P2 · 言语行为机械兜底（2026-12-05）
+# ---------------------------------------------------------------------------
+#: 变更动词（任务书 B 的闭集）。命中顺序无关，只看句子（不是整轮）里有没有。
+MUTATE_VERBS = ("改成", "改为", "换回", "换成", "推翻", "不再用", "停用", "启用",
+                "调整为", "更新为", "替换为", "改回", "调到", "调为", "降为", "升为",
+                "变成", "统一为")
+#: 断定词：同句没有变更动词时，才用来升级 declare
+DECLARE_HINTS = ("结论", "决定", "采用", "定为", "设为", "现在是", "当前是", "已经是", "默认是")
+#: 表格行 / 历史转述句：一律不升级（回顾旧事不是「现在是什么」）
+UPGRADE_GUARD_MARKS = ("|", "那天", "当天", "回顾", "汇总", "总结", "复盘", "此前", "历史上", "之前")
+#: 只有这三类会被兜底重标
+UPGRADABLE_FROM = ("narrate", "hypothesize", "procedure")
+
+_CLOUD_DDL = ("CREATE TABLE IF NOT EXISTS cloud_declarations ("
+              "id TEXT PRIMARY KEY, date TEXT, memory_id TEXT, record_id TEXT, "
+              "object TEXT, attribute TEXT, value TEXT, speech_act TEXT, "
+              "confidence TEXT, evidence_quote TEXT, accepted INTEGER, reason TEXT, "
+              "speech_act_orig TEXT, upgrade_basis TEXT, upgrade_evidence TEXT)")
+_UPGRADE_DDL = ("CREATE TABLE IF NOT EXISTS speech_upgrades ("
+                "id TEXT PRIMARY KEY, run_at TEXT, date TEXT, record_id TEXT, "
+                "object TEXT, attribute TEXT, value TEXT, upgraded_from TEXT, "
+                "upgraded_to TEXT, basis TEXT, evidence TEXT, accepted INTEGER, reason TEXT)")
+
+
+def _decl_row_id(d: dict) -> str:
+    """沙箱行 id：date|record_id|object|attribute|value 的 md5（与云表、回滚同口径）。"""
+    import hashlib
+    return hashlib.md5(("|".join([str(d.get("date")), str(d.get("record_id")), str(d.get("object")),
+                                 str(d.get("attribute")), str(d.get("value"))])).encode()).hexdigest()[:16]
+
+
+def _value_cores(value: str) -> list[str]:
+    """取值的核心 token（与 grounded._value_cores 同口径：长值也认连字符前半段）。"""
+    value = str(value or "").strip().strip("`'\"“”。，, ")
+    cores = [value]
+    for sep in ("-", "_", "/", " "):
+        if sep in value:
+            head = value.split(sep)[0].strip()
+            if len(head) >= 3:
+                cores.append(head)
+    return [c for c in dict.fromkeys(cores) if c]
+
+
+_NUM_CORE = re.compile(r"^(?:[<>]=?)?\d+(?:\.\d+)?$")
+
+
+def _value_in_sentence(sent: str, core: str) -> bool:
+    """值是否出现在句子里。纯数字要**数字边界**：值=30 不能命中 300 / 4226 / 1.30。"""
+    if _NUM_CORE.match(core):
+        pat = r"(?<![\d.,])" + re.escape(core) + r"(?![\d.,])"
+        return re.search(pat, sent) is not None
+    return core in sent
+
+
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"[。；;\n！？!?]", str(text or "").replace("\r", "")) if s.strip()]
+
+
+def speech_act_fallback(decl: dict, body: str = "", evidence_quote: str = "") -> dict:
+    """言语行为机械兜底：narrate/hypothesize/procedure → declare/mutate（纯规则、零 LLM）。
+
+    判定只在**同句**内做：句中必须同时出现「值」和一个变更动词/断定词。
+    以下情况整条不升级（并留 skip 原因供审计）：
+      · 值的同句是表格行（含 |）或历史转述句（那天/回顾/汇总…）——回顾旧事不是当前状态；
+      · 值只出现在「300 里的 30」这种非独立数字里（纯数字按数字边界匹配）。
+    返回 {} = 不升级；否则 {"speech_act","upgraded_from","upgrade_basis","upgrade_evidence"}
+    或 {"speech_act":"","upgrade_skip":...}（有证据句但被表格/历史守卫挡下）。
+    同一输入永远同一输出 → 可在沙箱复现、可按审计文件回滚。
+    """
+    orig = str(decl.get("speech_act") or "").strip()
+    if orig not in UPGRADABLE_FROM:
+        return {}
+    cores = _value_cores(decl.get("value"))
+    if not cores:
+        return {}
+    candidates = _sentences(evidence_quote) + _sentences(body)
+    eligible, blocked = [], []
+    for sent in candidates:
+        if not any(_value_in_sentence(sent, c) for c in cores):
+            continue
+        if any(g in sent for g in UPGRADE_GUARD_MARKS):
+            blocked.append(sent[:80])       # 表格行/历史汇总：整条不升级（即使引文片段本身干净）
+            continue
+        eligible.append(sent)
+    if blocked:
+        return {"speech_act": "", "upgraded_from": orig,
+                "upgrade_skip": "表格行/历史转述句不升级：" + blocked[0]}
+    # 先找变更动词（mutate 优先），再找断定词（declare）；保证「同句没有变更动词」才判 declare
+    for sent in eligible:
+        hit = next((v for v in MUTATE_VERBS if v in sent), "")
+        if hit:
+            return {"speech_act": "mutate", "upgraded_from": orig,
+                    "upgrade_basis": f"同句变更动词「{hit}」",
+                    "upgrade_evidence": sent[:160]}
+    for sent in eligible:
+        hit = next((h for h in DECLARE_HINTS if h in sent), "")
+        if hit:
+            return {"speech_act": "declare", "upgraded_from": orig,
+                    "upgrade_basis": f"同句断定词「{hit}」",
+                    "upgrade_evidence": sent[:160]}
+    return {}
+
+
+def _ensure_sandbox_table(conn) -> None:
+    conn.execute(_CLOUD_DDL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(cloud_declarations)")}
+    for name in ("speech_act_orig", "upgrade_basis", "upgrade_evidence"):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE cloud_declarations ADD COLUMN {name} TEXT")
+    conn.execute(_UPGRADE_DDL)
+
+
+def restore_sandbox(decls: list[dict], db_path: str | None = None) -> dict:
+    from services.B8_catalog import state_declarations as D  # noqa: F401  (保持与原行为一致)
+    conn = sqlite3.connect(db_path or SANDBOX_DB)
+    _ensure_sandbox_table(conn)
     conn.execute("DELETE FROM cloud_declarations")
     acc = rej = 0
-    for i, d in enumerate(decls):
-        import hashlib
-        did = hashlib.md5(("|".join([str(d.get("date")), str(d.get("record_id")), str(d.get("object")),
-                                     str(d.get("attribute")), str(d.get("value"))])).encode()).hexdigest()[:16]
+    for d in decls:
         conn.execute(
-            "INSERT OR REPLACE INTO cloud_declarations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (did, d.get("date") or "", d.get("memory_id") or "",
+            "INSERT OR REPLACE INTO cloud_declarations "
+            "(id, date, memory_id, record_id, object, attribute, value, speech_act, "
+            " confidence, evidence_quote, accepted, reason, speech_act_orig, upgrade_basis, upgrade_evidence) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (_decl_row_id(d), d.get("date") or "", d.get("memory_id") or "",
              d.get("record_id") or "", d.get("object") or "", d.get("attribute") or "",
              d.get("value") or "", d.get("speech_act") or "", d.get("confidence") or "",
              (d.get("evidence_quote") or "")[:200], 1 if d.get("accepted") else 0,
-             d.get("reason") or ""))
+             d.get("reason") or "", d.get("speech_act_orig") or None,
+             d.get("upgrade_basis") or None, d.get("upgrade_evidence") or None))
         acc += 1 if d.get("accepted") else 0
         rej += 0 if d.get("accepted") else 1
     conn.commit()
+    conn.close()
     return {"accepted": acc, "rejected": rej}
+
+
+def write_upgrade_audit(upgrades: list[dict], skipped: list[dict], db_path: str,
+                        json_path: str) -> dict:
+    """升级审计：一条 SQL 表 + 一份 JSON（可回滚）。upgrades 每条含 id/from/to/basis。"""
+    from datetime import datetime, timezone
+    run_at = datetime.now(timezone.utc).isoformat()
+    conn = sqlite3.connect(db_path)
+    _ensure_sandbox_table(conn)
+    conn.execute("DELETE FROM speech_upgrades")
+    for u in upgrades:
+        conn.execute(
+            "INSERT OR REPLACE INTO speech_upgrades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (u["id"], run_at, u.get("date") or "", u.get("record_id") or "",
+             u.get("object") or "", u.get("attribute") or "", u.get("value") or "",
+             u.get("upgraded_from") or "", u.get("upgraded_to") or "", u.get("basis") or "",
+             u.get("evidence") or "", 1 if u.get("accepted") else 0, u.get("reason") or ""))
+    conn.commit()
+    conn.close()
+    payload = {"generated_at": run_at, "db": os.path.abspath(db_path),
+               "count": len(upgrades), "upgrades": upgrades,
+               "skipped_table_or_history": skipped}
+    os.makedirs(os.path.dirname(json_path), exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=1)
+    return {"upgrades": len(upgrades), "skipped": len(skipped), "json": json_path}
+
+
+def rollback_upgrades(db_path: str, json_path: str) -> dict:
+    """按审计文件把 cloud_declarations 的 speech_act 还原为 upgraded_from。
+
+    只回滚沙箱表；`sandbox-header.db` 里的声明/边要重建——用
+    `--no-speech-fallback` 重跑一次 merge 即可（审计文件保留为历史）。
+    """
+    if not os.path.isfile(json_path):
+        return {"ok": False, "error": f"审计文件不存在：{json_path}"}
+    with open(json_path, encoding="utf-8") as f:
+        payload = json.load(f)
+    conn = sqlite3.connect(db_path)
+    _ensure_sandbox_table(conn)
+    restored = 0
+    for u in payload.get("upgrades", []):
+        cur = conn.execute(
+            "UPDATE cloud_declarations SET speech_act=speech_act_orig, "
+            "speech_act_orig=NULL, upgrade_basis=NULL, upgrade_evidence=NULL, "
+            "accepted=0, reason='回滚：言语行为已还原为原标注' "
+            "WHERE id=? AND speech_act_orig IS NOT NULL AND speech_act_orig<>''",
+            (u.get("id"),))
+        restored += cur.rowcount
+    conn.execute("DELETE FROM speech_upgrades")
+    conn.commit()
+    conn.close()
+    return {"ok": True, "restored": restored, "json": json_path,
+            "note": "沙箱 header 请用 --no-speech-fallback 重跑重建"}
 
 
 def main() -> int:
@@ -86,25 +262,44 @@ def main() -> int:
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--dir", default=CLOUD_DIR, help="批次目录（默认 decl-cloud）")
     ap.add_argument("--pattern", default="batch-*.jsonl")
+    ap.add_argument("--speech-fallback", dest="speech_fallback", action="store_true", default=True,
+                    help="言语行为机械兜底（默认开）")
+    ap.add_argument("--no-speech-fallback", dest="speech_fallback", action="store_false",
+                    help="关兜底（跑基线/回滚后重建）")
+    ap.add_argument("--sandbox-db", default=SANDBOX_DB,
+                    help="沙箱 SQLite（默认 decl-cloud/cloud-declarations.db；可指到 P2 专用库）")
+    ap.add_argument("--header-db", default=os.path.join(CLOUD_DIR, "sandbox-header.db"))
+    ap.add_argument("--upgrade-json", default=os.path.join(CLOUD_DIR, "speech-upgrades.json"))
+    ap.add_argument("--rollback-upgrades", action="store_true", help="按审计 JSON 回滚已升级的言语行为")
     args = ap.parse_args()
     from services.B8_catalog import state_declarations as D
-    from services.B3_header_engine.sqlite_store import get_conn
+    from services.B3_header_engine.sqlite_store import get_conn  # noqa: F401
+
+    if args.rollback_upgrades:
+        print(json.dumps(rollback_upgrades(args.sandbox_db, args.upgrade_json),
+                         ensure_ascii=False, indent=1))
+        return 0
 
     if args.stats:
-        if not os.path.isfile(SANDBOX_DB):
+        if not os.path.isfile(args.sandbox_db):
             print("沙箱库不存在")
             return 0
-        conn = sqlite3.connect(SANDBOX_DB)
+        conn = sqlite3.connect(args.sandbox_db)
         for row in conn.execute("SELECT accepted, COUNT(*) FROM cloud_declarations GROUP BY accepted"):
             print("accepted=", row[0], "count=", row[1])
-        for row in conn.execute("SELECT object, attribute, value, speech_act, date FROM cloud_declarations "
-                                "WHERE accepted=1 ORDER BY date LIMIT 20"):
+        has = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='speech_upgrades'").fetchone()
+        if has:
+            for row in conn.execute("SELECT COUNT(*) FROM speech_upgrades"):
+                print("言语行为升级条数 =", row[0])
+        for row in conn.execute("SELECT object, attribute, value, speech_act, date, speech_act_orig FROM "
+                                "cloud_declarations WHERE accepted=1 ORDER BY date LIMIT 20"):
             print("  ", row)
+        conn.close()
         return 0
 
     files = sorted(glob.glob(os.path.join(args.dir, args.pattern)))
     if not files:
-        print("没有 batch-*.jsonl，先让云端抽")
+        print(f"没有 {args.pattern}（目录 {args.dir}），先让云端抽")
         return 1
     raw = []
     for f in files:
@@ -115,8 +310,10 @@ def main() -> int:
                     raw.append(json.loads(line))
                 except Exception:                            # noqa: BLE001
                     pass
-    print(f"读入 {len(files)} 个文件，{len(raw)} 条原始声明")
+    print(f"读入 {len(files)} 个文件，{len(raw)} 条原始声明"
+          f"（言语行为兜底={'开' if args.speech_fallback else '关'}）")
     cache, checked = {}, []
+    upgrades, skipped = [], []
     ok = bad = 0
     for d in raw:
         date, rid = str(d.get("date") or ""), str(d.get("record_id") or "")
@@ -139,21 +336,51 @@ def main() -> int:
             decl["effective_time"] = str(rec.get("time") or date)
         except Exception:                                    # noqa: BLE001
             decl["effective_time"] = date
+        # ★ P2 言语行为兜底：先按机械规则重标，再做 schema/接地校验
+        fb = {}
+        quote = str(d.get("evidence_quote") or "").strip()
+        if args.speech_fallback:
+            fb = speech_act_fallback(decl, body, quote)
+            if fb.get("speech_act"):
+                decl["speech_act"] = fb["speech_act"]
+            elif fb.get("upgrade_skip"):
+                skipped.append({"date": date, "record_id": rid, "object": d.get("object"),
+                                "value": d.get("value"), "speech_act": d.get("speech_act"),
+                                "skip": fb["upgrade_skip"]})
         vok, vwhy = D.validate(decl, allow_provisional=True)
         if vok:
             gok = D.grounded(decl, [body])
         else:
             gok = False
-        quote = str(d.get("evidence_quote") or "").strip()
         qok = bool(quote) and quote in body
         accepted = bool(vok and gok and qok)
         reason = "ok" if accepted else (vwhy if not vok else ("原文不接地" if not gok else "evidence_quote 不在原文"))
-        checked.append((dict(d, memory_id=mid, **{"accepted": accepted, "reason": reason,
-                                                  "effective_time": decl["effective_time"]}),
-                        accepted, reason))
+        row = dict(d, memory_id=mid, **{"accepted": accepted, "reason": reason,
+                                        "effective_time": decl["effective_time"]})
+        if fb.get("speech_act"):
+            row.update({"speech_act": decl["speech_act"], "speech_act_orig": fb["upgraded_from"],
+                        "upgrade_basis": fb["upgrade_basis"],
+                        "upgrade_evidence": fb.get("upgrade_evidence", "")})
+            upgrades.append({"id": _decl_row_id(d), "date": date, "record_id": rid,
+                             "object": d.get("object"), "attribute": d.get("attribute"),
+                             "value": d.get("value"), "upgraded_from": fb["upgraded_from"],
+                             "upgraded_to": fb["speech_act"], "basis": fb["upgrade_basis"],
+                             "evidence": fb.get("upgrade_evidence", ""),
+                             "accepted": accepted, "reason": reason})
+        checked.append((row, accepted, reason))
         ok += accepted
         bad += 0 if accepted else 1
     print(f"校验：通过 {ok} 条，拒绝 {bad} 条")
+    if args.speech_fallback:
+        n_mut = sum(1 for u in upgrades if u["upgraded_to"] == "mutate")
+        n_dec = sum(1 for u in upgrades if u["upgraded_to"] == "declare")
+        n_acc = sum(1 for u in upgrades if u["accepted"])
+        print(f"言语行为兜底：升级 {len(upgrades)} 条（mutate {n_mut} / declare {n_dec}），"
+              f"升级后过校验 {n_acc} 条；表格行/历史转述句挡下 {len(skipped)} 条")
+        for u in upgrades:
+            mark = "✓" if u["accepted"] else "✗"
+            print(f"  {mark} {u['object']}.{u['attribute']}={u['value']} {u['upgraded_from']}→"
+                  f"{u['upgraded_to']}（{u['basis']}）")
     # 拒绝原因分布
     reasons = {}
     for _, a, r in checked:
@@ -168,33 +395,32 @@ def main() -> int:
             print(f"    ✗ {c.get('object')}.{c.get('attribute')} = {c.get('value')} [{c.get('speech_act')}] → {r}")
             shown += 1
     accepted_decls = [c for c, a, _ in checked if a]
-    sandbox = restore_sandbox([c for c, _, _ in checked])
-    print("沙箱写入:", sandbox, "->", SANDBOX_DB)
+    sandbox = restore_sandbox([c for c, _, _ in checked], db_path=args.sandbox_db)
+    print("沙箱写入:", sandbox, "->", args.sandbox_db)
+    if args.speech_fallback:
+        audit = write_upgrade_audit(upgrades, skipped, args.sandbox_db, args.upgrade_json)
+        print("升级审计:", json.dumps(audit, ensure_ascii=False))
     if accepted_decls:
-        conn = sqlite3.connect(SANDBOX_DB)
+        import shutil
+        db = args.header_db
+        if not os.path.isfile(db):
+            shutil.copy2(os.path.join(PLUGIN_ROOT, "v2", "data", "index", "header.db"), db)
+        sconn = sqlite3.connect(db)
         try:
-            db = os.path.join(CLOUD_DIR, "sandbox-header.db")
-            import shutil
-            if not os.path.isfile(db):
-                shutil.copy2(os.path.join(PLUGIN_ROOT, "v2", "data", "index", "header.db"), db)
-            sconn = sqlite3.connect(db)
-            try:
-                # 云端沙箱只放「云端抽出的声明」：先清掉从生产复制来的声明/边
-                sconn.executescript("DROP TABLE IF EXISTS declaration_edges;"
-                                    "DROP TABLE IF EXISTS state_declarations;")
-                sconn.commit()
-                res = D.insert_declarations(accepted_decls, dry_run=False, conn=sconn,
-                                            allow_provisional=True)
-                edges = D.build_edges(dry_run=False, conn=sconn)
-                print("沙箱声明:", json.dumps(res, ensure_ascii=False)[:200])
-                print("沙箱边:", json.dumps({k: v for k, v in edges.items() if k != "sample"}, ensure_ascii=False))
-                print("沙箱边样例:")
-                for row in sconn.execute("SELECT old_value, new_value, object_key, attribute FROM declaration_edges"):
-                    print("  ", row)
-            finally:
-                sconn.close()
+            # 云端沙箱只放「云端抽出的声明」：先清掉从生产复制来的声明/边
+            sconn.executescript("DROP TABLE IF EXISTS declaration_edges;"
+                                "DROP TABLE IF EXISTS state_declarations;")
+            sconn.commit()
+            res = D.insert_declarations(accepted_decls, dry_run=False, conn=sconn,
+                                        allow_provisional=True)
+            edges = D.build_edges(dry_run=False, conn=sconn)
+            print("沙箱声明:", json.dumps(res, ensure_ascii=False)[:200])
+            print("沙箱边:", json.dumps({k: v for k, v in edges.items() if k != "sample"}, ensure_ascii=False))
+            print("沙箱边样例:")
+            for row in sconn.execute("SELECT old_value, new_value, object_key, attribute FROM declaration_edges"):
+                print("  ", row)
         finally:
-            conn.close()
+            sconn.close()
     return 0 if ok else 2
 
 
