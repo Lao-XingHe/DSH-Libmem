@@ -468,6 +468,79 @@ def _v2_candidates(items: list, snippet_chars: int, max_expired: int, stats: dic
 
 
 
+def _declaration_candidates(items: list, snippet_chars: int, max_expired: int, stats: dict) -> list:
+    """从 `state_declarations` / `declaration_edges` 出状态头（WP3.1 声明优先，2026-12-05）。
+
+    只认声明：命中条目是某条边的「旧声明证据」→ 说清现行值与作废旧值；
+    没有声明依据 → 不产生状态段（机械保证「无声明依据的状态头 = 0」）。
+    """
+    ids = [it.get("memory_id") for it in items
+           if isinstance(it, dict) and it.get("memory_id")]
+    ids = list(dict.fromkeys(i for i in ids if i))
+    if not ids:
+        return []
+    stats["db_connects"] += 1
+    conn = _conn()
+    try:
+        if not _table_exists(conn, "declaration_edges"):
+            return []
+        rows = []
+        for chunk in _chunks(ids):
+            ph = ",".join("?" * len(chunk))
+            rows.extend(conn.execute(
+                "SELECT e.old_decl_id, e.new_decl_id, e.object_key, e.attribute, "
+                "e.old_value, e.new_value, o.memory_id, n.memory_id, n.effective_time "
+                "FROM declaration_edges e "
+                "JOIN state_declarations o ON o.id = e.old_decl_id "
+                "JOIN state_declarations n ON n.id = e.new_decl_id "
+                f"WHERE o.memory_id IN ({ph}) OR n.memory_id IN ({ph})",
+                chunk + chunk))
+        if not rows:
+            return []
+        all_ids = list({r[6] for r in rows} | {r[7] for r in rows})
+        summaries = {}
+        for chunk in _chunks(all_ids):
+            ph = ",".join("?" * len(chunk))
+            for mid, summary in conn.execute(
+                    f"SELECT memory_id, summary FROM memories WHERE memory_id IN ({ph})", chunk):
+                summaries[mid] = summary or ""
+        ptrs = _pointers(all_ids, snippet_chars, stats)
+        cands, seen = [], set()
+        for old_decl, new_decl, obj_key, attr, old_val, new_val, old_mid, new_mid, since in rows:
+            key = (old_mid, new_mid)
+            if key in seen:
+                continue
+            seen.add(key)
+            cur_ptr, exp_ptr = ptrs.get(new_mid), ptrs.get(old_mid)
+            if not cur_ptr or not exp_ptr:
+                continue
+            obj_attr = str(obj_key or "").split("|")
+            work = f"{obj_attr[0] if obj_attr else ''}·{attr}"
+            cands.append({
+                "work": work,
+                "current": {"memory_id": new_mid,
+                            "summary": _one_line(summaries.get(new_mid, "")),
+                            "valid_from": str(since or "")},
+                "as_of": str(since or ""),
+                "pairs": [(
+                    {"memory_id": old_mid,
+                     "summary": _one_line(summaries.get(old_mid, "")),
+                     "valid_from": "",
+                     "valid_to": str(since or ""),
+                     "superseded_by": new_mid},
+                    dict(exp_ptr, role="expired",
+                         claim=f"已作废（{str(since or '?')[:10]} 起被 {new_mid[:12]} 取代；"
+                               f"{attr}：{old_val} → {new_val}）"),
+                )],
+                "current_evidence": dict(
+                    cur_ptr, role="current",
+                    claim=f"现行（{attr} = {new_val}，{str(since or '?')[:10]} 起）"),
+            })
+        return cands[:max_expired]
+    finally:
+        conn.close()
+
+
 def _v2_candidate_for_work(work: str, snippet_chars: int, max_expired: int, stats: dict):
     """`memory_state(work)` 的 v2 分支：work 名 → `succession_v2` 边（匹配 对象/属性）。
 
@@ -644,7 +717,11 @@ def attach(resp: dict) -> dict:
         #   `succession_v2` 出状态（避开 terms[0] 聚合造成的 81~91% 假沿革；边是用户授权按初判执行后保留的，未逐条复核）；
         #   关着（默认）时走旧路径，交付与 1.4.5 逐字一致。
         from services.shared import features as _features
-        if _features.enabled("workkey_v2"):
+        if _features.enabled("state_declarations"):
+            cands = _declaration_candidates(items, lim["snippet"], lim["max_expired"], stats)
+            if not cands:
+                return resp
+        elif _features.enabled("workkey_v2"):
             cands = _v2_candidates(items, lim["snippet"], lim["max_expired"], stats)
             if not cands:
                 return resp
@@ -697,7 +774,11 @@ def attach_state(state_resp: dict) -> dict:
         #   memory_state 照旧编假沿革，两种口径）。v2 没有对应边就**不出段**，
         #   不退回旧 `succession`（那正是假沿革来源）。
         from services.shared import features as _features
-        if _features.enabled("workkey_v2"):
+        if _features.enabled("state_declarations"):
+            cands = _declaration_candidates(items, lim["snippet"], lim["max_expired"], stats)
+            if not cands:
+                return resp
+        elif _features.enabled("workkey_v2"):
             cand = _v2_candidate_for_work(state_resp.get("work") or "",
                                           lim["snippet"], lim["max_expired"], stats)
             if not cand:

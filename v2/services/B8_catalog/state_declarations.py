@@ -53,14 +53,14 @@ SPEECH_OK = ("declare", "mutate")
 
 _UNIT = r"(?:条|个|次|秒|分钟|小时|天|周|月|年|%|万|k|K|MB|GB|ms|毫秒|token|tokens|题|轮|版|份|页|人|核|层|倍|元|字)"
 _PATTERNS = {
-    "version": re.compile(r"^[vV]?\d+(?:\.\d+){0,3}$"),
-    "number_unit": re.compile(r"^\d+(?:\.\d+)?\s*" + _UNIT + r"$"),
+    "version": re.compile(r"^(?:[vV]?\d+(?:\.\d+){0,3}|build\s*\d+)$"),
+    "number_unit": re.compile(r"^\d+(?:\.\d+)?(?:\s*" + _UNIT + r")?$"),
     "path": re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]|\.{1,2}[\\/])|[\w.\-]+[\\/][\w.\-]+"),
     "bool": re.compile(r"^(?:开启|关闭|启用|禁用|开|关|true|false|是|否)$", re.I),
     "selection": re.compile(r"^\S{1,40}$"),
     "schedule": re.compile(r"(?:每|每天|每周|每月|每轮|\d)"),
     "name": re.compile(r"^\S{1,40}$"),
-    "status_enum": re.compile(r"^(?:开启|关闭|启用|禁用|进行中|已完成|待定|上线|下线|生效|失效)$"),
+    "status_enum": re.compile(r"^(?:开启|关闭|启用|禁用|进行中|已完成|待定|上线|下线|生效|已生效|失效|删除|已删除|保留|默认|是|否|ok|OK)$"),
     "license": re.compile(r"^\S{1,24}$"),
 }
 
@@ -140,7 +140,10 @@ def _value_ok(attr: str, value: str) -> tuple[bool, str]:
     vtype = ATTRS.get(attr)
     if not vtype:
         return False, f"属性不在闭集：{attr}"
-    value = (value or "").strip()
+    value = (value or "").strip().strip("`'\"“”。，, ")
+    for prefix in ("约", "大约", "≈", "~", "～"):
+        if value.startswith(prefix):
+            value = value[len(prefix):].strip()
     if not value:
         return False, "值为空"
     if not _PATTERNS[vtype].search(value):
@@ -209,7 +212,7 @@ _MARKERS = ("现在", "当前", "目前", "已经", "已改为", "已设", "改�
             "设置为", "换回", "换成", "推翻", "统一为", "定为", "变为", "更新为", "版本是",
             "用的是", "在用的是", "不再用", "停用", "启用", "选用", "决定用", "保留",
             "最终选", "改判", "调整为", "替换为", "上调为", "下调为", "回退到",
-            "结论", "选定", "最终定")
+            "结论", "选定", "最终定", "生效", "调到", "调为", "留着", "不换")
 
 
 def _value_cores(value: str) -> list[str]:
@@ -221,7 +224,8 @@ def _value_cores(value: str) -> list[str]:
             head = value.split(sep)[0].strip()
             if len(head) >= 3:
                 cores.append(head)
-    return [c for c in dict.fromkeys(cores) if len(c) >= 3]
+    # 短值（3 / 20 / 9B / MIT）本身就是可匹配的 token，不能按长度过滤掉
+    return [c for c in dict.fromkeys(cores) if len(c) >= 1]
 
 
 #: 历史转述/汇总上下文：出现这些词说明可能在「回顾旧事」，需要更强的现在时标记
