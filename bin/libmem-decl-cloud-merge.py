@@ -262,6 +262,10 @@ def main() -> int:
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--dir", default=CLOUD_DIR, help="批次目录（默认 decl-cloud）")
     ap.add_argument("--pattern", default="batch-*.jsonl")
+    ap.add_argument("--require-subject", action="store_true",
+                    help="G3 窄口径：泛称对象必须带 owner_raw，否则 provisional")
+    ap.add_argument("--require-quote-substring", action="store_true",
+                    help="G1：object_raw 必须是 evidence_quote 的连续子串")
     ap.add_argument("--speech-fallback", dest="speech_fallback", action="store_true", default=True,
                     help="言语行为机械兜底（默认开）")
     ap.add_argument("--no-speech-fallback", dest="speech_fallback", action="store_false",
@@ -412,7 +416,8 @@ def main() -> int:
                                 "DROP TABLE IF EXISTS state_declarations;")
             sconn.commit()
             res = D.insert_declarations(accepted_decls, dry_run=False, conn=sconn,
-                                        allow_provisional=True)
+                                        allow_provisional=True,
+                                        require_subject=args.require_subject)
             edges = D.build_edges(dry_run=False, conn=sconn)
             print("沙箱声明:", json.dumps(res, ensure_ascii=False)[:200])
             print("沙箱边:", json.dumps({k: v for k, v in edges.items() if k != "sample"}, ensure_ascii=False))

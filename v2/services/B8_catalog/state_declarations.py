@@ -53,7 +53,7 @@ ATTRS = {
 SPEECH_ACT = ("declare", "mutate", "narrate", "hypothesize", "procedure")
 SPEECH_OK = ("declare", "mutate")
 
-_UNIT = r"(?:条|个|次|秒|分钟|小时|天|周|月|年|%|万|k|K|MB|GB|ms|毫秒|token|tokens|题|轮|版|份|页|人|核|层|倍|元|字|行|词|位|分|点)"
+_UNIT = r"(?:条|个|次|秒|分钟|小时|天|周|月|年|%|万|k|K|MB|GB|ms|毫秒|token|tokens|题|轮|版|份|页|人|核|层|倍|元|字|行|词|位|分|点|字符|项|个月|个百分点|B)"
 _PATTERNS = {
     "version": re.compile(r"^(?:[vV]?\d+(?:\.\d+){0,3}|build\s*\d+)$"),
     "number_unit": re.compile(
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS state_declarations (
   char_start      INTEGER,
   char_end        INTEGER,
   source_turn     TEXT,               -- 冷库原始轮次 id（date#id）
+  subject         TEXT,               -- 原文主体 span（G3：谁的版本/许可/条数）
   created_at      TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_decl_uniq ON state_declarations(id);
@@ -118,6 +119,10 @@ _ATTR_SUFFIXES = ("选型", "版本", "开关", "状态", "数量", "路径", "�
 #: 泛化词不作为对象（长尾也不能收）
 _GENERIC_OBJECTS = {"记忆", "系统", "配置", "方案", "内容", "项目", "事情", "东西", "数据",
                     "信息", "功能", "问题", "状态", "结果", "过程", "内容", "文本"}
+
+
+#: G3 窄口径：这些「属性名词化/泛称」必须带原文主体，否则降 provisional（不建边）
+_G3_NARROW = {"许可证", "默认条数", "工具数量", "交付条数", "向量源"}
 
 
 def plausible_object(name: str) -> bool:
@@ -179,6 +184,9 @@ def _value_ok(attr: str, value: str) -> tuple[bool, str]:
 def ensure_table(conn) -> None:
     conn.executescript(_DDL)
     cols = [r[1] for r in conn.execute("PRAGMA table_info(state_declarations)")]
+    if "subject" not in cols:
+        conn.execute("ALTER TABLE state_declarations ADD COLUMN subject TEXT")
+        conn.commit()
     if "object_status" not in cols:
         conn.execute("ALTER TABLE state_declarations ADD COLUMN object_status TEXT DEFAULT 'canonical'")
         conn.commit()
@@ -731,7 +739,8 @@ def _decl_id(decl: dict) -> str:
 
 
 def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
-                        allow_provisional: bool = False) -> dict:
+                        allow_provisional: bool = False,
+                        require_subject: bool = False) -> dict:
     """校验并落表（只落 declare/mutate 且 schema 合格的）。"""
     own = conn is None
     if own:
@@ -749,6 +758,10 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
                 continue
             canonical = _object_canonical(decl["object"])
             object_status = "canonical"
+            subject = str(decl.get("subject") or decl.get("owner_raw") or "").strip()
+            if require_subject and object_status == "canonical" and \
+                    canonical in _G3_NARROW and not subject:
+                object_status = "provisional"       # G3 窄口径：无主体 → 不建边
             if not canonical and allow_provisional:
                 canonical = str(decl["object"]).strip()
                 object_status = "provisional"
@@ -758,6 +771,7 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
                 "object": canonical,
                 "object_key": _key(canonical),
                 "object_status": object_status,
+                "subject": subject,
                 "attribute": normalize_attr(decl["object"], decl["attribute"]),
                 "value": decl["value"].strip(),
                 "value_type": ATTRS[normalize_attr(decl["object"], decl["attribute"])],
@@ -778,12 +792,13 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
         before = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         conn.executemany(
             "INSERT OR IGNORE INTO state_declarations (id, memory_id, object, object_key, "
-            "object_status, attribute, value, value_type, speech_act, effective_time, content_path, "
-            "char_start, char_end, source_turn, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "object_status, subject, attribute, value, value_type, speech_act, effective_time, "
+            "content_path, char_start, char_end, source_turn, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(r["id"], r["memory_id"], r["object"], r["object_key"], r["object_status"],
-              r["attribute"], r["value"], r["value_type"], r["speech_act"], r["effective_time"],
-              r["content_path"], r["char_start"], r["char_end"], r["source_turn"],
-              r["created_at"]) for r in accepted])
+              r["subject"], r["attribute"], r["value"], r["value_type"], r["speech_act"],
+              r["effective_time"], r["content_path"], r["char_start"], r["char_end"],
+              r["source_turn"], r["created_at"]) for r in accepted])
         conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         out["written"] = after - before
@@ -867,6 +882,9 @@ def stats(conn=None) -> dict:
         out = {"declarations": _count("state_declarations"),
                "edges": _count("declaration_edges"),
                "by_attribute": {}, "by_speech_act": {}, "by_object_status": {}}
+        if out["declarations"]:
+            out["with_subject"] = conn.execute(
+                "SELECT COUNT(*) FROM state_declarations WHERE COALESCE(subject,'')<>''").fetchone()[0]
         if out["declarations"]:
             out["by_object_status"] = dict(conn.execute(
                 "SELECT COALESCE(object_status,'canonical'), COUNT(*) FROM state_declarations "
