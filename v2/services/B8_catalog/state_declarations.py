@@ -171,24 +171,35 @@ def validate(decl: dict) -> tuple[bool, str]:
 
 #: 状态断言标记（接地守卫用）：一句里同时出现「对象 + 值 + 这些词之一」才算声明
 _MARKERS = ("现在", "当前", "目前", "已经", "已改为", "已设", "改为", "改成", "设为",
-            "设置为", "换回", "推翻", "统一为", "定为", "变为", "更新为", "版本是",
-            "用的是", "在用的是", "不再用", "停用", "启用")
+            "设置为", "换回", "换成", "推翻", "统一为", "定为", "变为", "更新为", "版本是",
+            "用的是", "在用的是", "不再用", "停用", "启用", "选用", "决定用", "保留",
+            "最终选", "改判", "调整为", "替换为", "上调为", "下调为", "回退到")
+
+
+def _value_cores(value: str) -> list[str]:
+    """取值的核心 token（模型名太长时原文常只写前半段：bge-reranker-v2-m3 → bge）。"""
+    value = (value or "").strip()
+    cores = [value]
+    for sep in ("-", "_", "/", " "):
+        if sep in value:
+            head = value.split(sep)[0].strip()
+            if len(head) >= 3:
+                cores.append(head)
+    return [c for c in dict.fromkeys(cores) if len(c) >= 3]
 
 
 def grounded(decl: dict, texts: list[str]) -> bool:
-    """机械接地：source 原文里必须有一句同时出现「对象 + 值 + 状态标记」。
+    """机械接地：原文里必须有一句同时出现「值（或值核心 token）+ 状态标记」。
 
-    为什么需要（2026-12-04 干跑实测）：模型会把「聊天里提到 1.4.4」误判成
-    「记忆插件.版本 = 1.4.4 的 declare」；只靠 prompt 挡不住，加机械守卫。
+    对象不要求出现（上下文隐含）；值允许用核心 token（bge-reranker-v2-m3 → bge）。
+    代价是放宽一档，靠「值+标记同句」挡「只是提到」。
     """
-    obj = str(decl.get("object") or "").strip()
-    val = str(decl.get("value") or "").strip()
-    if not obj or not val:
+    cores = _value_cores(str(decl.get("value") or ""))
+    if not cores:
         return False
-    short_obj = obj[-4:] if len(obj) > 4 else obj    # 词表规范名 vs 原文写法可能不完全一致
     for text in texts:
         for sent in re.split(r"[。；;\n！？!?]", text or ""):
-            if val in sent and (obj in sent or short_obj in sent) and any(m in sent for m in _MARKERS):
+            if any(c in sent for c in cores) and any(m in sent for m in _MARKERS):
                 return True
     return False
 

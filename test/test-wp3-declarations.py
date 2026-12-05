@@ -69,7 +69,9 @@ def main() -> int:
     check(D.grounded(d, ["记忆插件 现在版本是 v1.4 了"]), "接地：现状句通过")
     check(not D.grounded(d, ["页面是用 v1.4 做的"]), "接地：只是提到值 → 不接地")
     check(not D.grounded(d, ["现在版本是 v1.5 了"]), "接地：值没出现 → 不接地")
-    check(not D.grounded(d, ["现在版本是 v1.4 了"]), "接地：对象不在同句 → 不接地") if False else None
+    check(D.grounded(d, ["记忆插件在讨论升级。现在版本是 v1.4 了"]), "接地：值+标记同句 → 通过")
+    check(D.grounded(d, ["决定选用 v1.4"]), "接地：选用 也算状态标记")
+    check(not D.grounded(d, ["页面是用 1.4.4 做的"]), "接地：仅提到（无状态标记）→ 不接地")
 
     # 2) 落表：合格入、不合格拒
     conn = _conn()

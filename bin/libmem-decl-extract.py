@@ -27,36 +27,36 @@ V2 = os.path.join(PLUGIN_ROOT, "v2")
 sys.path.insert(0, V2)
 
 PROMPT = """你是记忆系统的「状态声明抽取器」。输入是一轮真实对话（用户 + 助手全文）。
-任务：只抽取**显式状态声明或状态变更**，输出 JSON 对象（不要解释、不要代码块）。
+只抽取**显式状态声明**，输出 JSON：{"declarations":[...]}，不要解释、不要代码块。
 
-输出格式：
-{"declarations":[{"object":"…","attribute":"…","value":"…","speech_act":"…","effective_time":"YYYY-MM-DD"}]}
+每条：{"object":"具体对象","attribute":"版本|数量|路径|开关|选型|阈值|调度|名称|状态|许可","value":"取值本身","speech_act":"declare 或 mutate"}
 
-规则（必须遵守）：
-1) object：具体东西（例：重排模型 / 记忆插件 / 守护进程 / 许可证 / 提示词策略）。不要抽泛化主题。
-2) attribute：只能从这 10 个里选：版本、数量、路径、开关、选型、阈值、调度、名称、状态、许可。
-3) value：原文**明确写出**的取值（如 bge-reranker-v2-m3 / v1.4 / 每 3 小时 / MIT / 50 题）。不要概括。
-4) speech_act 五选一：
-   - declare：明确说「现在是什么值」（例：重排模型用 bge-reranker-v2-m3）
-   - mutate：明确说「从 A 改成 B / 改为 / 换回 / 推翻 / 不再用」（例：从 Qwen3 改为 bge）
-   - narrate：只是叙述发生了什么事件（例：跑了 1.3 冒烟测试、16:00 开会）
-   - hypothesize：假设/如果（例：需要的话可以换成 Kimi K3）
-   - procedure：操作流程说明（例：回滚就是把开关改回关）
-5) 抽不出就输出 {"declarations":[]}；**不许编造**；最多 5 条。
-6) **只是提到/引用/对比某个值不算声明**（例：聊天里出现「1.4.4 页面」「配置键 write.empty_guard」——
-   这不是在说「现在是什么值」）。只有出现「现在/当前/已经/从 A 改成 B/改为/换回/推翻」这类
-   明确的现状断言，才算 declare/mutate。
-7) value 只写**取值本身**，不要写配置键名、命令、文件名（除非 attribute=路径）。
-8) 示例：
-   用户：「重排模型现在用 bge-reranker-v2-m3」→ declare 重排模型.选型 = bge-reranker-v2-m3
-   用户：「把守护进程从 30 秒改为每 3 小时」→ mutate 守护进程.调度 = 每 3 小时
-   助手：「页面是用 1.4.4 版本做的」→ 不算（只是提到）→ []
-   助手：「如果你需要，可以换成 Kimi K3」→ hypothesize，不落表
+判定规则：
+- declare：明确说「现在/当前/已经 是什么值」。
+- mutate：明确说「原值被改掉」（改为/改成/换回/换成/推翻/不再用/停用/启用/调整为/更新为/替换为/改回）。
+- 叙述事件、跑测试、删文件、开会、假设、操作流程、只是提到某值 → **一律不输出**。
+- object 必须是原文里的具体名词（重排模型/提示词策略/守护进程/向量源/检索池/记忆插件），
+  不要用泛化词（记忆/系统/配置/方案），也不要拿文件名当对象。
+- value 只写取值（bge-reranker-v2-m3 / v1.4 / 每 3 小时 / MIT / 50 条），不要写句子。
+- 关键例：「上午决定选 A，下午实测推翻，最终保留 B」→ mutate 重排模型.选型 = B（一条，不要两条 declare）。
+- 最多 3 条；抽不出输出 {"declarations":[]}。
 
-对话原文：
 【用户】{user}
 【助手】{assistant}
 """
+
+
+def _dedupe_decls(decls: list[dict]) -> list[dict]:
+    """同一 (object, attribute, value) 只留一条：mutate 优先（同值若有一处是改判，按改判）。"""
+    best = {}
+    for d in decls:
+        key = (str(d.get("object")), str(d.get("attribute")), str(d.get("value")))
+        old = best.get(key)
+        if old is None:
+            best[key] = d
+        elif d.get("speech_act") == "mutate" and old.get("speech_act") != "mutate":
+            best[key] = d
+    return list(best.values())
 
 
 def _load_cold(date: str) -> list[dict]:
@@ -80,6 +80,7 @@ def _load_cold(date: str) -> list[dict]:
                 mid = memory_id_for(date, rid) if rid else ""
                 if mid:
                     out.append({"memory_id": mid, "rid": rid, "date": date,
+                                "time": str(rec.get("time") or date),
                                 "user": rec.get("user") or "", "assistant": rec.get("assistant") or "",
                                 "content_path": path, "char_start": pos,
                                 "char_end": pos + len(line.rstrip("\r\n")),
@@ -132,7 +133,9 @@ def main() -> int:
             "{assistant}", (e["assistant"] or "")[:4000])
         try:
             data = llm.small.infer_json(prompt, None, None) or {}
-            decls = data.get("declarations") or []
+            decls = data.get("declarations") if isinstance(data, dict) else data
+            if not isinstance(decls, list):
+                decls = []
         except Exception as error:                           # noqa: BLE001
             errors.append({"memory_id": e["memory_id"], "error": f"{type(error).__name__}: {error}"})
             continue
@@ -143,11 +146,11 @@ def main() -> int:
             decl.update({"memory_id": e["memory_id"], "content_path": e["content_path"],
                          "char_start": e["char_start"], "char_end": e["char_end"],
                          "source_turn": e["source_turn"],
-                         # ★ 不信模型编的日期：生效时间一律用冷库这条的日期
-                         "effective_time": e["date"]})
+                         # ★ 不信模型编的日期：用冷库这条的原始时间（同一天也要能排先后）
+                         "effective_time": e.get("time") or e["date"]})
             ok, why = D.validate(decl)
             if ok and not D.grounded(decl, [e["user"], e["assistant"]]):
-                ok, why = False, "原文不接地（没有一句同时出现 对象+值+状态标记）"
+                ok, why = False, "原文不接地（没有一句同时出现 值+状态标记）"
             if ok:
                 found.append(decl)
             else:
@@ -155,7 +158,9 @@ def main() -> int:
         if i % 10 == 0:
             print(f"  {i}/{len(todo)} 声明 {len(found)} 拒绝 {len(refused)}", flush=True)
 
-    print(f"\n抽到合格声明 {len(found)} 条；被拒 {len(refused)} 条；调用失败 {len(errors)} 条")
+    before = len(found)
+    found = _dedupe_decls(found)
+    print(f"\n抽到合格声明 {before} 条（去重后 {len(found)}）；被拒 {len(refused)} 条；调用失败 {len(errors)} 条")
     for d in found[:15]:
         print(f"  ✓ {d['object']}.{d['attribute']} = {d['value']} [{d['speech_act']}] {d['effective_time']} ({d['memory_id'][:10]})")
     for r in refused[:10]:
