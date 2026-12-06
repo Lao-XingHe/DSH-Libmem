@@ -749,6 +749,34 @@ def attach(resp: dict) -> dict:
     return resp
 
 
+def _declaration_items_for_work(work: str, stats: dict) -> list:
+    """`memory_state(work)` 的声明分支：work 名 → 该 work 的声明 memory_id 列表。
+
+    只用来给 `_declaration_candidates` 提供“命中条目”；有没有边、出不出段仍由它判。
+    """
+    from services.B8_catalog.authority import _key as auth_key
+    want = auth_key(work or "")
+    if not want:
+        return []
+    stats["db_connects"] += 1
+    conn = _conn()
+    try:
+        if not _table_exists(conn, "state_declarations"):
+            return []
+        rows = list(conn.execute(
+            "SELECT memory_id, object_key, object, attribute FROM state_declarations"))
+    finally:
+        conn.close()
+    mids = []
+    for mid, obj_key, obj, attr in rows:
+        names = (auth_key(obj_key or ""), auth_key(obj or ""),
+                 auth_key(f"{obj_key or ''}·{attr or ''}"), auth_key(f"{obj or ''}·{attr or ''}"))
+        if want and any(want in n or n in want for n in names if n):
+            if mid and mid not in mids:
+                mids.append(mid)
+    return [{"memory_id": m} for m in mids]
+
+
 def attach_state(state_resp: dict) -> dict:
     """给 `memory_state` 的结果追加同一个 `state_header` 段（开关关时原样返回）。
 
@@ -775,19 +803,22 @@ def attach_state(state_resp: dict) -> dict:
         #   不退回旧 `succession`（那正是假沿革来源）。
         from services.shared import features as _features
         if _features.enabled("state_declarations"):
+            items = _declaration_items_for_work(state_resp.get("work") or "", stats)
             cands = _declaration_candidates(items, lim["snippet"], lim["max_expired"], stats)
             if not cands:
-                return resp
+                return state_resp
         elif _features.enabled("workkey_v2"):
             cand = _v2_candidate_for_work(state_resp.get("work") or "",
                                           lim["snippet"], lim["max_expired"], stats)
             if not cand:
                 return state_resp
+            cands = [cand]
         else:
             cand = _candidate_from_state(state_resp, lim["snippet"],
                                          lim["max_expired"], stats)
             if not cand:
                 return state_resp
+            cands = [cand]
         cost = _finish_stats(stats)
         # 默认 0 = 不限额（只受条数上限）；>0 时按 T 同口径卡状态入口。
         try:
@@ -802,7 +833,15 @@ def attach_state(state_resp: dict) -> dict:
             lim = dict(lim, budget=max(0.0, min(ratio, 1.0)))
         else:
             base_chars = 10 ** 9
-        sh = _fit([cand], base_chars, lim, cost)
+        # 同一个 work 可能有多条边（多段沿革），只保留 as_of 最新的一条，避免重复 work。
+        by_work = {}
+        for cand in cands:
+            w = cand.get("work") or ""
+            old = by_work.get(w)
+            if old is None or str(cand.get("as_of") or "") >= str(old.get("as_of") or ""):
+                by_work[w] = cand
+        cands = list(by_work.values())
+        sh = _fit(cands, base_chars, lim, cost)
         if sh:
             state_resp["state_header"] = sh
     except Exception as error:                               # noqa: BLE001

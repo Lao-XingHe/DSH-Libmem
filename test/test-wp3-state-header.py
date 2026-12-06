@@ -295,14 +295,57 @@ def case_no_work() -> None:
     print("✅ 不编造：无 work / 空结果 / 小样本 均不出 state_header，且不崩")
 
 
+def case_memory_state_declarations() -> None:
+    """回归：memory_state 入口在「声明」开关开时必须能出状态头（曾因 items/resp 未定义静默失败）。"""
+    import sqlite3
+    import tempfile
+    from services.B6_map_protocol import state_header as SH
+    from services.shared import features
+
+    tmpdir = tempfile.mkdtemp(prefix="libmem-decl-state-")
+    db = os.path.join(tmpdir, "h.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE state_declarations (id TEXT PRIMARY KEY, memory_id TEXT, object_key TEXT,"
+        " object TEXT, attribute TEXT, value TEXT, effective_time TEXT);"
+        "CREATE TABLE declaration_edges (old_decl_id TEXT, new_decl_id TEXT, object_key TEXT,"
+        " attribute TEXT, old_value TEXT, new_value TEXT);"
+        "CREATE TABLE memories (memory_id TEXT PRIMARY KEY, summary TEXT);")
+    conn.execute("INSERT INTO state_declarations VALUES ('a','m1','重排模型','重排模型','选型','Qwen3','2026-11-01')")
+    conn.execute("INSERT INTO state_declarations VALUES ('b','m2','重排模型','重排模型','选型','bge','2026-12-01')")
+    conn.execute("INSERT INTO declaration_edges VALUES ('a','b','重排模型','选型','Qwen3','bge')")
+    conn.execute("INSERT INTO memories VALUES ('m1','旧：Qwen3')")
+    conn.execute("INSERT INTO memories VALUES ('m2','现行：bge')")
+    conn.commit()
+    conn.close()
+
+    old_conn, old_ptr, old_enabled = SH._conn, SH._pointers, features.enabled
+    SH._conn = lambda: sqlite3.connect(db)
+    SH._pointers = lambda ids, chars, stats: {
+        m: {"memory_id": m, "content_path": "x", "char_start": 0, "char_end": 1, "snippet": "s"}
+        for m in ids}
+    features.enabled = lambda name: name in ("state_header", "state_declarations")
+    try:
+        out = SH.attach_state({"found": True, "work": "重排模型·选型"})
+        assert "state_header" in out, "声明开关开时 memory_state 必须出状态头"
+        w = out["state_header"]["works"][0]
+        assert w["current"]["memory_id"] == "m2", "现行必须是新声明"
+        assert [x["memory_id"] for x in w["expired"]] == ["m1"], "旧声明必须进 expired"
+        print("✅ memory_state（声明分支）：出状态头，current/expired 正确，无 NameError")
+    finally:
+        SH._conn, SH._pointers, features.enabled = old_conn, old_ptr, old_enabled
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def main() -> int:
     try:
         _seed()
         off = case_switch_off()
         case_switch_on(off)
         case_memory_state()
+        case_memory_state_declarations()
         case_no_work()
-        print("\nWP3.2 状态头：6 条判据全过（开关关逐字不变 / 无指针断言 0 / T≤20%）")
+        print("\nWP3.2 状态头：7 条判据全过（开关关逐字不变 / 无指针断言 0 / T≤20% / 声明分支）")
         return 0
     finally:
         _ACTIVE["payload"] = {"items": []}
