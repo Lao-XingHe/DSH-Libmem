@@ -741,6 +741,14 @@ def attach(resp: dict) -> dict:
             if not cands:
                 return resp
         cost = _finish_stats(stats)
+        # 同一 work 多条边时只保留 as_of 最新的一条，避免一个头里出现两个“现行”。
+        by_work = {}
+        for cand in cands:
+            w = cand.get("work") or ""
+            old = by_work.get(w)
+            if old is None or str(cand.get("as_of") or "") >= str(old.get("as_of") or ""):
+                by_work[w] = cand
+        cands = list(by_work.values())
         sh = _fit(cands, base_chars, lim, cost)
         if sh:
             resp["state_header"] = sh
