@@ -117,8 +117,8 @@ white-space:pre-wrap;font-size:16px}
 .ans{padding:16px;border-radius:10px;border:1px solid var(--line);background:var(--card2);
 font-size:17px;cursor:pointer;color:var(--fg)}
 .ans:hover{border-color:var(--blue)}
-.ans.sel[data-v="是"]{border-color:var(--green);background:rgba(63,185,80,.12)}
-.ans.sel[data-v="不是"]{border-color:var(--red);background:rgba(248,81,73,.12)}
+.ans.sel[data-v="能支持"]{border-color:var(--green);background:rgba(63,185,80,.12)}
+.ans.sel[data-v="不能支持"]{border-color:var(--red);background:rgba(248,81,73,.12)}
 .ans.sel[data-v="看不懂"]{border-color:var(--amber);background:rgba(210,153,34,.12)}
 .muted{color:var(--dim);font-size:14px}
 .ex{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:10px 0}
@@ -133,18 +133,18 @@ font-size:17px;cursor:pointer;color:var(--fg)}
 </header>
 <main>
 <section id="intro" class="panel">
-  <h1>只判一件事：<u>原文有没有明确说「这个东西现在等于这个值」？</u></h1>
-  <p>下面每张卡给你两样东西：<b>机器认为的值</b>，和<b>原文里的一句</b>。你只需要回答：<b>这句话有没有明确说出这个值？</b></p>
-  <div class="ex"><b>练习 A（答案是「是」）</b><br>
-    机器认为：<b>重排模型 · 选型 = bge-reranker-v2-m3</b><br>
-    原文一句：「最终结论是不换，保留 bge-reranker-v2-m3」<br>
-    <span class="muted">→ 原文明确说了「保留 bge」，点「是」。</span></div>
-  <div class="ex"><b>练习 B（答案是「不是」）</b><br>
-    机器认为：<b>许可证 · 许可 = MIT</b><br>
-    原文一句：「bge-m3 模型卡（MIT 许可）」<br>
-    <span class="muted">→ 原文说的是 bge-m3 这个模型的许可，不是「项目许可证」，点「不是」。</span></div>
-  <p class="muted">注意：<b>不是判对错</b>，是判「原文有没有明确说」。拿不准就点「看不懂」，不要硬猜。<br>
-    键盘：1=是，2=不是，3=看不懂。</p>
+  <h1>只判一件事：<u>② 原文这一句，能不能支持 ① 机器的说法？</u></h1>
+  <p>① 是<b>机器从对话里抽出来的说法</b>（待核对）；② 是<b>原文里的一句</b>（证据）。<b>你只判 ② 够不够支持 ①，不用管 ① 本身对不对，也不用改它。</b></p>
+  <div class="ex"><b>练习 A（答案是「能支持」）</b><br>
+    ① 机器说：<b>重排模型 · 选型 = bge-reranker-v2-m3</b><br>
+    ② 原文一句：「最终结论是不换，保留 bge-reranker-v2-m3」<br>
+    <span class="muted">→ 原文这句直接写着「保留 bge-reranker-v2-m3」，能支持 ①，点「能支持」。</span></div>
+  <div class="ex"><b>练习 B（答案是「不能支持」）</b><br>
+    ① 机器说：<b>许可证 · 许可 = MIT</b><br>
+    ② 原文一句：「bge-m3 模型卡（MIT 许可）」<br>
+    <span class="muted">→ 原文说的是 <b>bge-m3 这个模型</b>的许可，不是「项目许可证」，② 支持不了 ①，点「不能支持」。</span></div>
+  <p class="muted">判定规则：<b>② 里能直接看到这个东西（或它的具体名字）和这个值 → 能支持；② 没提这个东西、值不一样、或只是提到别的东西 → 不能支持；句子读不懂/拿不准 → 看不懂。</b>原文用具体名字代替泛称（例如用「9B/4B」代替「本地模型」）算能支持；需要你脑补才成立的不算。拿不准就点「看不懂」，不要硬猜。<br>
+    键盘：1=能支持，2=不能支持，3=看不懂。</p>
   <p><button class="btn primary" id="start">开始（15 条）</button></p>
 </section>
 <section id="quiz" class="hidden"></section>
@@ -171,12 +171,12 @@ function render(){
   var r = items[idx], s = state[r.seq];
   var h = '<div class="panel">';
   h += '<div class="muted">第 ' + (idx+1) + ' 条 / 共 ' + items.length + ' 条</div>';
-  h += '<div class="claim">机器认为：<b>' + esc(r.object) + ' · ' + esc(r.attribute) + ' = ' + esc(r.value) + '</b></div>';
-  h += '<div class="muted" style="margin-bottom:6px">原文里的一句：</div>';
+  h += '<div class="claim">① 机器说：<b>' + esc(r.object) + ' · ' + esc(r.attribute) + ' = ' + esc(r.value) + '</b></div>';
+  h += '<div class="muted" style="margin-bottom:6px">② 原文里的一句（证据）：</div>';
   h += '<div class="quote">' + esc(r.quote) + '</div>';
-  h += '<div class="qbig" style="margin-top:18px">这句话有没有明确说「' + esc(r.object) + ' 的 ' + esc(r.attribute) + ' 现在是 ' + esc(r.value) + '」？</div>';
+  h += '<div class="qbig" style="margin-top:18px">② 这句原文，能不能支持 ① 的说法？</div>';
   h += '<div class="answers">';
-  ['是','不是','看不懂'].forEach(function(v){
+  ['能支持','不能支持','看不懂'].forEach(function(v){
     h += '<button class="ans' + (s && s.v===v ? ' sel' : '') + '" data-v="' + v + '">' + v + '</button>';
   });
   h += '</div>';
@@ -208,7 +208,7 @@ $('start').addEventListener('click', render);
 $('save').addEventListener('click', save);
 $('save2').addEventListener('click', save);
 document.addEventListener('keydown', function(e){
-  if (e.key === '1') pick('是'); else if (e.key === '2') pick('不是');
+  if (e.key === '1') pick('能支持'); else if (e.key === '2') pick('不能支持');
   else if (e.key === '3') pick('看不懂');
   else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'ArrowRight') go(1);
 });
