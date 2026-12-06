@@ -85,6 +85,9 @@ CREATE TABLE IF NOT EXISTS state_declarations (
   char_end        INTEGER,
   source_turn     TEXT,               -- 冷库原始轮次 id（date#id）
   subject         TEXT,               -- 原文主体 span（G3：谁的版本/许可/条数）
+  object_raw      TEXT,               -- 原文里的对象 span（G1 抽取式接地）
+  owner_raw       TEXT,               -- 原文里的主体 span（同 subject，云端口径）
+  kind            TEXT,               -- 实体类型（8 类，来自抽取）
   created_at      TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_decl_uniq ON state_declarations(id);
@@ -187,6 +190,10 @@ def ensure_table(conn) -> None:
     if "subject" not in cols:
         conn.execute("ALTER TABLE state_declarations ADD COLUMN subject TEXT")
         conn.commit()
+    for extra in ("object_raw", "owner_raw", "kind"):
+        if extra not in cols:
+            conn.execute(f"ALTER TABLE state_declarations ADD COLUMN {extra} TEXT")
+            conn.commit()
     if "object_status" not in cols:
         conn.execute("ALTER TABLE state_declarations ADD COLUMN object_status TEXT DEFAULT 'canonical'")
         conn.commit()
@@ -772,6 +779,9 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
                 "object_key": _key(canonical),
                 "object_status": object_status,
                 "subject": subject,
+                "object_raw": str(decl.get("object_raw") or "").strip(),
+                "owner_raw": str(decl.get("owner_raw") or "").strip(),
+                "kind": str(decl.get("kind") or "").strip(),
                 "attribute": normalize_attr(decl["object"], decl["attribute"]),
                 "value": decl["value"].strip(),
                 "value_type": ATTRS[normalize_attr(decl["object"], decl["attribute"])],
@@ -792,13 +802,14 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
         before = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         conn.executemany(
             "INSERT OR IGNORE INTO state_declarations (id, memory_id, object, object_key, "
-            "object_status, subject, attribute, value, value_type, speech_act, effective_time, "
-            "content_path, char_start, char_end, source_turn, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "object_status, subject, object_raw, owner_raw, kind, attribute, value, value_type, "
+            "speech_act, effective_time, content_path, char_start, char_end, source_turn, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(r["id"], r["memory_id"], r["object"], r["object_key"], r["object_status"],
-              r["subject"], r["attribute"], r["value"], r["value_type"], r["speech_act"],
-              r["effective_time"], r["content_path"], r["char_start"], r["char_end"],
-              r["source_turn"], r["created_at"]) for r in accepted])
+              r["subject"], r["object_raw"], r["owner_raw"], r["kind"], r["attribute"],
+              r["value"], r["value_type"], r["speech_act"], r["effective_time"],
+              r["content_path"], r["char_start"], r["char_end"], r["source_turn"],
+              r["created_at"]) for r in accepted])
         conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         out["written"] = after - before

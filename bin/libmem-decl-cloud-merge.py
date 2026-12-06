@@ -83,7 +83,8 @@ _CLOUD_DDL = ("CREATE TABLE IF NOT EXISTS cloud_declarations ("
               "id TEXT PRIMARY KEY, date TEXT, memory_id TEXT, record_id TEXT, "
               "object TEXT, attribute TEXT, value TEXT, speech_act TEXT, "
               "confidence TEXT, evidence_quote TEXT, accepted INTEGER, reason TEXT, "
-              "speech_act_orig TEXT, upgrade_basis TEXT, upgrade_evidence TEXT)")
+              "speech_act_orig TEXT, upgrade_basis TEXT, upgrade_evidence TEXT, "
+              "object_raw TEXT, owner_raw TEXT, kind TEXT)")
 _UPGRADE_DDL = ("CREATE TABLE IF NOT EXISTS speech_upgrades ("
                 "id TEXT PRIMARY KEY, run_at TEXT, date TEXT, record_id TEXT, "
                 "object TEXT, attribute TEXT, value TEXT, upgraded_from TEXT, "
@@ -172,7 +173,8 @@ def speech_act_fallback(decl: dict, body: str = "", evidence_quote: str = "") ->
 def _ensure_sandbox_table(conn) -> None:
     conn.execute(_CLOUD_DDL)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(cloud_declarations)")}
-    for name in ("speech_act_orig", "upgrade_basis", "upgrade_evidence"):
+    for name in ("speech_act_orig", "upgrade_basis", "upgrade_evidence",
+                 "object_raw", "owner_raw", "kind"):
         if name not in cols:
             conn.execute(f"ALTER TABLE cloud_declarations ADD COLUMN {name} TEXT")
     conn.execute(_UPGRADE_DDL)
@@ -188,14 +190,16 @@ def restore_sandbox(decls: list[dict], db_path: str | None = None) -> dict:
         conn.execute(
             "INSERT OR REPLACE INTO cloud_declarations "
             "(id, date, memory_id, record_id, object, attribute, value, speech_act, "
-            " confidence, evidence_quote, accepted, reason, speech_act_orig, upgrade_basis, upgrade_evidence) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " confidence, evidence_quote, accepted, reason, speech_act_orig, upgrade_basis, "
+            " upgrade_evidence, object_raw, owner_raw, kind) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (_decl_row_id(d), d.get("date") or "", d.get("memory_id") or "",
              d.get("record_id") or "", d.get("object") or "", d.get("attribute") or "",
              d.get("value") or "", d.get("speech_act") or "", d.get("confidence") or "",
              (d.get("evidence_quote") or "")[:200], 1 if d.get("accepted") else 0,
              d.get("reason") or "", d.get("speech_act_orig") or None,
-             d.get("upgrade_basis") or None, d.get("upgrade_evidence") or None))
+             d.get("upgrade_basis") or None, d.get("upgrade_evidence") or None,
+             d.get("object_raw") or None, d.get("owner_raw") or None, d.get("kind") or None))
         acc += 1 if d.get("accepted") else 0
         rej += 0 if d.get("accepted") else 1
     conn.commit()
@@ -358,7 +362,8 @@ def main() -> int:
             gok = False
         qok = bool(quote) and quote in body
         accepted = bool(vok and gok and qok)
-        reason = "ok" if accepted else (vwhy if not vok else ("原文不接地" if not gok else "evidence_quote 不在原文"))
+        g1why = locals().get("g1why", "")
+        reason = "ok" if accepted else (g1why or (vwhy if not vok else ("原文不接地" if not gok else "evidence_quote 不在原文")))
         row = dict(d, memory_id=mid, **{"accepted": accepted, "reason": reason,
                                         "effective_time": decl["effective_time"]})
         if fb.get("speech_act"):
