@@ -10,9 +10,12 @@
 1. **声明 schema**：object 必须命中受控词表（`B8_catalog.authority.resolve`）；
    attribute 闭集（10 个）；value 按属性值域类型校验；speech_act 五选一，
    **只有 declare/mutate 落表**（narrate/hypothesize/procedure 一律不落，宁漏勿假）。
-2. **存表**：`state_declarations`（只加，不改 memories）。
+2. **存表**：`state_declarations`（只加，不改 memories）；声明同时存 **scope**
+   （`prod|test|lab|history|unknown`，由证据句规则推断，见 `infer_scope`）。
 3. **建边**：同 object + 同 attribute + 类型化值不同 + 时间先后 + 后条是 mutate 或显式
    supersedes 引用 → 写 `declaration_edges`。查表相等，不做语义判断。
+   `build_edges(scope_gate=True)` 打开 A 的范围闸门：**只在同 scope 且 scope=prod 时建边**
+   （unknown 不建边——宁漏勿假；默认关，保持旧行为）。
 
 **存量隔离**：`succession` / `succession_v2` 的旧边（97 候选里那批）标 `unverified`，
 不再作为状态头依据（只加不删，数据是资产）。
@@ -30,6 +33,7 @@ import unicodedata
 
 __all__ = [
     "ATTRS", "SPEECH_OK", "GROUND_LEVELS", "GROUND_LEVELS_OPT_IN",
+    "SCOPES", "infer_scope",
     "ensure_table", "validate", "grounded",
     "insert_declarations",
     "build_edges", "mark_legacy_unverified", "stats",
@@ -52,6 +56,21 @@ ATTRS = {
 #: 言语行为枚举（外部问诊 §三）；只有前两个入表
 SPEECH_ACT = ("declare", "mutate", "narrate", "hypothesize", "procedure")
 SPEECH_OK = ("declare", "mutate")
+
+#: 声明范围（WP3.1 A，2026-12-06）：只用于「这条值属于哪个世界」的判定。
+#: 别和 authority.scope（general/private）混用——那个是馆藏可见域，这个是运行环境。
+SCOPES = ("prod", "test", "lab", "history", "unknown")
+SCOPE_DEFAULT = "unknown"
+
+#: 范围标记词（闭集，纯字符串匹配，不做语义推断）。
+#: prod 是唯一可建边的范围；test/lab = 测试端/实验台；history = 回顾旧事。
+_SCOPE_MARKERS = {
+    "prod": ("生产环境", "生产端", "生产库", "生产服务", "生产", "线上环境", "线上",
+             "正式环境", "正式版", "已上生产", "已上线"),
+    "test": ("测试端", "测试环境", "测试库", "测试机", "测试服", "测试分支"),
+    "lab": ("实验台", "实验环境", "实验室", "lab", "LAB"),
+    "history": ("那天", "当天", "回顾", "复盘", "历史上", "历史"),
+}
 
 _UNIT = r"(?:条|个|次|秒|分钟|小时|天|周|月|年|%|万|k|K|MB|GB|ms|毫秒|token|tokens|题|轮|版|份|页|人|核|层|倍|元|字|行|词|位|分|点|字符|项|个月|个百分点|B)"
 _PATTERNS = {
@@ -88,6 +107,7 @@ CREATE TABLE IF NOT EXISTS state_declarations (
   object_raw      TEXT,               -- 原文里的对象 span（G1 抽取式接地）
   owner_raw       TEXT,               -- 原文里的主体 span（同 subject，云端口径）
   kind            TEXT,               -- 实体类型（8 类，来自抽取）
+  scope           TEXT DEFAULT 'unknown',  -- prod|test|lab|history|unknown（A 范围规则）
   created_at      TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_decl_uniq ON state_declarations(id);
@@ -124,8 +144,11 @@ _GENERIC_OBJECTS = {"记忆", "系统", "配置", "方案", "内容", "项目", 
                     "信息", "功能", "问题", "状态", "结果", "过程", "内容", "文本"}
 
 
-#: G3 窄口径：这些「属性名词化/泛称」必须带原文主体，否则降 provisional（不建边）
-_G3_NARROW = {"许可证", "默认条数", "工具数量", "交付条数", "向量源"}
+#: G3 窄口径：这些「属性名词化/泛称」必须带原文主体，否则降 provisional（不建边）。
+#: 2026-12-06 A：按工程备忘扩到 7 个（补「提示词策略」「检索池」——两者都有同名不同物风险，
+#: 如提示词策略 v6（产品）vs v1.1（评测）、检索池 30（重排池）vs 250（候选池））。
+_G3_NARROW = {"许可证", "默认条数", "工具数量", "交付条数", "向量源",
+              "提示词策略", "检索池"}
 
 
 def plausible_object(name: str) -> bool:
@@ -196,6 +219,9 @@ def ensure_table(conn) -> None:
             conn.commit()
     if "object_status" not in cols:
         conn.execute("ALTER TABLE state_declarations ADD COLUMN object_status TEXT DEFAULT 'canonical'")
+        conn.commit()
+    if "scope" not in cols:
+        conn.execute("ALTER TABLE state_declarations ADD COLUMN scope TEXT DEFAULT 'unknown'")
         conn.commit()
 
 
@@ -368,6 +394,104 @@ def _ground_value(value) -> str:
             v = v[len(prefix):].strip()
             break
     return v
+
+
+def _scope_sents(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"[。；;！？!?\n]", _norm_text(text)) if s.strip()]
+
+
+def _scope_hits(sent: str, token: str) -> list[int]:
+    out, i = [], sent.find(token)
+    while i >= 0:
+        out.append(i)
+        i = sent.find(token, i + 1)
+    return out
+
+
+def _scope_rank(scope: str) -> int:
+    """同字距时非生产优先：宁可标 test/history，也不把测试端值误当生产（保守）。"""
+    return 1 if scope == "prod" else 0
+
+
+def _scope_from_text(text: str, value: str) -> str:
+    """单段文本内推断范围：按值的出现顺序找「值 -> 分句 -> 整句」里最近的标记。
+
+    为什么按出现顺序而不是全局最近：一段话里可能同时聊「测试端」和「生产」，
+    声明的证据是**值的第一次出现**那一处；全局最近会被后文「生产」抢走（P04 的坑）。
+    """
+    if not text:
+        return ""
+    sents = _scope_sents(text)
+    if value:
+        def _nearest(segment: str, value_pos: list[int]):
+            best = None
+            for scope, markers in _SCOPE_MARKERS.items():
+                for marker in markers:
+                    for mpos in _scope_hits(segment, marker):
+                        dist = min(abs(mpos - vpos) for vpos in value_pos)
+                        cand = (dist, _scope_rank(scope), scope)
+                        if best is None or cand < best:
+                            best = cand
+            return best
+
+        for sent in sents:
+            value_pos = _scope_hits(sent, value)
+            if not value_pos:
+                continue
+            # ① 值所在分句（逗号/顿号切开）——「测试端已是原文，生产默认仍是摘要」靠它区分
+            offset = 0
+            for clause in re.split(r"[，,、]", sent):
+                cpos = [p - offset for p in value_pos if offset <= p < offset + len(clause)]
+                if cpos:
+                    best = _nearest(clause, cpos)
+                    if best:
+                        return best[2]
+                offset += len(clause) + 1      # +1 是被切掉的分隔符
+            # ② 值所在整句（分句里没标记、同句别处有）
+            best = _nearest(sent, value_pos)
+            if best:
+                return best[2]
+        # ③ 值写法可能被拆行/加粗：退回全文「离值的第一次出现最近」的标记，限 240 字
+        flat = _norm_text(text)
+        value_pos = flat.find(value)
+        if value_pos >= 0:
+            best = None
+            for scope, markers in _SCOPE_MARKERS.items():
+                for marker in markers:
+                    for mpos in _scope_hits(flat, marker):
+                        dist = abs(mpos - value_pos)
+                        if dist > 240:
+                            continue
+                        cand = (dist, _scope_rank(scope), scope)
+                        if best is None or cand < best:
+                            best = cand
+            if best:
+                return best[2]
+        return ""
+    # 没有值（只想看文本属于哪个范围）：按标记出现顺序取第一个
+    for scope, markers in _SCOPE_MARKERS.items():
+        for marker in markers:
+            if marker in text:
+                return scope
+    return ""
+
+
+def infer_scope(*texts, value: str = "", default: str = SCOPE_DEFAULT) -> str:
+    """规则推断声明范围（零模型，纯字符串）。
+
+    `texts` 按优先级排列（通常是 evidence_quote → 值所在整轮原文 → 原句窗口）：
+    第一个能判定范围的文本生效；文本内取**值的第一次出现**所在分句/句子里最近的标记。
+    判不出来返回 `default`（默认 unknown）——unknown 不建边、不当生产现行。
+
+    取值：prod（生产/线上/正式）| test（测试端/测试环境）| lab（实验台/lab）
+          | history（那天/回顾/历史）| unknown。
+    """
+    val = _ground_value(value)
+    for text in texts:
+        got = _scope_from_text(str(text or ""), val)
+        if got in SCOPES:
+            return got
+    return default if default in SCOPES else SCOPE_DEFAULT
 
 
 def _value_variants(val: str) -> list[tuple[str, bool]]:
@@ -748,7 +872,14 @@ def _decl_id(decl: dict) -> str:
 def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
                         allow_provisional: bool = False,
                         require_subject: bool = False) -> dict:
-    """校验并落表（只落 declare/mutate 且 schema 合格的）。"""
+    """校验并落表（只落 declare/mutate 且 schema 合格的）。
+
+    scope：显式给 `decl["scope"]` 就用它（须在 SCOPES 内）；否则按
+    `evidence_quote` → `scope_text`（整轮原文）规则推断。落库总是写 scope；
+    只有 `build_edges(scope_gate=True)` 才把它当建边闸门（默认关）。
+    `require_subject=True` 时，G3 窄口径对象无主体、或 scope 判不出来（unknown），
+    都降 provisional（不参与建边）——A 的「主语 + 范围」双闸门。
+    """
     own = conn is None
     if own:
         from services.B3_header_engine.sqlite_store import get_conn
@@ -766,9 +897,16 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
             canonical = _object_canonical(decl["object"])
             object_status = "canonical"
             subject = str(decl.get("subject") or decl.get("owner_raw") or "").strip()
+            scope = str(decl.get("scope") or "").strip()
+            if scope not in SCOPES:
+                scope = infer_scope(decl.get("evidence_quote") or "",
+                                    decl.get("scope_text") or "",
+                                    value=decl.get("value") or "")
             if require_subject and object_status == "canonical" and \
                     canonical in _G3_NARROW and not subject:
                 object_status = "provisional"       # G3 窄口径：无主体 → 不建边
+            if require_subject and object_status == "canonical" and scope == "unknown":
+                object_status = "provisional"       # A 范围闸门：范围判不出来 → 不建边
             if not canonical and allow_provisional:
                 canonical = str(decl["object"]).strip()
                 object_status = "provisional"
@@ -782,6 +920,7 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
                 "object_raw": str(decl.get("object_raw") or "").strip(),
                 "owner_raw": str(decl.get("owner_raw") or "").strip(),
                 "kind": str(decl.get("kind") or "").strip(),
+                "scope": scope,
                 "attribute": normalize_attr(decl["object"], decl["attribute"]),
                 "value": decl["value"].strip(),
                 "value_type": ATTRS[normalize_attr(decl["object"], decl["attribute"])],
@@ -796,17 +935,18 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
             accepted.append(row)
         out = {"dry_run": dry_run, "accepted": len(accepted),
                "provisional": sum(1 for r in accepted if r["object_status"] == "provisional"),
+               "by_scope": {s: sum(1 for r in accepted if r["scope"] == s) for s in SCOPES},
                "refused": refused, "written": 0}
         if dry_run or not accepted:
             return out
         before = conn.execute("SELECT COUNT(*) FROM state_declarations").fetchone()[0]
         conn.executemany(
             "INSERT OR IGNORE INTO state_declarations (id, memory_id, object, object_key, "
-            "object_status, subject, object_raw, owner_raw, kind, attribute, value, value_type, "
+            "object_status, subject, object_raw, owner_raw, kind, scope, attribute, value, value_type, "
             "speech_act, effective_time, content_path, char_start, char_end, source_turn, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(r["id"], r["memory_id"], r["object"], r["object_key"], r["object_status"],
-              r["subject"], r["object_raw"], r["owner_raw"], r["kind"], r["attribute"],
+              r["subject"], r["object_raw"], r["owner_raw"], r["kind"], r["scope"], r["attribute"],
               r["value"], r["value_type"], r["speech_act"], r["effective_time"],
               r["content_path"], r["char_start"], r["char_end"], r["source_turn"],
               r["created_at"]) for r in accepted])
@@ -819,8 +959,14 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
             conn.close()
 
 
-def build_edges(dry_run: bool = True, conn=None) -> dict:
-    """只从声明建边：同 object+attribute、类型化值不同、时间先后、后条 mutate。"""
+def build_edges(dry_run: bool = True, conn=None, scope_gate: bool = False) -> dict:
+    """只从声明建边：同 object+attribute、类型化值不同、时间先后、后条 mutate。
+
+    `scope_gate=True`（A 范围闸门，默认关）：
+      · 只在 **同 scope** 的声明之间建边（跨范围永不连边）；
+      · 且只给 **scope=prod** 建边——test/lab/history/unknown 一律不建（宁漏勿假）。
+    默认 `scope_gate=False` 保持旧行为（不看 scope），供未接开关的旧调用方使用。
+    """
     own = conn is None
     if own:
         from services.B3_header_engine.sqlite_store import get_conn
@@ -828,17 +974,27 @@ def build_edges(dry_run: bool = True, conn=None) -> dict:
     try:
         if not dry_run:
             ensure_table(conn)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(state_declarations)")]
+        has_scope = "scope" in cols
+        scope_sel = "COALESCE(scope,'unknown')" if has_scope else "'unknown'"
         rows = [{"id": r[0], "object_key": r[1], "attribute": r[2], "value": r[3],
-                 "speech_act": r[4], "effective_time": r[5]}
+                 "speech_act": r[4], "effective_time": r[5], "scope": str(r[6] or "unknown")}
                 for r in conn.execute(
-                    "SELECT id, object_key, attribute, value, speech_act, effective_time "
-                    "FROM state_declarations WHERE COALESCE(object_status,'canonical')='canonical' "
+                    "SELECT id, object_key, attribute, value, speech_act, effective_time, "
+                    + scope_sel + " FROM state_declarations "
+                    "WHERE COALESCE(object_status,'canonical')='canonical' "
                     "ORDER BY object_key, attribute, effective_time")]
         groups = {}
         for r in rows:
-            groups.setdefault((r["object_key"], r["attribute"]), []).append(r)
+            key = (r["object_key"], r["attribute"])
+            if scope_gate:
+                key = (r["object_key"], r["attribute"], r["scope"])   # 跨 scope 分组隔离
+            groups.setdefault(key, []).append(r)
         edges, skipped = [], 0
-        for (obj_key, attr), items in groups.items():
+        for key, items in groups.items():
+            if scope_gate and key[2] != "prod":
+                skipped += len(items)
+                continue
             for i in range(len(items) - 1):
                 a, b = items[i], items[i + 1]
                 if a["id"] == b["id"]:
@@ -855,12 +1011,15 @@ def build_edges(dry_run: bool = True, conn=None) -> dict:
                 edges.append({
                     "id": hashlib.md5((a["id"] + "|" + b["id"]).encode()).hexdigest()[:16],
                     "old_decl_id": a["id"], "new_decl_id": b["id"],
-                    "object_key": obj_key, "attribute": attr,
+                    "object_key": key[0], "attribute": key[1],
                     "old_value": a["value"], "new_value": b["value"],
+                    "old_scope": a["scope"], "new_scope": b["scope"],
                     "basis": json.dumps([{k: x[k] for k in ("id", "speech_act", "effective_time")}
                                          for x in (a, b)], ensure_ascii=False),
                 })
-        out = {"dry_run": dry_run, "edges": len(edges), "skipped": skipped, "written": 0}
+        out = {"dry_run": dry_run, "edges": len(edges), "skipped": skipped, "written": 0,
+               "scope_gate": bool(scope_gate),
+               "edge_scopes": sorted({e["new_scope"] for e in edges})}
         if dry_run or not edges:
             out["sample"] = edges[:5]
             return out
@@ -892,7 +1051,7 @@ def stats(conn=None) -> dict:
             return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         out = {"declarations": _count("state_declarations"),
                "edges": _count("declaration_edges"),
-               "by_attribute": {}, "by_speech_act": {}, "by_object_status": {}}
+               "by_attribute": {}, "by_speech_act": {}, "by_object_status": {}, "by_scope": {}}
         if out["declarations"]:
             out["with_subject"] = conn.execute(
                 "SELECT COUNT(*) FROM state_declarations WHERE COALESCE(subject,'')<>''").fetchone()[0]
@@ -900,6 +1059,11 @@ def stats(conn=None) -> dict:
             out["by_object_status"] = dict(conn.execute(
                 "SELECT COALESCE(object_status,'canonical'), COUNT(*) FROM state_declarations "
                 "GROUP BY COALESCE(object_status,'canonical')"))
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(state_declarations)")]
+            if "scope" in cols:
+                out["by_scope"] = dict(conn.execute(
+                    "SELECT COALESCE(scope,'unknown'), COUNT(*) FROM state_declarations "
+                    "GROUP BY COALESCE(scope,'unknown')"))
         if out["declarations"]:
             out["by_attribute"] = dict(conn.execute(
                 "SELECT attribute, COUNT(*) FROM state_declarations GROUP BY attribute"))

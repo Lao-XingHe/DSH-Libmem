@@ -6,7 +6,9 @@
   2. 言语行为：narrate / hypothesize / procedure 不落表（宁漏勿假）；declare/mutate 落表；
   3. 建边：同对象+同属性+值不同+时间先后+后条 mutate → 有边；否则无边；
   4. 存量隔离：succession_v2 标 unverified（只加不删，行数不变）；
-  5. 干跑无副作用（不建表/不写行）。
+  5. 干跑无副作用（不建表/不写行）；
+  6. A 范围规则（2026-12-06）：scope 推断（prod/test/lab/history/unknown）、落库、
+     scope 闸门（同 scope 且 prod 才建边）、unknown 降 provisional、探针 prod 过滤。
 """
 from __future__ import annotations
 
@@ -207,7 +209,117 @@ def main() -> int:
     check(d["accepted"] == 1 and d["written"] == 0, "干跑：校验但不写", str(d))
     check("state_declarations" not in tables, "干跑不建表（无副作用）", str(tables))
     fresh.close()
+
+    # 6) A 范围规则（2026-12-06）：scope 推断
+    check(D.infer_scope("生产默认仍是 summary", value="summary") == "prod",
+          "scope：生产默认 → prod")
+    check(D.infer_scope("把测试端的向量换成原文", value="原文") == "test",
+          "scope：测试端 → test")
+    check(D.infer_scope("实验台路径 D:\\lab\\prod-lab", value="D:\\lab") == "lab",
+          "scope：实验台 → lab")
+    check(D.infer_scope("那天版本是 v1.4", value="v1.4") == "history",
+          "scope：那天/回顾 → history")
+    check(D.infer_scope("版本是 v1.4", value="v1.4") == "unknown",
+          "scope：无范围标记 → unknown（不猜）")
+    check(D.infer_scope("测试端已是原文，生产默认仍是摘要", value="原文") == "test",
+          "scope：并列句按「值所在分句」判（测试端值 → test）")
+    check(D.infer_scope("测试端已是原文，生产默认仍是摘要", value="摘要") == "prod",
+          "scope：并列句按「值所在分句」判（生产值 → prod）")
+    check(len(D._G3_NARROW) == 7 and "提示词策略" in D._G3_NARROW and "检索池" in D._G3_NARROW,
+          "G3 窄口径 7 个对象（补提示词策略/检索池）", str(sorted(D._G3_NARROW)))
+
+    # 6b) 落库存 scope
+    conn_s = _conn()
+    rs = D.insert_declarations([
+        _decl(memory_id="sc1", value="v1.3", scope="prod", effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="sc2", value="v1.4", scope="test", effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn_s)
+    stored = dict(conn_s.execute(
+        "SELECT memory_id, scope FROM state_declarations").fetchall())
+    check(rs["by_scope"]["prod"] == 1 and rs["by_scope"]["test"] == 1
+          and stored == {"sc1": "prod", "sc2": "test"},
+          "落库：scope 存进 state_declarations（prod/test）", str(stored))
+    check(D.stats(conn_s)["by_scope"] == {"prod": 1, "test": 1},
+          "stats：by_scope 分布", str(D.stats(conn_s).get("by_scope")))
+
+    # 6c) scope 闸门：同 scope 且 prod 才建边；跨 scope / unknown 不建
+    conn_g = _conn()
+    D.insert_declarations([
+        _decl(memory_id="g1", value="v1.3", speech_act="declare", scope="prod",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="g2", value="v1.4", speech_act="mutate", scope="prod",
+              effective_time="2026-12-02T10:00:00"),
+        _decl(memory_id="g3", value="v1.5", speech_act="mutate", scope="test",
+              effective_time="2026-12-03T10:00:00"),
+        _decl(memory_id="g4", value="v1.6", speech_act="mutate", scope="unknown",
+              effective_time="2026-12-04T10:00:00"),
+    ], dry_run=False, conn=conn_g)
+    eg = D.build_edges(dry_run=False, conn=conn_g, scope_gate=True)
+    check(eg["edges"] == 1 and eg["edge_scopes"] == ["prod"],
+          "范围闸门：只建 prod→prod 边（跨 scope / unknown 不建）", str(eg))
+    check(conn_g.execute("SELECT COUNT(*) FROM declaration_edges").fetchone()[0] == 1,
+          "范围闸门：边表实际只有 1 条")
+    egoff = D.build_edges(dry_run=True, conn=conn_g)
+    check(egoff["edges"] == 3 and not egoff["scope_gate"],
+          "范围闸门默认关：跨 scope 仍按旧规则建边（行为不变）", str(egoff))
+
+    # 6d) require_subject：scope=unknown 降 provisional（不参与建边）
+    conn_u = _conn()
+    ru = D.insert_declarations([
+        _decl(memory_id="u1", value="v1.3", speech_act="declare", scope="unknown",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="u2", value="v1.4", speech_act="mutate", scope="unknown",
+              effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn_u, require_subject=True)
+    check(ru["provisional"] == 2 and ru["by_scope"]["unknown"] == 2,
+          "require_subject：unknown → provisional", str(ru))
+    check(D.build_edges(dry_run=False, conn=conn_u)["edges"] == 0,
+          "require_subject：unknown 声明不建边")
+    # 对照：不传 require_subject 时 unknown 仍是 canonical、仍建边（默认关）
+    conn_u2 = _conn()
+    D.insert_declarations([
+        _decl(memory_id="u3", value="v1.3", speech_act="declare", scope="unknown",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="u4", value="v1.4", speech_act="mutate", scope="unknown",
+              effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn_u2)
+    check(D.build_edges(dry_run=False, conn=conn_u2)["edges"] == 1,
+          "对照：require_subject 关 → unknown 不降级、照旧建边")
+
+    # 6e) 探针 scope 过滤（纯函数）：默认关；prod 只留 prod；prod+unknown 留两者
+    plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "libmem_decl_probe", os.path.join(plugin_root, "bin", "libmem-decl-probe.py"))
+    P = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(P)
+    sample = [{"scope": "prod"}, {"scope": "test"}, {"scope": "lab"},
+              {"scope": "history"}, {"scope": "unknown"}]
+    check(len(P.filter_by_scope(sample, None)) == 5, "探针 scope 过滤默认关（不过滤）")
+    check([x["scope"] for x in P.filter_by_scope(sample, P.PROBE_SCOPES)] == ["prod"],
+          "探针 scope 过滤：只留 prod")
+    check(len(P.filter_by_scope(sample, P.PROBE_SCOPES_WITH_UNKNOWN)) == 2,
+          "探针 scope 过滤：prod+unknown 留 2 条")
+    probe = {"id": "PX", "question": "", "objects": ["向量源"], "attribute": "选型",
+             "value_type": "text", "must_have": ["summary"], "must_not": ["原文"]}
+    decl_set = [
+        {"object": "向量源", "attribute": "选型", "value": "原文", "speech_act": "mutate",
+         "effective_time": "2026-09-30T00:00:00", "scope": "test", "id": "t1", "pointer": "p1"},
+        {"object": "向量源", "attribute": "选型", "value": "summary", "speech_act": "declare",
+         "effective_time": "2026-11-25T00:00:00", "scope": "prod", "id": "t2", "pointer": "p2"},
+    ]
+    r_off = P.resolve(decl_set, probe)
+    r_on = P.resolve(decl_set, probe, scope_allow=P.PROBE_SCOPES)
+    check(r_off["current"]["value"] == "summary",
+          "探针：不过滤时按时间取最新（summary）")
+    check(r_on["current"]["value"] == "summary",
+          "探针：prod 过滤后测试端值不参与排序（仍是 summary）")
+    test_only = [decl_set[0]]
+    check(P.resolve(test_only, probe, scope_allow=P.PROBE_SCOPES)["current"] is None,
+          "探针：只有测试端声明 → 无生产声明（P04 不再把测试端值当现行）")
+
     conn.close(); conn2.close(); conn3.close(); conn4.close()
+    conn_s.close(); conn_g.close(); conn_u.close(); conn_u2.close()
 
     print(f"\nWP3.1 声明优先：{ok}/{total} 条断言通过")
     return 0 if ok == total else 1

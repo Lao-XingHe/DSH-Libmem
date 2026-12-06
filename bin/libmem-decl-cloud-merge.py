@@ -84,7 +84,7 @@ _CLOUD_DDL = ("CREATE TABLE IF NOT EXISTS cloud_declarations ("
               "object TEXT, attribute TEXT, value TEXT, speech_act TEXT, "
               "confidence TEXT, evidence_quote TEXT, accepted INTEGER, reason TEXT, "
               "speech_act_orig TEXT, upgrade_basis TEXT, upgrade_evidence TEXT, "
-              "object_raw TEXT, owner_raw TEXT, kind TEXT)")
+              "object_raw TEXT, owner_raw TEXT, kind TEXT, scope TEXT)")
 _UPGRADE_DDL = ("CREATE TABLE IF NOT EXISTS speech_upgrades ("
                 "id TEXT PRIMARY KEY, run_at TEXT, date TEXT, record_id TEXT, "
                 "object TEXT, attribute TEXT, value TEXT, upgraded_from TEXT, "
@@ -174,7 +174,7 @@ def _ensure_sandbox_table(conn) -> None:
     conn.execute(_CLOUD_DDL)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(cloud_declarations)")}
     for name in ("speech_act_orig", "upgrade_basis", "upgrade_evidence",
-                 "object_raw", "owner_raw", "kind"):
+                 "object_raw", "owner_raw", "kind", "scope"):
         if name not in cols:
             conn.execute(f"ALTER TABLE cloud_declarations ADD COLUMN {name} TEXT")
     conn.execute(_UPGRADE_DDL)
@@ -191,15 +191,16 @@ def restore_sandbox(decls: list[dict], db_path: str | None = None) -> dict:
             "INSERT OR REPLACE INTO cloud_declarations "
             "(id, date, memory_id, record_id, object, attribute, value, speech_act, "
             " confidence, evidence_quote, accepted, reason, speech_act_orig, upgrade_basis, "
-            " upgrade_evidence, object_raw, owner_raw, kind) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " upgrade_evidence, object_raw, owner_raw, kind, scope) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (_decl_row_id(d), d.get("date") or "", d.get("memory_id") or "",
              d.get("record_id") or "", d.get("object") or "", d.get("attribute") or "",
              d.get("value") or "", d.get("speech_act") or "", d.get("confidence") or "",
              (d.get("evidence_quote") or "")[:200], 1 if d.get("accepted") else 0,
              d.get("reason") or "", d.get("speech_act_orig") or None,
              d.get("upgrade_basis") or None, d.get("upgrade_evidence") or None,
-             d.get("object_raw") or None, d.get("owner_raw") or None, d.get("kind") or None))
+             d.get("object_raw") or None, d.get("owner_raw") or None, d.get("kind") or None,
+             d.get("scope") or "unknown"))
         acc += 1 if d.get("accepted") else 0
         rej += 0 if d.get("accepted") else 1
     conn.commit()
@@ -270,6 +271,8 @@ def main() -> int:
                     help="G3 窄口径：泛称对象必须带 owner_raw，否则 provisional")
     ap.add_argument("--require-quote-substring", action="store_true",
                     help="G1：object_raw 必须是 evidence_quote 的连续子串")
+    ap.add_argument("--scope-gate", action="store_true",
+                    help="A 范围闸门：只在同 scope 且 scope=prod 时建边（默认关，保持旧行为）")
     ap.add_argument("--speech-fallback", dest="speech_fallback", action="store_true", default=True,
                     help="言语行为机械兜底（默认开）")
     ap.add_argument("--no-speech-fallback", dest="speech_fallback", action="store_false",
@@ -349,6 +352,9 @@ def main() -> int:
         # ★ P2 言语行为兜底：先按机械规则重标，再做 schema/接地校验
         fb = {}
         quote = str(d.get("evidence_quote") or "").strip()
+        # ★ A 范围规则（2026-12-06）：quotes 优先、整轮次之；判不出来 → unknown
+        scope = D.infer_scope(quote, body, value=str(d.get("value") or ""))
+        decl["scope"] = scope
         if args.speech_fallback:
             fb = speech_act_fallback(decl, body, quote)
             if fb.get("speech_act"):
@@ -365,15 +371,15 @@ def main() -> int:
         qok = bool(quote) and quote in body
         g1why = ""
         if qok and args.require_quote_substring:
-            raw = str(d.get("object_raw") or "").strip()
-            if not raw:
+            oraw = str(d.get("object_raw") or "").strip()
+            if not oraw:
                 qok, g1why = False, "G1：缺 object_raw"
-            elif raw not in quote:
+            elif oraw not in quote:
                 qok, g1why = False, "G1：object_raw 不在 evidence_quote 内"
         accepted = bool(vok and gok and qok)
         reason = "ok" if accepted else (g1why or (vwhy if not vok else ("原文不接地" if not gok else "evidence_quote 不在原文")))
-        row = dict(d, memory_id=mid, **{"accepted": accepted, "reason": reason,
-                                        "effective_time": decl["effective_time"]})
+        row = dict(d, memory_id=mid, scope=scope, **{"accepted": accepted, "reason": reason,
+                                                     "effective_time": decl["effective_time"]})
         if fb.get("speech_act"):
             row.update({"speech_act": decl["speech_act"], "speech_act_orig": fb["upgraded_from"],
                         "upgrade_basis": fb["upgrade_basis"],
@@ -388,6 +394,12 @@ def main() -> int:
         ok += accepted
         bad += 0 if accepted else 1
     print(f"校验：通过 {ok} 条，拒绝 {bad} 条")
+    scope_dist = {}
+    for c, a, _ in checked:
+        if a:
+            scope_dist[c.get("scope") or "unknown"] = scope_dist.get(c.get("scope") or "unknown", 0) + 1
+    print("范围推断（通过集）：", json.dumps(scope_dist, ensure_ascii=False, sort_keys=True),
+          f"；范围闸门={'开' if args.scope_gate else '关'}")
     if args.speech_fallback:
         n_mut = sum(1 for u in upgrades if u["upgraded_to"] == "mutate")
         n_dec = sum(1 for u in upgrades if u["upgraded_to"] == "declare")
@@ -431,8 +443,9 @@ def main() -> int:
             res = D.insert_declarations(accepted_decls, dry_run=False, conn=sconn,
                                         allow_provisional=True,
                                         require_subject=args.require_subject)
-            edges = D.build_edges(dry_run=False, conn=sconn)
+            edges = D.build_edges(dry_run=False, conn=sconn, scope_gate=args.scope_gate)
             print("沙箱声明:", json.dumps(res, ensure_ascii=False)[:200])
+            print("沙箱范围:", json.dumps(res.get("by_scope") or {}, ensure_ascii=False))
             print("沙箱边:", json.dumps({k: v for k, v in edges.items() if k != "sample"}, ensure_ascii=False))
             print("沙箱边样例:")
             for row in sconn.execute("SELECT old_value, new_value, object_key, attribute FROM declaration_edges"):

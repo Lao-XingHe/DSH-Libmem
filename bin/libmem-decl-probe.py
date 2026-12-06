@@ -37,6 +37,7 @@ from datetime import datetime
 sys.stdout.reconfigure(encoding="utf-8")
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(PLUGIN_ROOT, "v2"))
 CLOUD = os.path.abspath(os.path.join(PLUGIN_ROOT, "..", "scratch", "libmem-wp", "decl-cloud"))
 PROD_DB = os.path.join(PLUGIN_ROOT, "v2", "data", "index", "header.db")
 COLD_VAULT = os.path.join(PLUGIN_ROOT, "v2", "data", "cold_vault")
@@ -203,6 +204,44 @@ def norm_value(v: str, vtype: str) -> str:
     return t.lower()
 
 
+def _scope_dist(decls: list[dict]) -> dict:
+    out: dict[str, int] = {}
+    for d in decls:
+        s = str(d.get("scope") or "unknown")
+        out[s] = out.get(s, 0) + 1
+    return dict(sorted(out.items()))
+
+
+#: 探针的「生产现行」判定：只有 prod 声明的值能当现行；test/lab/history/unknown 不算。
+PROBE_SCOPES = ("prod",)
+#: 宽松口径：unknown 参与排序（但绝不把 test/lab/history 当生产）。
+PROBE_SCOPES_WITH_UNKNOWN = ("prod", "unknown")
+
+
+def filter_by_scope(decls: list[dict], allow: tuple[str, ...] | None = None) -> list[dict]:
+    """scope 过滤（纯函数，便于测试）：allow=None 原样返回（默认关，旧行为）。"""
+    if allow is None:
+        return list(decls)
+    allowed = set(allow)
+    return [d for d in decls if str(d.get("scope") or "unknown") in allowed]
+
+
+def _scope_from_pointer(row: dict) -> str:
+    """生产库无 scope 列时，从声明的证据指针（content_path + char 区间）回原文推断范围。"""
+    path = str(row.get("content_path") or "")
+    start, end = row.get("char_start"), row.get("char_end")
+    if not (path and os.path.isfile(path) and start is not None and end is not None):
+        return "unknown"
+    try:
+        raw = open(path, encoding="utf-8", errors="replace").read()[int(start):int(end)]
+        rec = json.loads(raw)
+        body = (rec.get("user") or "") + "\n" + (rec.get("assistant") or "")
+    except (OSError, ValueError, TypeError):
+        return "unknown"
+    from services.B8_catalog import state_declarations as D
+    return D.infer_scope(body, value=str(row.get("value") or ""))
+
+
 def _parse_time(s: str):
     if not s:
         return datetime.min
@@ -265,6 +304,8 @@ def load_sandbox() -> tuple[list[dict], dict]:
                 "value": str(d.get("value") or ""),
                 "speech_act": str(d.get("speech_act") or ""),
                 "effective_time": rec.get("time") or date,
+                "scope": D.infer_scope(str(d.get("evidence_quote") or ""), body,
+                                       value=str(d.get("value") or "")),
                 "id": "sbx-" + hashlib.md5(
                     (date + "|" + str(d.get("record_id")) + "|" + str(d.get("object")) + "|"
                      + str(d.get("attribute")) + "|" + str(d.get("value"))).encode("utf-8")).hexdigest()[:12],
@@ -275,6 +316,7 @@ def load_sandbox() -> tuple[list[dict], dict]:
                 "source": "sandbox",
             })
     meta = {"mode": "sandbox", "declarations": len(rows),
+            "by_scope": _scope_dist(rows),
             "batch_rows": 178,
             "source": "batch-*.jsonl + current validate/grounded",
             "validator_sha256": hashlib.sha256(
@@ -285,7 +327,7 @@ def load_sandbox() -> tuple[list[dict], dict]:
 
 # ---------------------------------------------------------------- prod mode
 
-def load_prod() -> tuple[list[dict], dict]:
+def load_prod() -> tuple[list[dict], dict, list[dict]]:
     uri = "file:" + PROD_DB.replace("\\", "/") + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
@@ -293,12 +335,18 @@ def load_prod() -> tuple[list[dict], dict]:
     rows = []
     for r in conn.execute("SELECT * FROM state_declarations"):
         d = dict(r)
+        scope = ""
+        if "scope" in cols:
+            scope = str(d.get("scope") or "").strip()
+        if scope not in ("prod", "test", "lab", "history", "unknown"):
+            scope = _scope_from_pointer(d)
         rows.append({
             "object": str(d.get("object") or d.get("object_key") or ""),
             "attribute": str(d.get("attribute") or ""),
             "value": str(d.get("value") or ""),
             "speech_act": str(d.get("speech_act") or ""),
             "effective_time": d.get("effective_time") or "",
+            "scope": scope,
             "id": str(d.get("id") or ""),
             "pointer": "%s:%s-%s memory=%s turn=%s" % (
                 d.get("content_path") or "", d.get("char_start"), d.get("char_end"),
@@ -314,6 +362,7 @@ def load_prod() -> tuple[list[dict], dict]:
         pass
     conn.close()
     meta = {"mode": "prod", "declarations": len(rows), "edges": len(edges),
+            "by_scope": _scope_dist(rows),
             "source": PROD_DB, "db_sha256": hashlib.sha256(open(PROD_DB, "rb").read()).hexdigest()}
     return rows, meta, edges
 
@@ -334,16 +383,24 @@ def match_decls(decls: list[dict], probe: dict) -> list[dict]:
     return out
 
 
-def resolve(decls: list[dict], probe: dict) -> dict:
-    matched = match_decls(decls, probe)
+def resolve(decls: list[dict], probe: dict, scope_allow: tuple[str, ...] | None = None) -> dict:
+    """取「现行值」：默认按最新声明；给了 scope_allow 就只用这些范围的声明。
+
+    P04（向量源=原文）就是被 09-30 的测试端声明当成现行的：过滤掉 test 之后它变
+    「无生产声明」，错值不再冒充生产现行（是否 PASS 另算，见报告）。
+    """
+    matched = match_decls(filter_by_scope(decls, allow=scope_allow), probe)
     if not matched:
-        return {"current": None, "matched": [], "reason": "无声明（该对象/属性从未被捕获）"}
+        return {"current": None, "matched": [],
+                "reason": "无声明（该对象/属性从未被捕获）" if scope_allow is None
+                          else "无生产声明（该对象/属性只有 %s 之外的记录）" % ("/".join(scope_allow),)}
     latest = matched[-1]
     return {"current": latest, "matched": matched, "reason": ""}
 
 
-def score_one(decls: list[dict], probe: dict, edges: list[dict] | None = None) -> dict:
-    res = resolve(decls, probe)
+def score_one(decls: list[dict], probe: dict, edges: list[dict] | None = None,
+              scope_allow: tuple[str, ...] | None = None) -> dict:
+    res = resolve(decls, probe, scope_allow=scope_allow)
     out = {"id": probe["id"], "question": probe["question"], "pass": False, "checks": {},
            "pointer": "", "current_value": None, "detail": ""}
     cur = res["current"]
@@ -366,6 +423,7 @@ def score_one(decls: list[dict], probe: dict, edges: list[dict] | None = None) -
     out["pointer"] = cur["pointer"]
     out["current_value"] = cur["value"]
     out["current_time"] = cur["effective_time"]
+    out["current_scope"] = cur.get("scope") or "unknown"
     out["evidence_quote"] = cur.get("evidence_quote") or ""
     # 旁证：边上是否显式把 must_not 值标成 old → new
     if edges:
@@ -387,13 +445,16 @@ def score_one(decls: list[dict], probe: dict, edges: list[dict] | None = None) -
     return out
 
 
-def run_mode(mode: str) -> tuple[dict, int]:
+def run_mode(mode: str, scope_allow: tuple[str, ...] | None = None) -> tuple[dict, int]:
     if mode == "sandbox":
         decls, meta = load_sandbox()
         edges = None
     else:
         decls, meta, edges = load_prod()
-    results = [score_one(decls, p, edges) for p in PROBES]
+    kept = filter_by_scope(decls, allow=scope_allow)
+    meta["scope_filter"] = list(scope_allow) if scope_allow else []
+    meta["scoped_declarations"] = len(kept)
+    results = [score_one(decls, p, edges, scope_allow=scope_allow) for p in PROBES]
     passed = sum(1 for r in results if r["pass"])
     report = {"meta": meta, "probes": results, "passed": passed, "total": len(results)}
     return report, passed
@@ -404,12 +465,19 @@ def print_report(report: dict) -> None:
     print("=" * 78)
     print("[%s] 声明 %d 条%s" % (meta["mode"], meta["declarations"],
                                  ("，边 %d 条" % meta["edges"]) if "edges" in meta else ""))
+    if meta.get("by_scope"):
+        print("范围分布：%s" % json.dumps(meta["by_scope"], ensure_ascii=False))
+    if meta.get("scope_filter"):
+        print("范围过滤：开（只认 %s）；可参与判分的声明 %d/%d 条"
+              % ("+".join(meta["scope_filter"]), meta.get("scoped_declarations", 0),
+                 meta["declarations"]))
     print("数据：%s" % meta.get("source"))
     print("-" * 78)
     for r in report["probes"]:
         flag = "PASS" if r["pass"] else "FAIL"
         print("[%s] %s %s" % (flag, r["id"], r["question"]))
-        print("       现行：%s  | 指针：%s" % (r["current_value"], (r["pointer"] or "（无）")[:150]))
+        print("       现行：%s（scope=%s）  | 指针：%s" % (
+            r["current_value"], r.get("current_scope") or "unknown", (r["pointer"] or "（无）")[:150]))
         if not r["pass"]:
             print("       原因：%s" % r["detail"])
         if r.get("superseded_by_edge"):
@@ -425,14 +493,23 @@ def print_report(report: dict) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="WP3.1 现值探针（只读机械判分）")
     ap.add_argument("--mode", choices=["sandbox", "prod", "both"], default="both")
+    ap.add_argument("--scope-filter", nargs="?", const="prod",
+                    choices=["prod", "prod+unknown"], default=None,
+                    help="只把 prod（或 prod+unknown）声明当现行；默认关。"
+                         "prod=严格（修 P04）；prod+unknown=unknown 也参选（保覆盖）")
     ap.add_argument("--json", action="store_true", help="把完整结果以 JSON 打到 stdout 末尾")
     ap.add_argument("--json-out", default="", help="另存 JSON 文件路径")
     args = ap.parse_args()
+    scope_allow = None
+    if args.scope_filter == "prod":
+        scope_allow = PROBE_SCOPES
+    elif args.scope_filter == "prod+unknown":
+        scope_allow = PROBE_SCOPES_WITH_UNKNOWN
 
     modes = ["sandbox", "prod"] if args.mode == "both" else [args.mode]
     reports, all_ok = [], True
     for m in modes:
-        report, passed = run_mode(m)
+        report, passed = run_mode(m, scope_allow=scope_allow)
         print_report(report)
         reports.append(report)
         all_ok = all_ok and passed == report["total"]
