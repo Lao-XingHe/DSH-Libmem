@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "v2"))
 sys.stdout.reconfigure(encoding="utf-8")
 
 CLOUD = os.path.join(ROOT, "..", "scratch", "libmem-wp", "decl-cloud")
-OUT = os.path.join(ROOT, "..", "scratch", "libmem-wp", "decl-human", "判断页-15条.html")
+OUT = os.path.join(ROOT, "..", "scratch", "libmem-wp", "decl-human", "判断页-15条-v2.html")
 
 
 def cold_texts(date: str) -> dict:
@@ -60,9 +60,20 @@ def collect() -> list[dict]:
             decl = {"memory_id": "x", "object": d.get("object"), "attribute": d.get("attribute"),
                     "value": d.get("value"), "speech_act": d.get("speech_act")}
             ok, _ = D.validate(decl, allow_provisional=True)
-            if ok and D.grounded(decl, [body]):
-                d["_body"] = body
-                rows.append(d)
+            if not (ok and D.grounded(decl, [body])):
+                continue
+            obj = str(d.get("object") or "")
+            owner = str(d.get("owner_raw") or "").strip()
+            quote = str(d.get("evidence_quote") or "")
+            scope_words = ("测试端", "实验台", "临时", "历史", "那天", "回顾", "汇总")
+            if any(w in quote for w in scope_words):
+                continue                      # 范围不是生产/现在的，不出题
+            if any(w in quote for w in ("下一步", "计划", "准备", "将要", "待", "建议")):
+                continue                      # 计划/建议句，不出题
+            if obj in ("许可证", "版本号", "向量源", "默认条数", "工具数量", "交付条数") and not owner:
+                continue                      # 缺主语的泛称，不出题
+            d["_body"] = body
+            rows.append(d)
     return rows
 
 
@@ -143,7 +154,7 @@ font-size:17px;cursor:pointer;color:var(--fg)}
     ① 机器说：<b>许可证 · 许可 = MIT</b><br>
     ② 原文一句：「bge-m3 模型卡（MIT 许可）」<br>
     <span class="muted">→ 原文说的是 <b>bge-m3 这个模型</b>的许可，不是「项目许可证」，② 支持不了 ①，点「不能支持」。</span></div>
-  <p class="muted">判定规则：<b>② 里能直接看到这个东西（或它的具体名字）和这个值 → 能支持；② 没提这个东西、值不一样、或只是提到别的东西 → 不能支持；句子读不懂/拿不准 → 看不懂。</b>原文用具体名字代替泛称（例如用「9B/4B」代替「本地模型」）算能支持；需要你脑补才成立的不算。拿不准就点「看不懂」，不要硬猜。<br>
+  <p class="muted">判定规则：<b>② 里能直接看到这个东西（或它的具体名字）和这个值 → 能支持；② 没提这个东西、值不一样、或只是提到别的东西 → 不能支持；句子读不懂/拿不准 → 看不懂。</b>原文用具体名字代替泛称（例如用「9B/4B」代替「本地模型」）算能支持；需要你脑补才成立的不算。拿不准就点「看不懂」，不要硬猜。<b>注意：本页只放“说清了是谁的/哪个范围”的声明；缺主语或缺范围的已在上游被剔除。</b><br>
     键盘：1=能支持，2=不能支持，3=看不懂。</p>
   <p><button class="btn primary" id="start">开始（15 条）</button></p>
 </section>
