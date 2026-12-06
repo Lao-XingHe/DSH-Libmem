@@ -16,6 +16,16 @@
    supersedes 引用 → 写 `declaration_edges`。查表相等，不做语义判断。
    `build_edges(scope_gate=True)` 打开 A 的范围闸门：**只在同 scope 且 scope=prod 时建边**
    （unknown 不建边——宁漏勿假；默认关，保持旧行为）。
+   2026-12-06 补：`build_edges(include_declare=True)` 允许同 scope 的后条 `declare` 也接链
+   （默认关；1.4.6 就是 declare，不接会让状态头「现行」停在旧值）；建边前过
+   `same_value()`，相等 / 别名族（bge↔bge-reranker-v2-m3）/ 一方是另一方子串（短者 ≥3 字）
+   都算同值、不建边（避免把粗/细写法当换值，把仍在用的值标成「已作废」）。
+   2026-12-06 再补（主体隔离）：泛称对象（`许可` 属性 / `_G3_NARROW` 里的对象，如「许可证」）
+   一句「改了」只能证明**某个**许可证改了，不能证明是同一件事——这类边要求 old/new 的
+   主体（owner_raw / subject）**非空且一致**，否则不建边（`build_edges(owner_gate=True)`，
+   默认开）；其余对象的边也要求主体一致或都为空。另提供 `chain_tail()`：从一条声明沿
+   `declaration_edges` 走到没有后继的链尾（同 object_key+attribute+scope），供状态头把
+   「现行」定在链尾，而不是停在命中的旧声明。
 
 **存量隔离**：`succession` / `succession_v2` 的旧边（97 候选里那批）标 `unverified`，
 不再作为状态头依据（只加不删，数据是资产）。
@@ -35,7 +45,8 @@ import unicodedata
 __all__ = [
     "ATTRS", "SPEECH_OK", "GROUND_LEVELS", "GROUND_LEVELS_OPT_IN",
     "SCOPES", "SCOPE_RULES", "infer_scope", "demote_older_prod",
-    "ensure_table", "validate", "grounded",
+    "ensure_table", "validate", "grounded", "same_value",
+    "owner_key", "chain_tail",
     "insert_declarations",
     "build_edges", "mark_legacy_unverified", "stats",
 ]
@@ -357,6 +368,133 @@ _VALUE_ALIASES = {
     "summary": ("摘要",),
     "raw": ("原文",),
 }
+
+#: 同值别名族（2026-12-06，建边前判「值没变」）：同一模型的粗/细写法不是换值。
+#: 只收**可机械确认**的同物写法，不做语义猜测；命中这里或「一方是另一方子串」就不建边。
+_VALUE_FAMILIES = (
+    ("bge", "bge-reranker-v2-m3"),
+)
+
+
+def _edge_value_norm(value) -> str:
+    """建边比较用的值写法归一：NFKC + 去空白 + 小写（不做语义猜测）。"""
+    v = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
+    return re.sub(r"\s+", "", v)
+
+
+def _value_synonyms(value: str) -> set[str]:
+    """一个值的同值写法集合：自身 + 口语别名（`_VALUE_ALIASES`）+ 模型别名族。"""
+    base = _edge_value_norm(value)
+    out = {base}
+    for canon, aliases in _VALUE_ALIASES.items():
+        c = _edge_value_norm(canon)
+        als = {_edge_value_norm(a) for a in aliases}
+        if base == c:
+            out |= als
+        elif base in als:
+            out.add(c)
+            out |= als
+    for a, b in _VALUE_FAMILIES:
+        na, nb = _edge_value_norm(a), _edge_value_norm(b)
+        if base == na:
+            out.add(nb)
+        elif base == nb:
+            out.add(na)
+    return out
+
+
+def same_value(a, b) -> bool:
+    """建边前的同值判定（机械，纯字符串）：相等 / 命中别名族 / 一方是另一方子串（短者 ≥3 字）。
+
+    为什么要有它：`bge` 与 `bge-reranker-v2-m3` 是同一模型的粗/细写法，原文说的是
+    「不换、保留 bge」；若当成换值建边，状态头会把仍在用的值标成「已作废」。
+    子串规则取「短者 ≥3 字」，避免把 `3` 与 `34`、`0` 与 `0.9` 这类数字误判成同值。
+    """
+    na, nb = _edge_value_norm(a), _edge_value_norm(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if nb in _value_synonyms(a) or na in _value_synonyms(b):
+        return True
+    if len(na) >= 3 and na in nb:
+        return True
+    if len(nb) >= 3 and nb in na:
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 主体隔离（2026-12-06）：同名不同物——「许可证」是泛称，Jina 的 CC 与项目的 MIT
+# 不是同一个东西的两个版本，连成一条沿革就是假边。
+# ---------------------------------------------------------------------------
+#: 主体就是对象本身说不清的那些属性（许可最典型）：一句「许可证改成 MIT」只能证明
+#: **某个**许可证改了；没有主体就不许和另一条许可声明连边（宁漏勿假）。
+_OWNER_ISOLATED_ATTRS = ("许可",)
+
+
+def owner_key(text) -> str:
+    """主体键（查表相等用）：复用 authority 的归一键（NFKC / 去空白 / 小写）。
+
+    「Jina Reranker v3.5」→ `jinarerankerv3.5`，「bge-m3」→ `bgem3`，不同主体不会撞键。
+    """
+    return _key(str(text or ""))
+
+
+def _decl_owner(decl: dict) -> str:
+    """一条声明的主体键：`owner_raw`（云端口径）优先，其次 `subject`；都没有 → ""。"""
+    return owner_key(decl.get("owner_raw") or decl.get("subject") or "")
+
+
+def _owner_isolated(object_name, attribute) -> bool:
+    """这个「对象/属性」是不是泛称对象——主体不同/缺失就不许连成一条沿革。"""
+    return (str(attribute or "").strip() in _OWNER_ISOLATED_ATTRS
+            or str(object_name or "").strip() in _G3_NARROW)
+
+
+def chain_tail(conn, decl_id: str, max_steps: int = 32) -> dict:
+    """沿 `declaration_edges` 从 `decl_id` 走到**没有后继的链尾**（WP3.1，2026-12-06）。
+
+    硬条件（三条，全部机械）：
+      · 同 `object_key` + 同 `attribute`（同一件可取值的实事）；
+      · 同一 `scope`（跨环境的值变化不算沿革，宁可停在中途）；
+      · 防环：走过的声明不再走，步数上限 `max_steps`。
+
+    为什么需要它：状态头命中一条**旧声明**时说「现行 = 旧声明的新端」，
+    若新端自己还有后继（1.4.5 → 1.4.0 → 1.4.6），现行就停在中间——用户看到的是陈旧值。
+
+    返回 `{"path": [入口, …, 链尾], "tail": 链尾 id, "steps": n, "cycle": bool,
+    "stopped_by": "tail"|"cycle"|"limit"|"missing"}`。`path[0]` 一定是入口本身。
+    """
+    path = [decl_id]
+    row = conn.execute(
+        "SELECT object_key, attribute, COALESCE(scope,'unknown') FROM state_declarations "
+        "WHERE id=?", (decl_id,)).fetchone()
+    if row is None:
+        return {"path": path, "tail": decl_id, "steps": 0, "cycle": False,
+                "stopped_by": "missing"}
+    obj_key, attr, scope = row
+    seen = {decl_id}
+    cycle, steps = False, 0
+    while steps < max_steps:
+        succ = conn.execute(
+            "SELECT n.id FROM declaration_edges e "
+            "JOIN state_declarations n ON n.id = e.new_decl_id "
+            "WHERE e.old_decl_id=? AND e.object_key=? AND e.attribute=? "
+            "AND COALESCE(n.scope,'unknown')=? "
+            "ORDER BY n.effective_time DESC", (path[-1], obj_key, attr, scope)).fetchall()
+        if not succ:
+            break                       # 没有后继 = 链尾（跨 scope 的边在这里自然被挡住）
+        nxt = next((r[0] for r in succ if r[0] not in seen), None)
+        if nxt is None:
+            cycle = True                # 所有后继都走过了 = 环
+            break
+        path.append(nxt)
+        seen.add(nxt)
+        steps += 1
+    stopped = "cycle" if cycle else ("limit" if steps >= max_steps else "tail")
+    return {"path": path, "tail": path[-1], "steps": steps, "cycle": cycle,
+            "stopped_by": stopped}
 
 #: 属性锚（R4）：属性本身在句中出现即可当结构证据（不做对象词表匹配）
 _ATTR_ANCHORS = {
@@ -1180,20 +1318,27 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
             if not canonical and allow_provisional:
                 canonical = str(decl["object"]).strip()
                 object_status = "provisional"
+            attr_norm = normalize_attr(decl["object"], decl["attribute"])
+            okey = _decl_owner(decl)
+            object_key = _key(canonical)
+            if okey and _owner_isolated(canonical, attr_norm):
+                # 泛称对象（许可证/许可…）：主体进对象键，不同主体永不连成一条沿革
+                # （`build_edges(owner_gate=True)` 再兜一层：主体缺失直接不建边）。
+                object_key = f"{okey}|{object_key}"
             row = {
                 "id": _decl_id(decl),
                 "memory_id": decl["memory_id"],
                 "object": canonical,
-                "object_key": _key(canonical),
+                "object_key": object_key,
                 "object_status": object_status,
                 "subject": subject,
                 "object_raw": str(decl.get("object_raw") or "").strip(),
                 "owner_raw": str(decl.get("owner_raw") or "").strip(),
                 "kind": str(decl.get("kind") or "").strip(),
                 "scope": scope,
-                "attribute": normalize_attr(decl["object"], decl["attribute"]),
+                "attribute": attr_norm,
                 "value": decl["value"].strip(),
-                "value_type": ATTRS[normalize_attr(decl["object"], decl["attribute"])],
+                "value_type": ATTRS[attr_norm],
                 "speech_act": decl["speech_act"].strip(),
                 "effective_time": (decl.get("effective_time") or _now()).strip(),
                 "content_path": decl.get("content_path") or "",
@@ -1229,13 +1374,29 @@ def insert_declarations(decls: list[dict], dry_run: bool = True, conn=None,
             conn.close()
 
 
-def build_edges(dry_run: bool = True, conn=None, scope_gate: bool = False) -> dict:
+def build_edges(dry_run: bool = True, conn=None, scope_gate: bool = False,
+                include_declare: bool = False, owner_gate: bool = True) -> dict:
     """只从声明建边：同 object+attribute、类型化值不同、时间先后、后条 mutate。
 
     `scope_gate=True`（A 范围闸门，默认关）：
       · 只在 **同 scope** 的声明之间建边（跨范围永不连边）；
       · 且只给 **scope=prod** 建边——test/lab/history/unknown 一律不建（宁漏勿假）。
     默认 `scope_gate=False` 保持旧行为（不看 scope），供未接开关的旧调用方使用。
+
+    `include_declare=True`（2026-12-06，默认关）：**同 object+attribute+同 scope** 上，
+    后条时间更晚且值不同即可建边，不再要求后条是 `mutate`——`declare` 也接链。
+    只放宽言语行为，不放宽范围：仍然同 scope 分组（跨环境不连边），也不限 prod。
+    为什么：1.4.6 那条 `speech_act=declare`，旧规则下边链停在 1.4.0，状态头「现行」陈旧。
+
+    `owner_gate=True`（主体隔离，2026-12-06，**默认开**）：
+      · 泛称对象（属性 `许可` 或 `_G3_NARROW` 里的对象）：old/new 的主体
+        （owner_raw / subject）必须**非空且一致**，否则不建边——Jina Reranker v3.5 的
+        CC-BY-NC-4.0 与 bge-m3/项目的 MIT 是**同名不同物**，不是换值；
+      · 其余对象：主体一致，或两边都为空（此时对象本身足够具体，同 object_key 已能说明）。
+        一边有一边没有 → 不建边（宁漏勿假）。丢掉的边记在 `owner_skipped`。
+
+    建边前先过 `same_value()`：值相同 / 命中别名族（bge↔bge-reranker-v2-m3）/
+    一方是另一方子串（短者 ≥3 字）都算同值，不建边。
     """
     own = conn is None
     if own:
@@ -1246,21 +1407,27 @@ def build_edges(dry_run: bool = True, conn=None, scope_gate: bool = False) -> di
             ensure_table(conn)
         cols = [r[1] for r in conn.execute("PRAGMA table_info(state_declarations)")]
         has_scope = "scope" in cols
+        has_owner = "owner_raw" in cols and "subject" in cols
         scope_sel = "COALESCE(scope,'unknown')" if has_scope else "'unknown'"
+        owner_sel = ("COALESCE(owner_raw,''), COALESCE(subject,'')"
+                     if has_owner else "'', ''")
         rows = [{"id": r[0], "object_key": r[1], "attribute": r[2], "value": r[3],
-                 "speech_act": r[4], "effective_time": r[5], "scope": str(r[6] or "unknown")}
+                 "speech_act": r[4], "effective_time": r[5], "scope": str(r[6] or "unknown"),
+                 "object": str(r[7] or ""), "owner": _decl_owner({"owner_raw": r[8],
+                                                                  "subject": r[9]})}
                 for r in conn.execute(
                     "SELECT id, object_key, attribute, value, speech_act, effective_time, "
-                    + scope_sel + " FROM state_declarations "
+                    + scope_sel + ", COALESCE(object,''), " + owner_sel + " "
+                    "FROM state_declarations "
                     "WHERE COALESCE(object_status,'canonical')='canonical' "
                     "ORDER BY object_key, attribute, effective_time")]
         groups = {}
         for r in rows:
             key = (r["object_key"], r["attribute"])
-            if scope_gate:
+            if scope_gate or include_declare:
                 key = (r["object_key"], r["attribute"], r["scope"])   # 跨 scope 分组隔离
             groups.setdefault(key, []).append(r)
-        edges, skipped = [], 0
+        edges, skipped, owner_skipped = [], 0, 0
         for key, items in groups.items():
             if scope_gate and key[2] != "prod":
                 skipped += len(items)
@@ -1269,13 +1436,25 @@ def build_edges(dry_run: bool = True, conn=None, scope_gate: bool = False) -> di
                 a, b = items[i], items[i + 1]
                 if a["id"] == b["id"]:
                     continue
-                if str(a["value"]).strip().lower() == str(b["value"]).strip().lower():
+                if owner_gate:
+                    oa, ob = a["owner"], b["owner"]
+                    if _owner_isolated(a["object"] or b["object"], key[1]):
+                        # 泛称对象：主体必须两边都有且相同（没有主体宁可不连）
+                        if not oa or not ob or oa != ob:
+                            owner_skipped += 1
+                            continue
+                    elif oa != ob and (oa or ob):
+                        # 一边有主体一边没有 / 两个不同主体：不连（宁漏勿假）
+                        owner_skipped += 1
+                        continue
+                if same_value(a["value"], b["value"]):
                     skipped += 1
                     continue
                 if b["effective_time"] <= a["effective_time"]:
                     skipped += 1
                     continue
-                if b["speech_act"] != "mutate":
+                if b["speech_act"] != "mutate" and not (
+                        include_declare and b["speech_act"] == "declare"):
                     skipped += 1
                     continue
                 edges.append({
@@ -1288,7 +1467,8 @@ def build_edges(dry_run: bool = True, conn=None, scope_gate: bool = False) -> di
                                          for x in (a, b)], ensure_ascii=False),
                 })
         out = {"dry_run": dry_run, "edges": len(edges), "skipped": skipped, "written": 0,
-               "scope_gate": bool(scope_gate),
+               "scope_gate": bool(scope_gate), "include_declare": bool(include_declare),
+               "owner_gate": bool(owner_gate), "owner_skipped": owner_skipped,
                "edge_scopes": sorted({e["new_scope"] for e in edges})}
         if dry_run or not edges:
             out["sample"] = edges[:5]

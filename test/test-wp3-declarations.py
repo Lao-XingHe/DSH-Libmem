@@ -9,6 +9,8 @@
   5. 干跑无副作用（不建表/不写行）；
   6. A 范围规则（2026-12-06）：scope 推断（prod/test/lab/history/unknown）、落库、
      scope 闸门（同 scope 且 prod 才建边）、unknown 降 provisional、探针 prod 过滤。
+  7. WP3.1 最后一段（2026-12-06）：include_declare（默认关）、同义值不建边、
+     状态头 compact 开关（默认关；单 work 现行头 ≤800）。
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 sys.stdout.reconfigure(encoding="utf-8")
 
 from services.B8_catalog import state_declarations as D  # noqa: E402
+from services.B6_map_protocol import state_header as H  # noqa: E402
 
 OBJ = "记忆插件"          # 受控词表里已有的规范词（authority 实测存在）
 
@@ -369,8 +372,254 @@ def main() -> int:
     check(dm2["demoted"] == 1 and dm2["rows"][0]["value"] == "v1.3",
           "V2：旧 prod 降级——更晚 prod 存在时旧值降 history（可回退：默认不调用）")
 
+    # 7) WP3.1 最后一段（2026-12-06）：include_declare / 同义值 / compact（全部默认关）
+    # 7a) include_declare：默认 False 时后条 declare 不建边；True 时可接链
+    conn_id = _conn()
+    D.insert_declarations([
+        _decl(memory_id="id1", value="1.4.1", speech_act="declare", scope="unknown",
+              effective_time="2026-12-02T04:00:00"),
+        _decl(memory_id="id2", value="1.4.6", speech_act="declare", scope="unknown",
+              effective_time="2026-12-04T10:34:00"),
+    ], dry_run=False, conn=conn_id)
+    off = D.build_edges(dry_run=True, conn=conn_id)
+    on = D.build_edges(dry_run=True, conn=conn_id, include_declare=True)
+    check(off["edges"] == 0 and not off["include_declare"]
+          and on["edges"] == 1 and on["include_declare"],
+          "include_declare：默认关（declare 尾无边）/ 打开后可接链", f"off={off} on={on}")
+
+    # 7b) include_declare 只放宽言语行为，不放宽范围：跨 scope 不建边
+    conn_isc = _conn()
+    D.insert_declarations([
+        _decl(memory_id="isc1", value="1.4.1", speech_act="declare", scope="prod",
+              effective_time="2026-12-02T04:00:00"),
+        _decl(memory_id="isc2", value="1.4.6", speech_act="declare", scope="unknown",
+              effective_time="2026-12-04T10:34:00"),
+    ], dry_run=False, conn=conn_isc)
+    check(D.build_edges(dry_run=True, conn=conn_isc, include_declare=True)["edges"] == 0,
+          "include_declare：跨 scope 仍不建边（同 scope 是硬条件）")
+
+    # 7c) 同值判定：别名族 / 子串（短者≥3）/ 数字不误判
+    check(D.same_value("bge", "bge-reranker-v2-m3")
+          and D.same_value("开启", "开")
+          and not D.same_value("1.4.5", "1.4.6")
+          and not D.same_value("3", "34"),
+          "same_value：模型粗细写法/开关口语算同值；版本尾号、短数字不算")
+
+    # 7d) 同义值不建边；真换值仍建边
+    conn_sv = _conn()
+    D.insert_declarations([
+        _decl(memory_id="sv1", object="重排模型", attribute="选型", value="bge",
+              speech_act="mutate", scope="unknown", effective_time="2026-11-06T01:05:00"),
+        _decl(memory_id="sv2", object="重排模型", attribute="选型", value="bge-reranker-v2-m3",
+              speech_act="declare", scope="unknown", effective_time="2026-11-06T12:32:00"),
+    ], dry_run=False, conn=conn_sv)
+    conn_sv2 = _conn()
+    D.insert_declarations([
+        _decl(memory_id="sv3", object="重排模型", attribute="选型", value="Qwen3-Reranker-0.6B",
+              speech_act="declare", scope="unknown", effective_time="2026-11-06T00:41:00"),
+        _decl(memory_id="sv4", object="重排模型", attribute="选型", value="bge-reranker-v2-m3",
+              speech_act="declare", scope="unknown", effective_time="2026-11-06T12:32:00"),
+    ], dry_run=False, conn=conn_sv2)
+    e_syn = D.build_edges(dry_run=True, conn=conn_sv, include_declare=True)
+    e_real = D.build_edges(dry_run=True, conn=conn_sv2, include_declare=True)
+    check(e_syn["edges"] == 0 and e_real["edges"] == 1,
+          "建边：bge→bge-reranker 同值不建边；Qwen3→bge-reranker 真换值仍建边",
+          f"syn={e_syn} real={e_real}")
+
+    # 7e) compact 默认关（不设环境变量 → 旧口径）
+    env_compact = os.environ.pop("LIBMEM_STATE_HEADER_COMPACT", None)
+    lim_off = H._limits()
+    check(lim_off["snippet"] == 600 and lim_off["max_expired"] == 3
+          and lim_off["compact"] is False and lim_off["note"] == H._NOTE,
+          "compact：默认关（snippet 600 / 每 work 3 条作废 / 旧 note）", str(lim_off))
+
+    # 7f) compact=1：snippet 200 / 每 work 1 条作废 / 单 work 现行头 ≤800
+    os.environ["LIBMEM_STATE_HEADER_COMPACT"] = "1"
+    try:
+        lim_on = H._limits()
+        one = {
+            "work": "版本号·版本",
+            "current": {"memory_id": "c64cd9ad332c", "summary": "x" * 50,
+                        "valid_from": "2026-12-04T10:34:20.423Z"},
+            "expired": [],
+            "as_of": "2026-12-04T10:34:20.423Z",
+            "evidence": [{
+                "memory_id": "c64cd9ad332c",
+                "content_path": "D:\\Deepseek Harness\\dsh-libmem\\v2\\data\\cold_vault\\2026-12-04.jsonl",
+                "char_start": 50266, "char_end": 51800, "snippet": "y" * 200,
+                "role": "current"}],
+        }
+        size = H._header_size([one], lim_on, {})
+        check(lim_on["snippet"] == 200 and lim_on["max_expired"] == 1
+              and lim_on["compact"] is True and size <= 800,
+              "compact=1：snippet 200 / 每 work 1 条作废 / 单头 ≤800 字符", f"size={size}")
+    finally:
+        os.environ.pop("LIBMEM_STATE_HEADER_COMPACT", None)
+        if env_compact is not None:
+            os.environ["LIBMEM_STATE_HEADER_COMPACT"] = env_compact
+
+    # 8) WP3.1 二轮（2026-12-06）：沿边追链尾 + 主体隔离（同名不同物）
+    # 8a) chain_tail：从命中的旧声明继续追到没有后继的链尾（同 object+attribute+scope）
+    conn_ct = _conn()
+    D.insert_declarations([
+        _decl(memory_id="ct1", value="1.4.1", speech_act="declare", scope="unknown",
+              effective_time="2026-12-02T04:00:00"),
+        _decl(memory_id="ct2", value="1.4.5", speech_act="mutate", scope="unknown",
+              effective_time="2026-12-04T09:19:00"),
+        _decl(memory_id="ct3", value="1.4.6", speech_act="declare", scope="unknown",
+              effective_time="2026-12-04T10:34:00"),
+    ], dry_run=False, conn=conn_ct)
+    D.build_edges(dry_run=False, conn=conn_ct, include_declare=True)
+    ct_ids = {mid: did for mid, did in conn_ct.execute(
+        "SELECT memory_id, id FROM state_declarations")}
+    tail_mid = D.chain_tail(conn_ct, ct_ids["ct2"])
+    tail_head = D.chain_tail(conn_ct, ct_ids["ct1"])
+    check(tail_mid["tail"] == ct_ids["ct3"]
+          and tail_mid["path"] == [ct_ids["ct2"], ct_ids["ct3"]] and not tail_mid["cycle"],
+          "chain_tail：从旧声明 1.4.5 追到链尾 1.4.6（现行不再停在旧值）", str(tail_mid))
+    check(tail_head["path"] == [ct_ids["ct1"], ct_ids["ct2"], ct_ids["ct3"]]
+          and tail_head["steps"] == 2,
+          "chain_tail：从链头 1.4.1 一路追到尾（三节点，steps=2）", str(tail_head))
+
+    # 8b) chain_tail 不跨 scope：prod 链停在 prod 尾，不会追到 lab 的更新值
+    conn_cs = _conn()
+    D.insert_declarations([
+        _decl(memory_id="cs1", value="2.0", speech_act="mutate", scope="prod",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="cs2", value="2.1", speech_act="mutate", scope="prod",
+              effective_time="2026-12-02T10:00:00"),
+        _decl(memory_id="cs3", value="2.2", speech_act="mutate", scope="lab",
+              effective_time="2026-12-03T10:00:00"),
+    ], dry_run=False, conn=conn_cs)
+    D.build_edges(dry_run=False, conn=conn_cs)          # 默认建边（分组不看 scope）
+    cs_ids = {mid: did for mid, did in conn_cs.execute(
+        "SELECT memory_id, id FROM state_declarations")}
+    tail_cs = D.chain_tail(conn_cs, cs_ids["cs1"])
+    check(tail_cs["tail"] == cs_ids["cs2"] and tail_cs["steps"] == 1,
+          "chain_tail：跨 scope 不追（prod 链止于 2.1，不接 lab 的 2.2）", str(tail_cs))
+
+    # 8c) chain_tail 防环：a→b、b→a 不走死循环
+    conn_cy = _conn()
+    D.insert_declarations([
+        _decl(memory_id="cy1", value="3.0", speech_act="mutate", scope="unknown",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="cy2", value="3.1", speech_act="mutate", scope="unknown",
+              effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn_cy)
+    D.build_edges(dry_run=False, conn=conn_cy)
+    cy_ids = {mid: did for mid, did in conn_cy.execute(
+        "SELECT memory_id, id FROM state_declarations")}
+    ok_row = conn_cy.execute(
+        "SELECT object_key, attribute, old_value, new_value FROM declaration_edges").fetchone()
+    conn_cy.execute(
+        "INSERT OR IGNORE INTO declaration_edges (id, old_decl_id, new_decl_id, object_key, "
+        "attribute, old_value, new_value, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("rev0000000000000", cy_ids["cy2"], cy_ids["cy1"], ok_row[0], ok_row[1],
+         ok_row[3], ok_row[2], "2026-12-06T00:00:00"))
+    conn_cy.commit()
+    tail_cy = D.chain_tail(conn_cy, cy_ids["cy1"], max_steps=8)
+    check(tail_cy["cycle"] and len(tail_cy["path"]) <= 9,
+          "chain_tail：环上不死循环（cycle=True，步数有上限）", str(tail_cy))
+
+    # 8d) 主体隔离：Jina Reranker v3.5 的 CC-BY-NC-4.0 与 bge-m3/项目的 MIT 不建边
+    conn_lc = _conn()
+    D.insert_declarations([
+        _decl(memory_id="lc1", object="许可证", attribute="许可", value="CC-BY-NC-4.0",
+              owner_raw="Jina Reranker v3.5", scope="unknown",
+              effective_time="2026-11-06T00:41:00"),
+        _decl(memory_id="lc2", object="许可证", attribute="许可", value="MIT",
+              owner_raw="bge-m3", scope="unknown",
+              effective_time="2026-11-16T12:44:00"),
+    ], dry_run=False, conn=conn_lc)
+    e_lc = D.build_edges(dry_run=True, conn=conn_lc, include_declare=True)
+    lc_keys = dict(conn_lc.execute("SELECT memory_id, object_key FROM state_declarations"))
+    check(e_lc["edges"] == 0 and lc_keys["lc1"] != lc_keys["lc2"],
+          "主体隔离：Jina 的 CC 与 bge-m3 的 MIT 不建边（主体进对象键，各走各的链）", str(e_lc))
+
+    # 8e) 同主体仍可建边：不是「许可证一律不建边」
+    conn_lc2 = _conn()
+    D.insert_declarations([
+        _decl(memory_id="lj1", object="许可证", attribute="许可", value="CC-BY-NC-4.0",
+              owner_raw="Jina Reranker v3.5", scope="unknown",
+              effective_time="2026-11-06T00:41:00"),
+        _decl(memory_id="lj2", object="许可证", attribute="许可", value="MIT",
+              owner_raw="Jina Reranker v3.5", scope="unknown",
+              effective_time="2026-11-16T12:44:00"),
+    ], dry_run=False, conn=conn_lc2)
+    e_lj = D.build_edges(dry_run=True, conn=conn_lc2, include_declare=True)
+    check(e_lj["edges"] == 1,
+          "主体隔离：同一主体（Jina）的 CC → MIT 是真换值，仍建边", str(e_lj))
+
+    # 8f) 老行（object_key 没带主体）也挡得住：build_edges 自己比对 owner
+    conn_lg = _conn()
+    D.insert_declarations([
+        _decl(memory_id="lg1", object="许可证", attribute="许可", value="CC-BY-NC-4.0",
+              owner_raw="Jina Reranker v3.5", scope="unknown",
+              effective_time="2026-11-06T00:41:00"),
+        _decl(memory_id="lg2", object="许可证", attribute="许可", value="MIT",
+              owner_raw="bge-m3", scope="unknown",
+              effective_time="2026-11-16T12:44:00"),
+    ], dry_run=False, conn=conn_lg)
+    conn_lg.execute("UPDATE state_declarations SET object_key='许可证'")   # 模拟旧写入
+    conn_lg.commit()
+    e_lg = D.build_edges(dry_run=True, conn=conn_lg, include_declare=True)
+    e_lg_off = D.build_edges(dry_run=True, conn=conn_lg, include_declare=True,
+                             owner_gate=False)
+    check(e_lg["edges"] == 0 and e_lg["owner_skipped"] >= 1 and e_lg_off["edges"] == 1,
+          "主体隔离：旧对象键 + 不同 owner → 不建边（owner_gate=False 时才建，可回退）",
+          f"on={e_lg} off={e_lg_off}")
+
+    # 8g) 泛称对象无主体 → 不建边（宁可不出段，不把两个不同的许可说成一前一后）
+    conn_lz = _conn()
+    D.insert_declarations([
+        _decl(memory_id="lz1", object="许可证", attribute="许可", value="Apache-2.0",
+              scope="unknown", effective_time="2026-11-06T00:41:00"),
+        _decl(memory_id="lz2", object="许可证", attribute="许可", value="MIT",
+              scope="unknown", effective_time="2026-11-16T12:44:00"),
+    ], dry_run=False, conn=conn_lz)
+    conn_lz.execute("UPDATE state_declarations SET object_key='许可证'")
+    conn_lz.commit()
+    e_lz = D.build_edges(dry_run=True, conn=conn_lz, include_declare=True)
+    check(e_lz["edges"] == 0,
+          "主体隔离：泛称对象两边都没主体 → 不建边（宁漏勿假）", str(e_lz))
+
+    # 8h) 具体对象（版本号）：owner 不同仍拦；两边都空则照旧建边
+    conn_vo = _conn()
+    D.insert_declarations([
+        _decl(memory_id="vo1", value="5.0", owner_raw="组件甲", scope="unknown",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="vo2", value="5.1", owner_raw="组件乙", scope="unknown",
+              effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn_vo)
+    e_vo = D.build_edges(dry_run=True, conn=conn_vo, include_declare=True)
+    conn_vo2 = _conn()
+    D.insert_declarations([
+        _decl(memory_id="vp1", value="5.0", scope="unknown",
+              effective_time="2026-12-01T10:00:00"),
+        _decl(memory_id="vp2", value="5.1", scope="unknown",
+              effective_time="2026-12-02T10:00:00"),
+    ], dry_run=False, conn=conn_vo2)
+    e_vp = D.build_edges(dry_run=True, conn=conn_vo2, include_declare=True)
+    check(e_vo["edges"] == 0 and e_vp["edges"] == 1,
+          "主体隔离：具体对象 owner 不同不建边；两边都空仍建边（旧行为不变）",
+          f"diff={e_vo} empty={e_vp}")
+
+    # 8i) 状态头链尾开关默认关（只改环境变量时生效，可回退）
+    env_tail = os.environ.pop("LIBMEM_STATE_HEADER_CHAIN_TAIL", None)
+    check(H._limits()["chain_tail"] is False, "链尾开关：默认关（LIBMEM_STATE_HEADER_CHAIN_TAIL 不设）")
+    os.environ["LIBMEM_STATE_HEADER_CHAIN_TAIL"] = "1"
+    try:
+        check(H._limits()["chain_tail"] is True, "链尾开关：环境变量=1 时打开")
+    finally:
+        os.environ.pop("LIBMEM_STATE_HEADER_CHAIN_TAIL", None)
+        if env_tail is not None:
+            os.environ["LIBMEM_STATE_HEADER_CHAIN_TAIL"] = env_tail
+
     conn.close(); conn2.close(); conn3.close(); conn4.close()
     conn_s.close(); conn_g.close(); conn_u.close(); conn_u2.close()
+    conn_id.close(); conn_isc.close(); conn_sv.close(); conn_sv2.close()
+    conn_ct.close(); conn_cs.close(); conn_cy.close(); conn_lc.close(); conn_lc2.close()
+    conn_lg.close(); conn_lz.close(); conn_vo.close(); conn_vo2.close()
 
     print(f"\nWP3.1 声明优先：{ok}/{total} 条断言通过")
     return 0 if ok == total else 1

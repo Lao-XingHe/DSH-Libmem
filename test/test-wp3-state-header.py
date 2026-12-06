@@ -321,7 +321,7 @@ def case_memory_state_declarations() -> None:
 
     old_conn, old_ptr, old_enabled = SH._conn, SH._pointers, features.enabled
     SH._conn = lambda: sqlite3.connect(db)
-    SH._pointers = lambda ids, chars, stats: {
+    SH._pointers = lambda ids, chars, stats, **kw: {
         m: {"memory_id": m, "content_path": "x", "char_start": 0, "char_end": 1, "snippet": "s"}
         for m in ids}
     features.enabled = lambda name: name in ("state_header", "state_declarations")
