@@ -13,7 +13,7 @@ OUT = r"D:\Deepseek Harness\scratch\libmem-wp\decl-human\machine-v5.json"
 EXACT_ATTRS = ("状态", "开关", "选型", "名称", "许可", "版本", "路径", "阈值", "调度", "数量")
 PROCESS_OBJECTS = ("评测基准", "写入方式", "沿革抽取", "交付闸门", "验收指标", "工作区规矩",
                    "评估红线", "引擎版本记录")
-GENERIC_NEED_OBJ = ("评测基准", "写入方式", "路由模型", "记忆插件", "评测尺子", "交付形态")
+GENERIC_NEED_OBJ = ("评测基准", "写入方式", "路由模型", "记忆插件", "评测尺子", "交付形态", "许可证")
 
 
 def norm(s: str) -> str:
