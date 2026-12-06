@@ -336,6 +336,8 @@ def main() -> int:
         body, mid, path, start, end = info
         decl = {"memory_id": mid, "object": d.get("object"), "attribute": d.get("attribute"),
                 "value": d.get("value"), "speech_act": d.get("speech_act"),
+                "object_raw": d.get("object_raw") or "", "owner_raw": d.get("owner_raw") or "",
+                "kind": d.get("kind") or "",
                 "effective_time": body and "" or "", "content_path": path,
                 "char_start": start, "char_end": end}
         # 原文随行时间
@@ -361,8 +363,14 @@ def main() -> int:
         else:
             gok = False
         qok = bool(quote) and quote in body
+        g1why = ""
+        if qok and args.require_quote_substring:
+            raw = str(d.get("object_raw") or "").strip()
+            if not raw:
+                qok, g1why = False, "G1：缺 object_raw"
+            elif raw not in quote:
+                qok, g1why = False, "G1：object_raw 不在 evidence_quote 内"
         accepted = bool(vok and gok and qok)
-        g1why = locals().get("g1why", "")
         reason = "ok" if accepted else (g1why or (vwhy if not vok else ("原文不接地" if not gok else "evidence_quote 不在原文")))
         row = dict(d, memory_id=mid, **{"accepted": accepted, "reason": reason,
                                         "effective_time": decl["effective_time"]})
