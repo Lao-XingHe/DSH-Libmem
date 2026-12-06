@@ -217,6 +217,9 @@ PROBE_SCOPES = ("prod",)
 #: 宽松口径：unknown 参与排序（但绝不把 test/lab/history 当生产）。
 PROBE_SCOPES_WITH_UNKNOWN = ("prod", "unknown")
 
+#: scope 规则集（--scope-rules；默认 v1 = 旧行为）
+SCOPE_RULES_USED = "v1"
+
 
 def filter_by_scope(decls: list[dict], allow: tuple[str, ...] | None = None) -> list[dict]:
     """scope 过滤（纯函数，便于测试）：allow=None 原样返回（默认关，旧行为）。"""
@@ -239,7 +242,8 @@ def _scope_from_pointer(row: dict) -> str:
     except (OSError, ValueError, TypeError):
         return "unknown"
     from services.B8_catalog import state_declarations as D
-    return D.infer_scope(body, value=str(row.get("value") or ""))
+    return D.infer_scope(body, value=str(row.get("value") or ""), rules=SCOPE_RULES_USED,
+                         effective_time=str(row.get("effective_time") or ""))
 
 
 def _parse_time(s: str):
@@ -305,7 +309,9 @@ def load_sandbox() -> tuple[list[dict], dict]:
                 "speech_act": str(d.get("speech_act") or ""),
                 "effective_time": rec.get("time") or date,
                 "scope": D.infer_scope(str(d.get("evidence_quote") or ""), body,
-                                       value=str(d.get("value") or "")),
+                                       value=str(d.get("value") or ""),
+                                       rules=SCOPE_RULES_USED,
+                                       effective_time=str(rec.get("time") or date)),
                 "id": "sbx-" + hashlib.md5(
                     (date + "|" + str(d.get("record_id")) + "|" + str(d.get("object")) + "|"
                      + str(d.get("attribute")) + "|" + str(d.get("value"))).encode("utf-8")).hexdigest()[:12],
@@ -499,7 +505,11 @@ def main() -> int:
                          "prod=严格（修 P04）；prod+unknown=unknown 也参选（保覆盖）")
     ap.add_argument("--json", action="store_true", help="把完整结果以 JSON 打到 stdout 末尾")
     ap.add_argument("--json-out", default="", help="另存 JSON 文件路径")
+    ap.add_argument("--scope-rules", choices=("v1", "v2"), default="v1",
+                    help="scope 规则集（默认 v1；v2=2026-12-06 规则升级，需与合并脚本同口径）")
     args = ap.parse_args()
+    global SCOPE_RULES_USED
+    SCOPE_RULES_USED = args.scope_rules
     scope_allow = None
     if args.scope_filter == "prod":
         scope_allow = PROBE_SCOPES

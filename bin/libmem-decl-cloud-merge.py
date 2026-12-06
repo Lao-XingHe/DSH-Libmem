@@ -273,6 +273,17 @@ def main() -> int:
                     help="G1：object_raw 必须是 evidence_quote 的连续子串")
     ap.add_argument("--scope-gate", action="store_true",
                     help="A 范围闸门：只在同 scope 且 scope=prod 时建边（默认关，保持旧行为）")
+    ap.add_argument("--scope-rules", choices=("v1", "v2"), default="v1",
+                    help="scope 规则集（默认 v1=旧行为；v2=2026-12-06 规则升级，精度优先）")
+    ap.add_argument("--scope-position", choices=("sentence", "window"), default="sentence",
+                    help="v2 正文定位口径：sentence=只认值所在句（默认，精度优先）；"
+                         "window=整轮离值最近（±120 字，召回高、误判多）")
+    ap.add_argument("--scope-history-days", type=int, default=30,
+                    help="v2 时间线索阈值：声明距今 > N 天且引文有「当时/上次」才判 history")
+    ap.add_argument("--scope-today", default="",
+                    help="v2 时间线索的参照日（默认今天；沙箱复现建议传运行日）")
+    ap.add_argument("--scope-demote-older-prod", action="store_true",
+                    help="v2 可选规则：同对象同属性有更晚 prod → 旧 prod 降 history（默认关）")
     ap.add_argument("--speech-fallback", dest="speech_fallback", action="store_true", default=True,
                     help="言语行为机械兜底（默认开）")
     ap.add_argument("--no-speech-fallback", dest="speech_fallback", action="store_false",
@@ -353,7 +364,13 @@ def main() -> int:
         fb = {}
         quote = str(d.get("evidence_quote") or "").strip()
         # ★ A 范围规则（2026-12-06）：quotes 优先、整轮次之；判不出来 → unknown
-        scope = D.infer_scope(quote, body, value=str(d.get("value") or ""))
+        #   v2 规则升级（2026-12-06，默认关）：--scope-rules v2 打开；时间线索用原文时间+参照日
+        scope = D.infer_scope(quote, body, value=str(d.get("value") or ""),
+                              rules=args.scope_rules,
+                              effective_time=decl["effective_time"],
+                              today=args.scope_today,
+                              history_days=args.scope_history_days,
+                              position=args.scope_position)
         decl["scope"] = scope
         if args.speech_fallback:
             fb = speech_act_fallback(decl, body, quote)
@@ -398,6 +415,12 @@ def main() -> int:
     for c, a, _ in checked:
         if a:
             scope_dist[c.get("scope") or "unknown"] = scope_dist.get(c.get("scope") or "unknown", 0) + 1
+    scope_all = {}
+    for c, _a, _r in checked:
+        scope_all[c.get("scope") or "unknown"] = scope_all.get(c.get("scope") or "unknown", 0) + 1
+    print("范围推断（全部 %d 条）：" % len(checked),
+          json.dumps(scope_all, ensure_ascii=False, sort_keys=True),
+          f"；规则={args.scope_rules} 位置={args.scope_position}")
     print("范围推断（通过集）：", json.dumps(scope_dist, ensure_ascii=False, sort_keys=True),
           f"；范围闸门={'开' if args.scope_gate else '关'}")
     if args.speech_fallback:
@@ -424,6 +447,11 @@ def main() -> int:
             print(f"    ✗ {c.get('object')}.{c.get('attribute')} = {c.get('value')} [{c.get('speech_act')}] → {r}")
             shown += 1
     accepted_decls = [c for c, a, _ in checked if a]
+    if args.scope_demote_older_prod:
+        dm = D.demote_older_prod(accepted_decls)
+        print("旧 prod 降级:", json.dumps({"demoted": dm["demoted"]}, ensure_ascii=False))
+        for r in dm["rows"]:
+            print("   ", json.dumps(r, ensure_ascii=False))
     sandbox = restore_sandbox([c for c, _, _ in checked], db_path=args.sandbox_db)
     print("沙箱写入:", sandbox, "->", args.sandbox_db)
     if args.speech_fallback:

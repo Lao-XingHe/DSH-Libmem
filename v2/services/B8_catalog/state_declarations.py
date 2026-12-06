@@ -28,12 +28,13 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import os
 import re
 import unicodedata
 
 __all__ = [
     "ATTRS", "SPEECH_OK", "GROUND_LEVELS", "GROUND_LEVELS_OPT_IN",
-    "SCOPES", "infer_scope",
+    "SCOPES", "SCOPE_RULES", "infer_scope", "demote_older_prod",
     "ensure_table", "validate", "grounded",
     "insert_declarations",
     "build_edges", "mark_legacy_unverified", "stats",
@@ -476,22 +477,291 @@ def _scope_from_text(text: str, value: str) -> str:
     return ""
 
 
-def infer_scope(*texts, value: str = "", default: str = SCOPE_DEFAULT) -> str:
-    """规则推断声明范围（零模型，纯字符串）。
+# ---------------------------------------------------------------------------
+# V2 规则集（2026-12-06 scope 规则升级；默认关，rules="v1" 时逐字沿用旧行为）
+# ---------------------------------------------------------------------------
+#: 规则集版本：v1=旧关键词最近邻（默认）；v2=锚点优先 + 负向守卫 + 引文单标记兜底 + 时间线索。
+SCOPE_RULES = ("v1", "v2")
+SCOPE_DEFAULT_RULES = "v1"
 
-    `texts` 按优先级排列（通常是 evidence_quote → 值所在整轮原文 → 原句窗口）：
-    第一个能判定范围的文本生效；文本内取**值的第一次出现**所在分句/句子里最近的标记。
-    判不出来返回 `default`（默认 unknown）——unknown 不建边、不当生产现行。
+#: V2 词表：只新增「带环境名词」的写法；**不收裸「测试/实验/评测/本地」**——
+#: 这批语料里「实测/测试题/本地机器」是常态，裸词会把开发决策误判成测试端。
+_SCOPE_MARKERS_V2 = {
+    "prod": _SCOPE_MARKERS["prod"] + ("已经上线", "已上生产", "现网", "线上库", "生产库"),
+    "test": _SCOPE_MARKERS["test"] + ("测试版", "影子", "影子库", "影子索引", "沙箱库", "沙箱环境"),
+    "lab": _SCOPE_MARKERS["lab"] + ("试验台", "实验机", "实验桥", "实验版", "开发环境"),
+    "history": _SCOPE_MARKERS["history"] + ("当时", "上次", "上回", "上一次", "上一轮",
+                                            "早先", "曾经", "此前", "旧版", "旧值"),
+}
 
-    取值：prod（生产/线上/正式）| test（测试端/测试环境）| lab（实验台/lab）
-          | history（那天/回顾/历史）| unknown。
+#: 弱回顾词：单独出现不算「旧事」（「原来 1207」说的是旧值本身，「上一轮」说的是过程），
+#: 必须叠加「声明时间距今 > N 天」才判 history。强词（那天/当天/回顾/复盘/历史）照旧。
+_HISTORY_WEAK = ("当时", "上次", "上回", "上一次", "上一轮", "早先", "曾经", "此前",
+                 "旧版", "旧值")
+
+#: 负向/假设语境（出现在范围词前 6 字内）→ 这个词不是在说「值属于该世界」。
+#: 例：「不并入生产」「完全不碰线上的 18098」「如果路由要进生产」都是反例或计划。
+_SCOPE_NEG = ("不碰", "不动", "不发", "不并入", "不进", "不接", "不用", "不再", "没接", "没进",
+              "还没", "尚未", "并未", "别", "勿", "禁止", "避免", "如果", "若是", "假如",
+              "要进", "再接", "照原样接", "进入", "推入")
+
+#: 引文「单标记兜底」的最大长度：太长的引文可能横跨两个话题，不能整段取第一个词。
+_QUOTE_SELF_CONTAINED_MAX = 160
+#: V2 位置约束：标记必须离值 ≤120 字（同句/同引文内），不做 ±240 字全文漂移匹配。
+_SCOPE_NEAR_MAX = 120
+
+#: 「完成态」短语允许跟在值后面（「1.4.2 已上生产、已推仓库」是正常中文语序）；
+#: 只收这几个谓词，且限 8 字内——裸「生产」跟在值后面多半在说别的事（「生产一行没动」）。
+_SCOPE_POST_OK = ("已上生产", "已上线", "已经上线", "已推生产", "上了生产")
+_SCOPE_POST_MAX = 8
+
+_SCOPE_ASCII = ("lab", "LAB")
+
+
+def _scope_rule(rules: str | None = None) -> str:
+    """取规则集版本：显式参数 > 环境变量 LIBMEM_SCOPE_RULES > 默认 v1（默认关）。"""
+    got = rules if rules is not None else os.environ.get("LIBMEM_SCOPE_RULES", "")
+    got = str(got or "").strip().lower()
+    return got if got in SCOPE_RULES else SCOPE_DEFAULT_RULES
+
+
+def _scope_text_forms(text: str) -> list[str]:
+    """V2 匹配用的两种归一文本：去空白 / 再去 + | 等拼接符（值常写「读原文 + 直接作答」）。"""
+    base = _norm_text(text)
+    flat = base.replace(" ", "").replace("\t", "").replace("\r", "").replace("\u3000", "")
+    forms = [flat]
+    degapped = flat.replace("+", "").replace("＋", "").replace("|", "").replace("｜", "")
+    if degapped != flat:
+        forms.append(degapped)
+    return forms
+
+
+def _scope_value_variants(value: str) -> list[str]:
+    """值的可匹配写法：原值 → 口语别名（已生效/已经生效…）→ 去拼接符写法。
+
+    只做别名表和去标点，不做核心词截断（避免「bge-reranker-v2-m3」锚到随便一个 bge）。
     """
     val = _ground_value(value)
-    for text in texts:
-        got = _scope_from_text(str(text or ""), val)
+    out = [val] if val else []
+    for canon, aliases in _VALUE_ALIASES.items():
+        if val == canon:
+            out.extend(aliases)
+        elif val in aliases:
+            out.append(canon)
+    degapped = re.sub(r"[\s+＋|｜]", "", val)
+    if degapped:
+        out.append(degapped)
+    return [v for v in dict.fromkeys(out) if v]
+
+
+def _scope_anchor(form: str, variants: list[str]) -> int:
+    for v in variants:
+        i = form.find(v)
+        if i >= 0:
+            return i
+    return -1
+
+
+def _scope_negated(form: str, pos: int, marker: str) -> bool:
+    """范围词是否落在负向/假设短语里（只挡明确反例，不挡「生产 8768 没动」这种正向陈述）。"""
+    if any(neg in form[max(0, pos - 6):pos] for neg in _SCOPE_NEG):
+        return True
+    if marker == "线上" and pos > 0 and form[pos - 1] in "支路导沿":
+        return True                      # 「分支线上」= 支线+上，不是线上环境
+    if marker.startswith("生产") and form[pos + len(marker):pos + len(marker) + 2] in ("是指", "指的"):
+        return True                      # 「我的生产端是指…」是术语澄清，不是「值属于生产」
+    if marker in _SCOPE_ASCII:
+        prev = form[pos - 1] if pos > 0 else ""
+        nxt = form[pos + len(marker)] if pos + len(marker) < len(form) else ""
+        if prev.isalnum() or nxt.isalnum():
+            return True                  # label / labs / lab2 不算
+    return False
+
+
+def _scope_nearest_v2(form: str, pos: int, allow_weak: bool, before_only: bool = False):
+    """离值最近的合法范围词（V2：负向守卫 + 弱回顾词需时间条件）。
+
+    `before_only=True`（正文用）：只认**值之前**的词——「生产端的版本是 1.4.1」里环境词在前；
+    值之后的「生产一行没动 / 生产阈值 0.9」通常在说别的事，收了就会把开发决策误判成生产。
+    """
+    best = None
+    for scope, markers in _SCOPE_MARKERS_V2.items():
+        for marker in markers:
+            if scope == "history" and marker in _HISTORY_WEAK and not allow_weak:
+                continue
+            i = form.find(marker)
+            while i >= 0:
+                after_ok = (marker in _SCOPE_POST_OK
+                            and 0 <= i - pos <= _SCOPE_POST_MAX)
+                if ((not before_only or i < pos or after_ok)
+                        and not _scope_negated(form, i, marker)):
+                    dist = abs(i - pos)
+                    cand = (dist, _scope_rank(scope), scope, marker)
+                    if best is None or cand < best:
+                        best = cand
+                i = form.find(marker, i + 1)
+    return best
+
+
+def _scope_quote_single(form: str, allow_weak: bool) -> str:
+    """引文自足兜底：整条引文只出现**一个**范围词（且没被负向挡掉）→ 取它。
+
+    只在值锚不到时用（引文按定义就是这条声明的证据句）；出现两个不同范围词就不猜。
+    """
+    if not form or len(form) > _QUOTE_SELF_CONTAINED_MAX:
+        return ""
+    hits = {}
+    for scope, markers in _SCOPE_MARKERS_V2.items():
+        for marker in markers:
+            if scope == "history" and marker in _HISTORY_WEAK and not allow_weak:
+                continue
+            i = form.find(marker)
+            while i >= 0:
+                if not _scope_negated(form, i, marker):
+                    hits.setdefault(scope, set()).add(marker)
+                i = form.find(marker, i + 1)
+    return next(iter(hits)) if len(hits) == 1 else ""
+
+
+def _scope_older_than(effective_time: str, today: str, days: int) -> bool:
+    if not effective_time or not days or int(days) <= 0:
+        return False
+    try:
+        a = datetime.date.fromisoformat(str(effective_time)[:10])
+    except ValueError:
+        return False
+    try:
+        b = datetime.date.fromisoformat(str(today)[:10])
+    except ValueError:
+        b = datetime.datetime.now(datetime.timezone.utc).date()
+    return (b - a).days > int(days)
+
+
+def _scope_from_text_v2(text: str, variants: list[str], allow_weak: bool,
+                        quote_mode: bool, position: str = "sentence") -> str:
+    """V2 单段文本推断。
+
+    - **引文**（quote_mode=True）：整条引文内找离值最近的合法词；值锚不到时用「单标记兜底」。
+    - **正文**（quote_mode=False）：`position="sentence"` 只认**值所在那一句**且要求范围词在
+      值之前——不再拿整轮里离值最近的词，因为长轮次里「生产一行没动」「要不要进入生产段」
+      这类句子会把范围判反；`position="window"` 退回整轮 ±120 字最近邻（召回高、误判多）。
+    """
+    if quote_mode:
+        for form in _scope_text_forms(text):
+            pos = _scope_anchor(form, variants) if variants else -1
+            if pos >= 0:
+                best = _scope_nearest_v2(form, pos, allow_weak)
+                if best and best[0] <= _SCOPE_NEAR_MAX:
+                    return best[2]
+                continue
+            got = _scope_quote_single(form, allow_weak)
+            if got in SCOPES:
+                return got
+        return ""
+    if position == "window":
+        for form in _scope_text_forms(text):
+            pos = _scope_anchor(form, variants) if variants else -1
+            if pos < 0:
+                continue
+            best = _scope_nearest_v2(form, pos, allow_weak)
+            if best and best[0] <= _SCOPE_NEAR_MAX:
+                return best[2]
+        return ""
+    for sent in _scope_sents(text):
+        for form in _scope_text_forms(sent):
+            pos = _scope_anchor(form, variants) if variants else -1
+            if pos < 0:
+                continue
+            best = _scope_nearest_v2(form, pos, allow_weak, before_only=True)
+            if best and best[0] <= _SCOPE_NEAR_MAX:
+                return best[2]
+            return ""            # 值句里没有合法范围词 → 不往别句找（宁漏勿假）
+    return ""
+
+
+def infer_scope(*texts, value: str = "", default: str = SCOPE_DEFAULT,
+                rules: str | None = None, effective_time: str = "",
+                today: str = "", history_days: int = 30,
+                position: str = "sentence") -> str:
+    """规则推断声明范围（零模型，纯字符串）。
+
+    `rules="v1"`（默认，行为与旧版逐字一致）：`texts` 按优先级排列（evidence_quote →
+    值所在整轮原文），取**值的第一次出现**所在分句/句子里最近的标记，判不出返回 unknown。
+
+    `rules="v2"`（规则升级，用 `--scope-rules v2` / 环境变量打开）：
+      1. **锚点优先**：值写法不同也能定位（已生效↔已经生效、开启↔开着、去 +/空格）；
+      2. **位置约束**：标记必须离值 ≤120 字（不再做 ±240 字全文漂移匹配）；
+      3. **负向/假设守卫**：「不并入生产」「不碰线上」「如果…进生产」不算 prod；
+      4. **引文自足兜底**：值锚不到、但引文只出现一个范围词 → 用它（引文就是证据句）；
+      5. **时间线索**：引文/值句出现「当时/上次/上一轮…」且声明距今 > history_days 天 → history；
+         （弱回顾词必须叠加时间条件，避免「原来 1207」这种旧值描述被误判）
+      6. 仍判不出 → unknown（不猜）。
+
+    取值：prod（生产/线上/正式）| test（测试端/测试环境/测试版/影子）
+          | lab（实验台/试验台/lab）| history（那天/回顾/历史）| unknown。
+    """
+    rule = _scope_rule(rules)
+    val = _ground_value(value)
+    if rule == "v1":
+        for text in texts:
+            got = _scope_from_text(str(text or ""), val)
+            if got in SCOPES:
+                return got
+        return default if default in SCOPES else SCOPE_DEFAULT
+
+    variants = _scope_value_variants(val)
+    allow_weak = _scope_older_than(effective_time, today, history_days)
+    for idx, text in enumerate(texts):
+        got = _scope_from_text_v2(str(text or ""), variants, allow_weak,
+                                  quote_mode=(idx == 0), position=position)
         if got in SCOPES:
             return got
+    # 时间线索兜底（值锚不到时的退路）：引文/值句有弱回顾词 + 声明距今 > N 天
+    if allow_weak:
+        for idx, text in enumerate(texts):
+            if idx > 0:
+                continue                     # 只认引文，不拿整轮正文的「上一轮」当上下文
+            for form in _scope_text_forms(str(text or "")):
+                for marker in _HISTORY_WEAK:
+                    i = form.find(marker)
+                    while i >= 0:
+                        if not _scope_negated(form, i, marker):
+                            return "history"
+                        i = form.find(marker, i + 1)
     return default if default in SCOPES else SCOPE_DEFAULT
+
+
+def demote_older_prod(decls: list[dict], require_newer_value: bool = True) -> dict:
+    """规则 4（可选，默认不调用）：同对象同属性已有更晚 prod 声明 → 更早的 prod 降 history。
+
+    只在「值确实不同」时降（改写过才叫旧值）；返回审计（改了哪几条、为什么），
+    供调用方落库前替换 decls。**默认关**——它会减少 prod 数量，属于精度工具不是覆盖工具。
+    """
+    def _t(d):
+        return str(d.get("effective_time") or "")
+
+    groups = {}
+    for d in decls:
+        if str(d.get("scope") or "") == "prod":
+            obj = str(d.get("object_key") or d.get("object") or "")
+            attr = normalize_attr(str(d.get("object") or ""), str(d.get("attribute") or ""))
+            groups.setdefault((obj, attr), []).append(d)
+    demoted = []
+    for key, items in groups.items():
+        if len(items) < 2:
+            continue
+        items = sorted(items, key=_t)
+        newest = items[-1]
+        for old in items[:-1]:
+            if require_newer_value and str(old.get("value")) == str(newest.get("value")):
+                continue
+            old["scope"] = "history"
+            old["scope_basis"] = ("同对象同属性存在更晚的 prod 声明（%s @ %s），旧值降 history"
+                                  % (newest.get("value"), _t(newest)))
+            demoted.append({"object": key[0], "attribute": key[1],
+                            "value": old.get("value"), "effective_time": _t(old),
+                            "newer_value": newest.get("value")})
+    return {"demoted": len(demoted), "rows": demoted}
 
 
 def _value_variants(val: str) -> list[tuple[str, bool]]:

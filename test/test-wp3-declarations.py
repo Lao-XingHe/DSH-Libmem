@@ -318,6 +318,57 @@ def main() -> int:
     check(P.resolve(test_only, probe, scope_allow=P.PROBE_SCOPES)["current"] is None,
           "探针：只有测试端声明 → 无生产声明（P04 不再把测试端值当现行）")
 
+    # 6f) scope 规则升级 V2（2026-12-06，默认关；rules="v2" / LIBMEM_SCOPE_RULES=v2 才生效）
+    check(D._scope_rule() == "v1", "V2：默认规则集是 v1（行为默认关）")
+    check(D.infer_scope("生产默认仍是 summary", value="summary") == "prod",
+          "V2：默认口径仍是 v1（不加参数不加环境变量不改行为）")
+    env_old = os.environ.pop("LIBMEM_SCOPE_RULES", None)
+    os.environ["LIBMEM_SCOPE_RULES"] = "v2"
+    check(D._scope_rule() == "v2" and D.infer_scope(
+        "T7 修复线上已经生效了", value="已生效") == "prod",
+        "V2：环境变量 LIBMEM_SCOPE_RULES=v2 生效（值变体「已生效/已经生效」可锚定）")
+    os.environ.pop("LIBMEM_SCOPE_RULES", None)
+    if env_old is not None:
+        os.environ["LIBMEM_SCOPE_RULES"] = env_old
+    check(D.infer_scope("T7 修复线上已经生效了", value="已生效", rules="v1") == "unknown",
+          "V2：同一句 v1 判不出（值写法变体 → 锚不到 → unknown）")
+    check(D.infer_scope("已经上线做小范围灰度观察", value="灰度观察中", rules="v2") == "prod",
+          "V2：引文单标记兜底（值锚不到但引文只有一个「已经上线」）")
+    check(D.infer_scope("分支线上写着 v1.4", value="v1.4", rules="v2") == "unknown",
+          "V2：复合词守卫（「分支线上」不是线上环境）")
+    check(D.infer_scope("1.3.2-preview 不发，闸门 v3 不并入生产", value="1.3.2-preview",
+                        rules="v2") == "unknown",
+          "V2：负向守卫（「不并入生产」不算 prod）")
+    check(D.infer_scope("", "实验版已更新，生产一行没动。\n这次改成默认全查", value="默认全查",
+                        rules="v2") == "unknown",
+          "V2：正文只认值所在句（另一句的「生产一行没动」不算）")
+    check(D.infer_scope("", "实验版已更新，生产一行没动。\n这次改成默认全查", value="默认全查",
+                        rules="v2", position="window") == "prod",
+          "V2：window 口径（整轮 ±120 字最近邻）会把上面这条误判成 prod——两种口径可对比")
+    check(D.infer_scope("上次定的是 v1.4", value="v1.4", rules="v2",
+                        effective_time="2026-10-01T10:00:00", today="2026-12-06") == "history",
+          "V2：时间线索（「上次」+ 距今 >30 天 → history）")
+    check(D.infer_scope("上次定的是 v1.4", value="v1.4", rules="v2",
+                        effective_time="2026-12-05T10:00:00", today="2026-12-06") == "unknown",
+          "V2：时间线索（距今 ≤30 天不判 history，不硬猜）")
+    check(D.infer_scope("那天版本是 v1.4", value="v1.4", rules="v2") == "history",
+          "V2：强回顾词（那天）不依赖时间距离")
+    dm = D.demote_older_prod([
+        {"object": OBJ, "attribute": "版本", "value": "v1.3", "scope": "prod",
+         "effective_time": "2026-12-01T10:00:00"},
+        {"object": OBJ, "attribute": "版本", "value": "v1.5", "scope": "unknown",
+         "effective_time": "2026-12-03T10:00:00"},
+    ])
+    check(dm["demoted"] == 0, "V2：旧 prod 降级——没有「更晚 prod」时不降（unknown 不算）")
+    dm2 = D.demote_older_prod([
+        {"object": OBJ, "attribute": "版本", "value": "v1.3", "scope": "prod",
+         "effective_time": "2026-12-01T10:00:00"},
+        {"object": OBJ, "attribute": "版本", "value": "v1.4", "scope": "prod",
+         "effective_time": "2026-12-02T10:00:00"},
+    ])
+    check(dm2["demoted"] == 1 and dm2["rows"][0]["value"] == "v1.3",
+          "V2：旧 prod 降级——更晚 prod 存在时旧值降 history（可回退：默认不调用）")
+
     conn.close(); conn2.close(); conn3.close(); conn4.close()
     conn_s.close(); conn_g.close(); conn_u.close(); conn_u2.close()
 
