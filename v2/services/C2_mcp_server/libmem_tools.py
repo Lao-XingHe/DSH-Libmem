@@ -273,14 +273,14 @@ def memory_search(query: str, top_k: int = 20, depth: str = "L1",
     # ⑤ ★ 2026-11-06：**交付带原文片段** —— 让"说没有记录"变成"能答"。
     #   依据（B 组四臂实测，18 道「答案只在原文」的题）：只给摘要 0/18（全答"没有记录"）；
     #   摘要 + 600 字片段 **18/18**；摘要 + 全文 18/18 但贵 5.9 倍、零增益。
-    #   `snippet_items`：给前几条附片段。-1 = 读环境变量 `LIBMEM_SNIPPET_ITEMS`（默认 1）；
+    #   `snippet_items`：给前几条附片段。-1 = 读环境变量 `LIBMEM_SNIPPET_ITEMS`（默认 5）；
     #   0 = 关闭（评测负对照用）。长度由 `LIBMEM_SNIPPET_CHARS` 控制（默认 600）。
     #   实测成本：每段平均 532 字符 → 这是现在交付成本的主要部分，`tokens_used` 不包含它。
     try:
         import os as _os
         _n = int(snippet_items)
         if _n < 0:
-            _n = int(_os.environ.get("LIBMEM_SNIPPET_ITEMS", "3"))
+            _n = int(_os.environ.get("LIBMEM_SNIPPET_ITEMS", "5"))
         _chars = int(snippet_chars)
         if _chars < 0:
             # ★ 2026-11-06：默认 600。用户 2026-05-14 的原始决定是「命中条目给原文，
