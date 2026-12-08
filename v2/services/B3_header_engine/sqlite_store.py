@@ -226,8 +226,8 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
          (memory_id, layer, content_path, summary, task_type, session_id,
           time_bucket, core_entities, emotional_tone, source_weight,
           token_peaks, heat, count, confidence, created_at, updated_at, data_sovereignty,
-          relations, source_date, has_l3)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          relations, source_date, has_l3, facts, raw_excerpt)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(memory_id) DO UPDATE SET
              content_path   = excluded.content_path,
              summary        = excluded.summary,
@@ -242,7 +242,9 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
              created_at     = excluded.created_at,
              relations      = excluded.relations,
              source_date    = excluded.source_date,
-             has_l3         = excluded.has_l3
+             has_l3         = excluded.has_l3,
+             facts          = excluded.facts,
+             raw_excerpt    = excluded.raw_excerpt
          -- 刻意**不**更新的列：heat / count / updated_at（B4·B5 运行时状态，
          -- 且 updated_at 是衰减基准时间）、layer（B5 派生）、data_sovereignty（数据主权）
          """
@@ -264,8 +266,8 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
 #
 # 开关：`features.empty_guard`（默认开）。关掉 → 逐字回到 v1.4.3 的 UPSERT。
 _TEXT_GUARDED = ("summary", "content_path", "task_type", "time_bucket",
-                 "emotional_tone", "created_at", "source_date")
-_JSON_GUARDED = ("core_entities", "relations")
+                 "emotional_tone", "created_at", "source_date", "raw_excerpt")
+_JSON_GUARDED = ("core_entities", "relations", "facts")
 _NUM_GUARDED = ("source_weight", "confidence")
 
 _UPSERT_SQL_CACHE: dict = {}
@@ -354,6 +356,10 @@ def rows_from_memories(memories: list[dict]) -> list[tuple]:
             json.dumps(m.get("relations") or [], ensure_ascii=False),
             m.get("source_date", ""),
             1 if (m.get("content_path") and os.path.exists(m.get("content_path", ""))) else 0,
+            # ★ 2026-12-08（features.warm_facts）：开关关时温层不带这两个键 →
+            #   写入 '[]' / ''（空值保护会保留库里旧值），FTS 也不读它们。
+            json.dumps(m.get("facts") or [], ensure_ascii=False),
+            m.get("raw_excerpt") or "",
         ))
     return rows
 
@@ -390,6 +396,7 @@ def insert_memory(
         emotional_tone, source_weight, 0, 0.0, 0, confidence,
         now, now, "app",
         "[]", "", 0,  # relations, source_date, has_l3 —— 内容字段，后续可 UPSERT 更新
+        "[]", "",  # facts, raw_excerpt —— features.warm_facts；默认关时恒为空
     )
     conn = get_conn()
     try:
@@ -706,6 +713,10 @@ _FTS_TABLE = "memories_fts"
 # 按**词**建索引；查询侧同样切词。这样 2 字中文词和英文单词都是正常 token。
 _FTS_TOKENIZER = "unicode61"
 _FTS_MAX_TOKENS = 24            # 一次 MATCH 里最多放几个 token（约束查询代价）
+# ★ 2026-12-08（features.warm_facts）：索引侧上限。原 24 个 token 在 120 字摘要上
+#   就已经截断，facts 拼在后面会被整段切掉（实测 8080 这类尾部落不进 FTS）。
+#   开 facts 时索引侧放宽到 160；**查询侧仍是 24**，两边分词方式不变、只差长度上限。
+_FTS_INDEX_MAX_TOKENS = 160
 
 # 停用词：这些词在几乎所有记忆里都出现，放进 OR 只会把 BM25 拉平、白烧时间。
 # 中英各取最小必要集合 —— 目标是"别让疑问词主导匹配"，不是做完整 NLP。
@@ -721,16 +732,20 @@ _FTS_STOPWORDS = {
 }
 
 
-def _fts_tokens(text: str) -> list[str]:
+def _fts_tokens(text: str, max_tokens: int | None = None) -> list[str]:
     """把 query 切成 token（索引侧用同一个切法，两边必须一致）。
 
     优先 jieba；不在就退化成"按非字母数字切"。
     ⚠️ **不要**加 `len(w) < 3` 这类过滤：中文实词大多 2 字，
     过滤掉就等于把中文查询全废掉（这正是从 trigram 换过来的原因）。
+
+    `max_tokens` 只放宽**索引侧**上限（facts 拼在摘要后面，24 个 token 装不下）；
+    查询侧不传，沿用 `_FTS_MAX_TOKENS`。
     """
     raw = (text or "").strip()
     if not raw:
         return []
+    limit = int(max_tokens or _FTS_MAX_TOKENS)
     words: list[str] = []
     try:
         import jieba
@@ -747,18 +762,39 @@ def _fts_tokens(text: str) -> list[str]:
             continue
         if w not in out:
             out.append(w)
-        if len(out) >= _FTS_MAX_TOKENS:
+        if len(out) >= limit:
             break
     return out
 
 
-def _fts_seg(text: str) -> str:
+def _fts_seg(text: str, max_tokens: int | None = None) -> str:
     """索引侧的分词结果：`" ".join(_fts_tokens(...))`。
 
     索引与查询必须用**同一个**切词函数，否则 token 对不上、
     表现为"明明有这条记忆却搜不到"，而且不报错。
     """
-    return " ".join(_fts_tokens(text))
+    return " ".join(_fts_tokens(text, max_tokens))
+
+
+def _facts_index_text(facts_raw) -> str:
+    """把 facts 渲染成**索引文本**（`subject attribute value`）。
+
+    ★ 2026-12-08（`features.warm_facts`，默认关）：
+      开关关时恒返回 "" → `_fts_seg(summary + entities)` 与接入前**逐字一致**；
+      开关开且 facts 非空时才追加（`raw_excerpt` 永远不进来）。
+    """
+    try:
+        from services.B2_warm_extract import facts as _facts
+        if not _facts.enabled():
+            return ""
+        items = facts_raw
+        if isinstance(items, str):
+            items = json.loads(items or "[]")
+        if not isinstance(items, list):
+            return ""
+        return _facts.render_index_text(items)
+    except Exception:                # noqa: BLE001 - 索引增强绝不拖垮写入
+        return ""
 
 
 def _ensure_fts_table() -> bool:
@@ -825,7 +861,7 @@ def fts_rebuild() -> int:
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT rowid, summary, core_entities FROM memories").fetchall()
+            "SELECT rowid, summary, core_entities, facts FROM memories").fetchall()
         batch = []
         for r in rows:
             try:
@@ -834,8 +870,12 @@ def fts_rebuild() -> int:
                 ents = []
             if not isinstance(ents, list):
                 ents = []
-            seg = _fts_seg((r["summary"] or "") + " " + " ".join(
-                e for e in ents if isinstance(e, str)))
+            text = (r["summary"] or "") + " " + " ".join(
+                e for e in ents if isinstance(e, str))
+            facts_text = _facts_index_text(r["facts"])
+            if facts_text:
+                text += " " + facts_text
+            seg = _fts_seg(text, _FTS_INDEX_MAX_TOKENS if facts_text else None)
             if seg:
                 batch.append((r["rowid"], seg))
         conn.execute(f"DELETE FROM {_FTS_TABLE}")
@@ -864,7 +904,7 @@ def fts_upsert_ids(memory_ids: list) -> int:
             chunk = ids[i:i + 400]
             ph = ",".join("?" * len(chunk))
             for r in conn.execute(
-                    f"SELECT rowid, summary, core_entities FROM memories "
+                    f"SELECT rowid, summary, core_entities, facts FROM memories "
                     f"WHERE memory_id IN ({ph})", chunk):
                 try:
                     ents = json.loads(r["core_entities"] or "[]")
@@ -872,8 +912,12 @@ def fts_upsert_ids(memory_ids: list) -> int:
                     ents = []
                 if not isinstance(ents, list):
                     ents = []
-                seg = _fts_seg((r["summary"] or "") + " " + " ".join(
-                    e for e in ents if isinstance(e, str)))
+                text = (r["summary"] or "") + " " + " ".join(
+                    e for e in ents if isinstance(e, str))
+                facts_text = _facts_index_text(r["facts"])
+                if facts_text:
+                    text += " " + facts_text
+                seg = _fts_seg(text, _FTS_INDEX_MAX_TOKENS if facts_text else None)
                 conn.execute(f"DELETE FROM {_FTS_TABLE} WHERE rowid=?", (r["rowid"],))
                 if seg:
                     conn.execute(

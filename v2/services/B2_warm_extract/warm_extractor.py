@@ -94,27 +94,51 @@ def _skip_reason(user: str, assistant: str) -> str:
     return ""
 
 def _protocol_prompt(user: str, assistant: str) -> str:
-    """按「模型协议」表生成 prompt；协议不可用时回退旧 prompt（绝不中断提炼）。"""
+    """按「模型协议」表生成 prompt；协议不可用时回退旧 prompt（绝不中断提炼）。
+
+    ★ 2026-12-08（facts 接入，`features.warm_facts` 默认关）：
+      开关关时 `facts_vocab=None` → `build_prompt` 输出与接入前**逐字一致**；
+      开关开时才追加 facts 段与受控属性词表。
+    """
     try:
         from .protocol import build_prompt
         slots = _task_type_slots()
+        vocab = None
+        try:
+            from . import facts as _facts
+            if _facts.enabled():
+                vocab = _facts.PROMPT_VOCAB
+        except Exception:                                    # noqa: BLE001
+            vocab = None
         return build_prompt(user, assistant,
                             task_values=slots.get("task_values", "").replace(" ", "").split("/"),
-                            task_judges=slots.get("task_judges", ""))
+                            task_judges=slots.get("task_judges", ""),
+                            facts_vocab=vocab)
     except Exception:                                            # noqa: BLE001
         return EXTRACT_PROMPT.format(user=user, assistant=assistant, **_task_type_slots())
 
 
-def _protocol_validate(result) -> dict:
-    """按协议表校验输出；失败不丢整条，只记日志（能救的字段留下）。"""
+def _protocol_validate(result, keep_facts: bool = False) -> dict:
+    """按协议表校验输出；失败不丢整条，只记日志（能救的字段留下）。
+
+    `keep_facts=True`（仅 `features.warm_facts` 开）时先把 `facts` 摘出来，
+    避免被协议表当成"未知字段"丢弃；facts 的校验在 `_payload_from_result` 里做。
+    """
+    raw_facts = None
+    if keep_facts and isinstance(result, dict) and "facts" in result:
+        raw_facts = result.get("facts")
+        result = {k: v for k, v in result.items() if k != "facts"}
     try:
         from .protocol import validate
         cleaned, errors = validate(result)
         if errors:
             _eprint(f"  [协议] {len(errors)} 处不合规：" + "；".join(errors[:4]))
-        return cleaned if cleaned else (result or {})
+        out = cleaned if cleaned else (result or {})
     except Exception:                                            # noqa: BLE001
-        return result or {}
+        out = result or {}
+    if keep_facts and raw_facts is not None:
+        out["facts"] = raw_facts
+    return out
 
 
 def _get_warm_dir() -> str:
@@ -221,6 +245,55 @@ def _append_warm_entry(filepath: str, payload: dict, date_str: str,
     return "ok"
 
 
+def _facts_enabled() -> bool:
+    """facts 层是否开（默认关；开关见 `services/shared/features.py`）。"""
+    try:
+        from . import facts as _facts
+        return bool(_facts.enabled())
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def _payload_from_result(result: dict, entry: dict, date_str: str, uid: str) -> tuple[dict, dict | None]:
+    """把模型输出拼成落盘 payload。
+
+    ★ 2026-12-08：`features.warm_facts` 关时返回的字典**与接入前逐字相同**
+      （没有 facts / raw_excerpt / status 三个键）；
+      开时才追加 facts（已逐字校验）、raw_excerpt（≤300 字原文）、status=unknown。
+    """
+    payload = dict(result)
+    payload["id"] = uid
+    payload["ref"] = f"{date_str}#{entry.get('id','')}"
+    payload["callCount"] = 0
+    payload["createdAt"] = datetime.now().isoformat()
+    payload["source_date"] = date_str
+    # ★ 2026-12-02（v1.4.3）：冷库行的 `session_id` 透传进温层。
+    #   为什么必须做：温层是 B3 的**唯一原料**，B3 用 `bulk_insert()` 重写整批
+    #   记忆。温层不带这一列，重提炼就等于拿空值去覆盖库里已经回填好的值
+    #   （实测会把 571 条 session_id 全冲掉，见 sqlite_store 的 UPSERT 注释）。
+    #   取不到时写 `None`（JSON null），**不编造** —— B3 侧的 COALESCE 会保留旧值。
+    payload["session_id"] = entry.get("session_id") or None
+
+    fstats = None
+    if _facts_enabled():
+        try:
+            from . import facts as _facts
+            original = f"{entry.get('user', '')}\n{entry.get('assistant', '')}"
+            facts, fstats = _facts.validate_facts(
+                result.get("facts"), original, date_str)
+            payload["facts"] = facts
+            payload["raw_excerpt"] = _facts.build_raw_excerpt(original, facts)
+            # 逐条猜 status 实测只有 82%/69% 准确率（审计报告 §3.4），一律 unknown；
+            # 真正的现行/作废由已有冲突边（features.state_header）在归并层填。
+            payload["status"] = "unknown"
+        except Exception as error:                               # noqa: BLE001
+            _eprint(f"  [facts] 校验失败（保留空 facts，不影响摘要）：{error}")
+            payload.setdefault("facts", [])
+            payload.setdefault("raw_excerpt", "")
+            payload.setdefault("status", "unknown")
+    return payload, fstats
+
+
 def extract_warm_from_date(date_str: str, llm) -> int:
     from services.B1_cold_memory.cold_watcher import read_cold_memory
     entries = read_cold_memory(date_str, max_entries=99999)
@@ -274,21 +347,11 @@ def extract_warm_from_date(date_str: str, llm) -> int:
         prompt = _protocol_prompt(user[:500], assistant[:500])
         _eprint(f"  [{i+1}/{total}] 调用小模型 ({llm.small.name})...", end=" ", flush=True)
         result = llm.infer_small_json(prompt, task_type="warm_extract") if llm else {}
+        facts_on = _facts_enabled()
         if result:
-            result = _protocol_validate(result)
+            result = _protocol_validate(result, keep_facts=facts_on)
         if result and isinstance(result, dict) and "summary" in result:
-            payload = dict(result)
-            payload["id"] = uid
-            payload["ref"] = f"{date_str}#{entry.get('id','')}"
-            payload["callCount"] = 0
-            payload["createdAt"] = datetime.now().isoformat()
-            payload["source_date"] = date_str
-            # ★ 2026-12-02（v1.4.3）：冷库行的 `session_id` 透传进温层。
-            #   为什么必须做：温层是 B3 的**唯一原料**，B3 用 `bulk_insert()` 重写整批
-            #   记忆。温层不带这一列，重提炼就等于拿空值去覆盖库里已经回填好的值
-            #   （实测会把 571 条 session_id 全冲掉，见 sqlite_store 的 UPSERT 注释）。
-            #   取不到时写 `None`（JSON null），**不编造** —— B3 侧的 COALESCE 会保留旧值。
-            payload["session_id"] = entry.get("session_id") or None
+            payload, fstats = _payload_from_result(result, entry, date_str, uid)
             if _append_warm_entry(filepath, payload, date_str, uid, existing_ids) == "dup":
                 dup_inflight += 1
                 _eprint(f"重复（另一进程/线程已写入同一条 {uid}），丢弃")
@@ -296,6 +359,10 @@ def extract_warm_from_date(date_str: str, llm) -> int:
             new_count += 1
             entities = payload.get('entities', [])
             _eprint(f"OK {payload.get('task_type') or payload.get('type','?')} | {payload.get('summary','')[:40]}" + (f" | entities={entities}" if entities else ""))
+            if fstats is not None:
+                _eprint(f"     facts {fstats['kept']}/{fstats['input']} 条"
+                        f"（quote 通过 {fstats['quote_pass']}/{fstats['quote_checked']}，"
+                        f"属性越界丢弃 {fstats['dropped_attribute']}）")
         else:
             _eprint(f"WARN 未提取到有效摘要")
     if dup_inflight:

@@ -37,7 +37,14 @@ CREATE TABLE IF NOT EXISTS memories (
     --   为什么不复用 updated_at：衰减任务会按设计把**全库** updated_at 刷成当下
     --   （它是「热度基准时刻」，不是「最近使用时刻」），所以后者不能当近期信号用。
     --   纯增量列，存量库由 `ensure_schema()` 自动 ALTER 补上。
-    last_hit_epoch  REAL NOT NULL DEFAULT 0
+    last_hit_epoch  REAL NOT NULL DEFAULT 0,
+    -- ★ 2026-12-08（温记忆 facts 接入，`features.warm_facts`，**默认关**）：
+    --   两列都**可空**，存量行不迁移；开关关时写入 NULL/''，FTS 也不读它们 ——
+    --   旧行为逐字一致。打开后：
+    --     facts      = JSON 数组 [{subject,attribute,value,date,source_quote}]，最多 5 条
+    --     raw_excerpt= 原文关键句（≤300 字，逐字），**只落库给重排读，不进 FTS**
+    facts           TEXT,                            -- JSON 数组；NULL = 没抽/开关关
+    raw_excerpt     TEXT                             -- 原文摘录（逐字，≤300 字），不进索引
 );
 
 -- Phase1 过滤核心索引（WHERE 组合条件）

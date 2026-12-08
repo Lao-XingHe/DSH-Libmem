@@ -240,7 +240,7 @@ def warm_to_memory(entry: dict) -> dict | None:
     except Exception:
         content_path = ""
 
-    return {
+    memory = {
         "memory_id": memory_id_for(date_str, cold_entry_id),
         "layer": layer_for(float(heat)),
         "content_path": content_path,
@@ -266,6 +266,19 @@ def warm_to_memory(entry: dict) -> dict | None:
         "source_date": date_str,
         "has_l3": 1 if (content_path and os.path.exists(content_path)) else 0,
     }
+
+    # ★ 2026-12-08（`features.warm_facts`，默认关）：
+    #   开关关时**不加这两个键** → 返回的字典与接入前逐字一致（旧行为 0 差异）；
+    #   开时只做映射，校验已在 B2 做完（不通过 quote 的 fact 根本不会落温层）。
+    try:
+        from services.B2_warm_extract import facts as _facts
+        if _facts.enabled():
+            memory["facts"] = entry.get("facts") if isinstance(entry.get("facts"), list) else []
+            memory["raw_excerpt"] = str(entry.get("raw_excerpt") or "")
+    except Exception:                # noqa: BLE001 - 开关读不到按关处理（绝不误开）
+        pass
+
+    return memory
 
 
 def collect_memories() -> tuple[list[dict], dict]:

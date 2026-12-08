@@ -77,8 +77,12 @@ def _type_hint(name: str, spec: dict, allowed_values: list[str]) -> str:
 
 
 def build_prompt(user: str, assistant: str, task_values: list[str] | None = None,
-                 task_judges: str = "") -> str:
-    """按协议表生成提炼 prompt。"""
+                 task_judges: str = "", facts_vocab: str | None = None) -> str:
+    """按协议表生成提炼 prompt。
+
+    `facts_vocab` 为 None 时**一个字节都不变**（`features.warm_facts` 默认关，
+    关掉必须逐字回到旧 prompt）；非 None 时追加 `facts[]` 段与受控属性词表。
+    """
     proto = load_protocol()
     allowed = list(task_values or [])
     lines = ["从以下对话记录中提取关键信息，按下面的表逐项填写，生成一条 JSON。", "",
@@ -88,11 +92,27 @@ def build_prompt(user: str, assistant: str, task_values: list[str] | None = None
         lines.append(f"- {name}{req}：{_type_hint(name, spec, allowed)}")
         if spec.get("description"):
             lines.append(f"    {spec['description']}")
+    if facts_vocab:
+        lines += [
+            "- facts（必填；原文确实没有具体值时才填空数组 []）：数组，1~5 条；每条一个"
+            "对象，字段固定为 subject / attribute / value / date / source_quote",
+            "    只要原文出现了具体值（地点/数量/型号/方案/习惯/名称/时间），就必须抽成"
+            " fact；一条 fact 只回答一个「什么/多少/哪里/哪个」",
+            f"    attribute 只能从受控词表里选一个（不许自造）：{facts_vocab}",
+            "    value 写具体的值，不写「变化」「调整」「相关内容」这种空话",
+            "    source_quote 必须逐字抄自下面的对话原文（一字不改；空格/换行差异可以）；"
+            "找不到原句就不要这条",
+            "    facts 是本次提炼的重点，不要因为摘要已经写了就省略",
+        ]
     if task_judges:
         lines += ["", "task_type 判据：", task_judges]
     lines += ["", "对话记录：", f"用户：{user}", f"助手：{assistant}", "",
-              "规则：不确定的字段留空数组或省略；不要编造对话里没有的信息。",
-              "只输出 JSON，不要解释、不要代码块标记。"]
+              "规则：不确定的字段留空数组或省略；不要编造对话里没有的信息。"]
+    if facts_vocab:
+        lines.append(
+            "facts 规则：attribute 不在受控词表里的条会被丢弃；source_quote 不是原文"
+            "逐字子串的条会被丢弃；facts 可以为空数组。")
+    lines.append("只输出 JSON，不要解释、不要代码块标记。")
     return "\n".join(lines)
 
 

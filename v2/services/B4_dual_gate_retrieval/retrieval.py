@@ -233,6 +233,35 @@ _MIN_SIM_THRESHOLD = 0.15   # 低于此值视为"无有效匹配"，不进入 Fi
 _B2_ROUTE_QUOTA = 100
 _B2_FUSE_WEIGHT = 0.10
 
+# ---------- ★ 2026-12-08：词法并集候选池（开关 `features.lexical_union` / env `LIBMEM_LEX_UNION`，**默认关**）----------
+#
+# 依据 `docs/reports/原文索引全量实验-20261208.md`（44 题留出集 · 只读沙箱快照）：
+#   · 词法单路口径下，摘要路 S 的 R@10 = 65.9%，原文路 R 单独只有 54.5%（现状索引）~61.4%（全量索引）；
+#   · 但「S ∪ R 的**集合池**」覆盖 72.7%（现状索引）/75.0%（全量索引）；
+#   · 把并集当**候选池**交给一次 cross-encoder 重排：S50 → 72.7%、U70 → 79.5%（现状索引）/
+#     81.8%（全量索引）、U100 → 81.8%（现状索引）/84.1%（全量索引，+11.4 点，5 涨 0 跌）。
+#   · 串接名次（S 在前、R 独有在后）**不重排**时与 S 逐位相同（"只加在表尾 = 没加"），
+#     所以本开关的收益必须靠下游重排兑现，不能当成"名次表一变就涨"。
+#
+# 原文路单独当交付路不行（45.5/54.5，低于 S 的 61.4/65.9）—— 它的合理角色是**补候选**，
+# 这就是本开关唯一做的事：词法路名次表从「一张表」变成「两张表的串接」
+#     union = S（`fts_search`，摘要，原名次）++ R（`raw_search`，原文，**独有**的按原序）
+# 去重后作为词法路名次表，原样进 RRF / Phase2 / 重排。**不做第五路投票**（第五路会稀释
+# 四路，见查询级路由里 `catalog_search` 的注释），也不改任何融合公式。
+#
+# ⚠️ 默认关：关掉 = 逐字回到 2026-12-08 的行为（只按查询语言选一张表，见 `pick_lexical`）。
+#   打开：config.yaml `features: lexical_union: true`（5 秒缓存，不用重启）；
+#        或环境变量 `LIBMEM_LEX_UNION=1`（进程级，最高优先；`=0` 强制关）；
+#        或单次调用 `retrieve(q, lexical_union=True)`（仅供 A/B 与测试）。
+#   回退：改回 false / 删掉该键 / `LIBMEM_LEX_UNION=0` / `LIBMEM_DISABLE=lexical_union`。
+#
+# ⚠️ 与 B2 叠加（实测见报告）：B2-1 在融合前把**每路**名次表截到 `_B2_ROUTE_QUOTA`=100 条；
+#   本并集是"S 全部命中在前、R 独有追加在后"，S 命中数 ≥100 时 R 独有段会被**整段截掉**，
+#   并集退化成 S（收益归零）。两者要同时用，须先调大配额或改并集结构。
+# ⚠️ 已知代价：并集最多 2k 条（每路 k=200）→ 词法路候选约 +99%，候选池/Phase2 成本随之上升；
+#   另有一次额外的原文 FTS 查询（单查询 +1.6~4ms 量级）。下游 `cand_pool_max` 安全阀兜底。
+_LEX_UNION_ENV = "LIBMEM_LEX_UNION"
+
 # ---------- 进程内候选向量缓存 LRU 上限 ----------
 # 2026-09-24 加：A4 修复时顺带加 LRU。10 万行常驻 1024 维向量 ≈ 400MB，
 # 5000 是 5 倍于 Phase1 上限（1000）的余量，正常不会触发淘汰。
@@ -373,6 +402,35 @@ def b2_enabled(explicit: Optional[bool] = None) -> bool:
         return False
 
 
+def lex_union_enabled(explicit: Optional[bool] = None) -> bool:
+    """词法并集开关的最终状态：显式参数 > `LIBMEM_LEX_UNION` > `features.lexical_union` > 默认关。
+
+    三层优先级，理由各不相同：
+      1. `explicit`（True/False）—— **单次调用强制**，供同运行内 A/B 与测试；
+         不读环境、不读配置，两组可以贴着跑，不受 5 秒配置缓存影响。
+      2. 环境变量 `LIBMEM_LEX_UNION`（`1/true/yes/on` 开，`0/false/no/off` 关）——
+         进程级"不碰配置试一下"，也方便沙箱/CI 起一个打开实例；
+         除这两个集合外的值**不认**（静默落到下一层），免得一个笔误把开关打开。
+      3. `features.lexical_union`（config.yaml，5 秒缓存）—— 持久选择，默认 False。
+         读不到 features 模块（或它自己抛错）时**按关处理** —— 宁可不生效，也别误开。
+
+    Args:
+        explicit: `None` = 听环境/配置；`True/False` = 本次调用强制。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    raw = (os.environ.get(_LEX_UNION_ENV) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    try:
+        from services.shared import features
+        return bool(features.enabled("lexical_union"))
+    except Exception:                          # noqa: BLE001 - 开关坏了不许拖垮检索
+        return False
+
+
 def _b2_quota_lists(ranked_lists: list, quota: int = _B2_ROUTE_QUOTA) -> list:
     """B2-1：每路名次表截到 `quota` 条，空表丢弃（顺序不变）。
 
@@ -428,9 +486,44 @@ def _min_sim_threshold() -> float:
         return _MIN_SIM_THRESHOLD
 
 
+def _facts_text(r: dict) -> str:
+    """把 facts[] 压成一段可检索文本；空/坏数据返回 ""（绝不因 facts 拖垮检索）。
+
+    facts 可能是 DB 里的 JSON 字符串，也可能是内存里的 list；两种都接。
+    只取 subject/attribute/value —— source_quote 是审计用，进索引会重复原文。
+    """
+    raw = r.get("facts")
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        try:
+            import json as _json
+            raw = _json.loads(raw)
+        except Exception:                          # noqa: BLE001
+            return raw[:300]
+    if not isinstance(raw, (list, tuple)):
+        return ""
+    parts = []
+    for f in raw:
+        if isinstance(f, dict):
+            seg = " ".join(str(f.get(k) or "").strip()
+                           for k in ("subject", "attribute", "value", "date"))
+        else:
+            seg = str(f or "").strip()
+        if seg:
+            parts.append(seg)
+    return " ".join(parts)
+
+
 def _candidate_text(r: dict) -> str:
-    """候选条目用于生成向量的文本（摘要 + 核心实体），全流程唯一入口"""
-    return ((r.get("summary") or "") + " " + " ".join(r.get("core_entities") or [])).strip()
+    """候选条目用于生成向量/重排的文本（摘要 + facts + 核心实体），全流程唯一入口。
+
+    ★ 2026-12-08：加 facts。依据 `docs/reports/90验收-20261208.md`：重排只看
+    `summary+entities` 时冲突 bench 17/21；重排能看到 facts 后 21/21 @10。
+    facts 为空（生产当前全部为空）时与改前逐字一致。
+    """
+    return ((r.get("summary") or "") + " " + _facts_text(r) + " "
+            + " ".join(r.get("core_entities") or [])).strip()
 
 
 # ---------- 交付层近似去重（2026-10-24）----------
@@ -3020,13 +3113,18 @@ def _cjk_ratio(text: str) -> float:
 
 def pick_lexical(query_text: str, legacy: bool = False,
                  table: Optional[str] = None):
-    """选词法索引表，返回 `(搜索函数, 表名标签)`；不可用返回 `(None, 'none')`。
+    """选**一张**词法索引表，返回 `(搜索函数, 表名标签)`；不可用返回 `(None, 'none')`。
 
     `table`：显式指定 `'raw'`（原文表）/ `'summary'`（摘要+实体表）。
         V1.3.4 起**由 `ROUTE_LANG` 决定并传进来** —— 本函数不再自己判语言。
     `legacy=True`：还原 V1.3.3 修复前行为：一律打原文索引（中文查询于是命中 0）。
         与 `routes_legacy` 配套，供"修复前 vs 修复后"的同运行内配对使用。
     `table=None`：向后兼容 —— 按查询语言（= V1.3.3 修复后的行为）。
+
+    ★ 2026-12-08：**词法并集开关打开时不走这里** —— 并集是"两张表都取"，
+    返回单个函数无法表达，改由 `lexical_union_ids()` 提供整张并集名次表
+    （见 `build_candidates_from_routes` 的 `lex_union` 分支）。本函数保持原语义，
+    是为了"关掉 = 逐字旧行为"这条可回退性：关掉时连一次多余调用都没有。
     """
     from services.B3_header_engine import raw_available, raw_search
     want = 'raw' if legacy else (table or ('summary' if _cjk_ratio(query_text) >= LANG_CJK_MIN
@@ -3038,6 +3136,72 @@ def pick_lexical(query_text: str, legacy: bool = False,
         except Exception:                      # noqa: BLE001
             return (None, 'none')
     return (raw_search, 'raw') if raw_available() else (None, 'none')
+
+
+def merge_lexical_union(summary_ids: Optional[list], raw_ids: Optional[list]) -> list:
+    """把摘要名次表与原文名次表并成**一条**词法名次表：S 原名次在前，R 独有按原序追加。
+
+    规则与 `docs/reports/原文索引全量实验-20261208.md` §3.4 的 `U_concat` **逐字同一**：
+    只追加、不重排、不删减；重复 id 保留**先出现的位置**（S 名次优先），所以
+    `merge(S, R)` 的第 i 条要么是 `S[i-1]`（S 够长时），要么是 R 里没被 S 覆盖过的下一条。
+    `None`/空表按空处理；空 id 丢弃（防御：索引异常时可能混进 None）。
+
+    ⚠️ 这条规则的一个直接后果（报告 §3.4）：**只用这名次表、不进重排**时，
+    Recall@5/@10 与 S **逐位相同** —— "只加在表尾 = 没加"。收益必须由下游
+    （候选池 + 重排，或融合公式）兑现；本函数只负责把候选**给出去**。
+    """
+    out: list = []
+    seen: set = set()
+    for ids in (summary_ids or [], raw_ids or []):
+        for mid in ids:
+            if mid and mid not in seen:
+                seen.add(mid)
+                out.append(mid)
+    return out
+
+
+def lexical_union_ids(query_text: str, *, k: int, filters: Optional[dict] = None,
+                      info: Optional[dict] = None) -> list:
+    """**词法并集名次表**：S（摘要 `fts_search`）全部命中在前，R（原文 `raw_search`）独有按原序追加。
+
+    两路各自 fail-open（与原文路既有契约一致）：一路抛错/不可用，就只交另一路；
+    两路都空 → 空表 → 调用方按"词法路跳过"处理（与 `pick_lexical` 返回 None 同义）。
+    **不**在这里做过滤/阈值/重排 —— `filters` 原样传给两张表，过滤契约只有一处实现。
+
+    Args:
+        query_text: 查询原文。
+        k: **每路**取多少条（生产 `retrieval.cand_per_route`，默认 200）→ 并集最多 2k 条。
+        filters: 显式过滤条件（键与 `fts_search`/`raw_search` 同契约），原样传给两路。
+        info: 诊断字典；非 None 时写入 `info['lex_union']`（n_s/n_r/n_merged/n_raw_only，
+            以及出错时的 `errors`）—— 只在开关打开时才会有人传它。
+
+    Returns: 去重保序的 memory_id 列表；空列表 = 两路都没命中。
+    """
+    from services.B3_header_engine import fts_search, raw_available, raw_search
+    k = max(1, int(k))
+    s_ids: list = []
+    r_ids: list = []
+    errors: dict = {}
+    try:
+        s_ids = list(fts_search(query_text, k=k, **(filters or {})) or [])
+    except Exception as error:                 # noqa: BLE001 - 一路坏了不拖垮另一路
+        errors['summary'] = f'{type(error).__name__}: {error}'
+    try:
+        if raw_available():
+            r_ids = list(raw_search(query_text, k=k, **(filters or {})) or [])
+        else:
+            errors['raw'] = 'raw_unavailable'
+    except Exception as error:                 # noqa: BLE001
+        errors['raw'] = f'{type(error).__name__}: {error}'
+    merged = merge_lexical_union(s_ids, r_ids)
+    if info is not None:
+        info['lex_union'] = {
+            'n_s': len(s_ids), 'n_r': len(r_ids), 'n_merged': len(merged),
+            # 「R 独有」= 并集比 S 多出来的部分，也是本开关真正改变候选池的那一块。
+            'n_raw_only': len(merged) - len(s_ids),
+            **({'errors': errors} if errors else {}),
+        }
+    return merged
 
 
 def _route_objects():
@@ -3354,6 +3518,7 @@ def build_candidates_from_routes(
     lang_gate: Optional[bool] = None, time_order: Optional[bool] = None,
     b2: bool = False, qr: bool = False,
     qr_signals: Optional[dict] = None,
+    lex_union: bool = False,
 ) -> tuple[list[dict], dict]:
     """四路各出名次表 → 裁剪到显式过滤 → RRF 融合 → 物化成候选 dict 列表。
 
@@ -3383,6 +3548,11 @@ def build_candidates_from_routes(
             `qr=True` → 本函数自己算一次。由 `retrieve()` 传入的作用是：同一份信号
             在两段融合与 recency 兜底里**共用一份**，避免同一次检索判两次（判两次
             迟早不一致，这是本仓反复踩过的形态）。
+        lex_union: **词法并集候选池**（`features.lexical_union` / `LIBMEM_LEX_UNION`，
+            默认关）。True 时词法路不再走 `pick_lexical` 的单表选择，改由
+            `lexical_union_ids()` 产出「S 摘要名次在前 ++ R 原文独有按原序追加」的
+            **一条**名次表（去重保序）。False（默认）= 旧行为**逐字不变**，
+            `info` 里也不会多 `lex_union` 字段。
 
     Returns: `(candidates, info)`
         candidates: 与 `phase1_filter` 输出**同形**的行 dict（`core_entities` 已解析），
@@ -3392,7 +3562,9 @@ def build_candidates_from_routes(
             `route_skipped`、`fallback`、`ms`（另有 `k/pool_max/route_ms/only/...` 诊断；
             B2 打开时多一个 `b2_quota` 诊断块，关闭时**不增加任何字段**；
             查询级路由打开时多 `route_activation` / `route_unique` / `qr_fallback`
-            三个块，关闭时**同样不增加任何字段**）。
+            三个块，关闭时**同样不增加任何字段**；
+            词法并集打开时 `lex_table` 记为 `'summary+raw'` 并多一个 `lex_union`
+            诊断块，关闭时**同样不增加任何字段**）。
     """
     t0 = time.time()
     k = cand_per_route()
@@ -3501,18 +3673,29 @@ def build_candidates_from_routes(
     # ---- 路3 词法：FTS5 BM25 top-k（按查询语言选表，不可用就整路跳过）----
     if 'lexical' in want:
         t = time.time()
-        lex_fn, lex_tag = pick_lexical(query_text, legacy=legacy, table=lex_table)
-        info['lex_table'] = lex_tag
-        if lex_fn is None:
-            info['route_skipped'].append('lexical')
+        if lex_union:
+            # ★ 2026-12-08：词法并集（默认关）—— S 摘要名次在前、R 原文独有在后，
+            #   合并成**一条**名次表。这里**不**调 `pick_lexical`：并集本身就是
+            #   "两张表都取"，单函数接口表达不了；两路各自 fail-open（见该函数）。
+            #   诊断：`lex_table` 标成 `summary+raw`，`lex_union` 记两路条数与 R 独有数
+            #   （关闭时这两处都不出现，保证 `phase1_routes` 可逐字 diff）。
+            lex_ids = lexical_union_ids(query_text, k=k, filters=filters, info=info)
+            info['lex_table'] = 'summary+raw'
+            if not lex_ids:
+                info['route_skipped'].append('lexical')
         else:
-            try:
-                # ⚠️ 过滤条件**原样传进去**：与 `phase1_filter`/`fts_search` 同一套契约。
-                #    下面还有一道"按允许集裁剪"，两道都留着 —— 第一道省查询，第二道
-                #    才是硬保证（过滤契约只有一处实现，不能指望每路都记得传）。
-                lex_ids = lex_fn(query_text, k=k, **filters)
-            except Exception as error:                 # noqa: BLE001
-                _note_error('lexical', error)
+            lex_fn, lex_tag = pick_lexical(query_text, legacy=legacy, table=lex_table)
+            info['lex_table'] = lex_tag
+            if lex_fn is None:
+                info['route_skipped'].append('lexical')
+            else:
+                try:
+                    # ⚠️ 过滤条件**原样传进去**：与 `phase1_filter`/`fts_search` 同一套契约。
+                    #    下面还有一道"按允许集裁剪"，两道都留着 —— 第一道省查询，第二道
+                    #    才是硬保证（过滤契约只有一处实现，不能指望每路都记得传）。
+                    lex_ids = lex_fn(query_text, k=k, **filters)
+                except Exception as error:             # noqa: BLE001
+                    _note_error('lexical', error)
         info['route_ms']['lex'] = round((time.time() - t) * 1000, 1)
 
     # ★★ 2026-12-08：查询级路由的两处兜底 + 两处**只加不减**的查询扩展（默认关）★★
@@ -3985,6 +4168,12 @@ def retrieve(
     #   编目字段词/子问题分句 → 只加不减的词法扩展。
     #   详见模块内「查询级路由」那一块与 `analyze_query_signals()`。
     query_routing: Optional[bool] = None,
+    # ★ 2026-12-08：词法并集候选池（`features.lexical_union` / env `LIBMEM_LEX_UNION`，**默认 False**）。
+    #   `None` = 听环境变量/配置；`True/False` = 本次调用强制（A/B 与测试用，不用改配置）。
+    #   打开后：词法路 = S（摘要 `fts_search`）名次在前 ++ R（原文 `raw_search`）独有按原序，
+    #   合并成一条名次表进 RRF / Phase2 / 重排；关闭 = 逐字旧行为（只按语言选一张表）。
+    #   详见模块常量 `_LEX_UNION_ENV` 上方的说明（含与 B2 叠加的实测坑）。
+    lexical_union: Optional[bool] = None,
 ) -> dict:
     """端到端检索管道。
 
@@ -4102,6 +4291,10 @@ def retrieve(
     #   都用这一个值 —— 不允许"配额开了、名次没开"这种半生效状态（实验证明那没有收益，
     #   B1 单独做召回 0 变化）。
     _b2_on = b2_enabled(retrieval_b2)
+    # ★ 2026-12-08：词法并集候选池（默认关）。同样只解析一次；只在候选层生效
+    #   （`build_candidates_from_routes` 的词法路）。`routes_only=False` 时没有"词法路名次表"
+    #   这个概念，开关**自然不生效**（旧路径的 FTS 预筛只打摘要表）—— 这是总回退路径。
+    _lex_union_on = lex_union_enabled(lexical_union)
     if rerank_doc is None:
         rerank_doc = _cfg_str("rerank_doc", "auto")
     # 哪几路参与融合：`None` = 听 config（`retrieval.routes`）。
@@ -4270,7 +4463,8 @@ def retrieve(
             query_text, filters=_filters, stats=rank_stats, q_lang=_q_lang,
             routes=_want_routes_p1, legacy=routes_legacy,
             lang_gate=routes_lang_gate, time_order=routes_time_order,
-            b2=_b2_on, qr=_qr_on, qr_signals=_qr_signals)
+            b2=_b2_on, qr=_qr_on, qr_signals=_qr_signals,
+            lex_union=_lex_union_on)
         if candidates:
             _cand_is_fusion = True
             phase1_stats = {"sql": len(candidates),
@@ -4451,6 +4645,19 @@ def retrieve(
             'routes_off_by_signal': list((_qr_act or {}).get('off_by_signal') or []),
             'time_signal_recency_fallback': bool(_qr_time_fb),
             'time_window_reason': (_recency_window or {}).get('reason'),
+        }
+    # ★ 2026-12-08：词法并集的总诊断（只在开关打开时出现 —— 关掉时 rank_stats
+    #   逐字不变，可与旧结果直接 diff）。逐路条数在 `phase1_routes['lex_union']` 里。
+    if _lex_union_on:
+        rank_stats['lexical_union'] = {
+            'enabled': True,
+            'source': ('explicit' if lexical_union is not None else
+                       ('env' if (os.environ.get(_LEX_UNION_ENV) or '').strip() else 'config')),
+            'routes_only': bool(routes_only),
+            'lex_table': 'summary+raw',
+            # B2-1 的配额会在融合前截名次表；这里提前把"会不会截掉 R 独有段"这件事
+            # 摆出来，免得事后把"并集没效果"误读成"并集没用"。
+            'b2_quota': (int(_B2_ROUTE_QUOTA) if _b2_on else None),
         }
 
     # ★ P0'（2026-10-24）：标目加分表 —— 只抬命中「专指标目词」的条目，不改变融合结构。

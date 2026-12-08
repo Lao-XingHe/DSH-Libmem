@@ -70,6 +70,19 @@ DEFAULTS = {
     #        或单次调用 `retrieve(q, retrieval_b2=True)`（仅供 A/B 与测试）。
     #   回退：改回 false / 从配置删掉该键，或用 `LIBMEM_DISABLE=retrieval_b2`。
     "retrieval_b2": False,
+    # ★ 2026-12-08（词法并集候选池）：词法路的名次表从「一张表」变成「摘要 S ++ 原文 R 独有」。
+    #   依据 `docs/reports/原文索引全量实验-20261208.md`：词法单路口径下，并集当候选池
+    #   覆盖 72.7%（现状索引）/75.0%（全量），交给一次重排后 U100 = 84.1%（S50 72.7%，
+    #   +11.4 点、5 涨 0 跌）；原文路单独当交付路只有 45.5/54.5，它的合理角色是**补候选**。
+    #   只改词法路名次表，不做第五路投票、不改融合公式。
+    #   **默认关**：关掉 = 逐字回到 2026-12-08 的行为（只按语言选一张表）。
+    #   打开：config.yaml `features: lexical_union: true`（5 秒缓存，不用重启），
+    #        或环境变量 `LIBMEM_LEX_UNION=1`（进程级，最高优先；=0 强制关），
+    #        或单次调用 `retrieve(q, lexical_union=True)`（仅供 A/B 与测试）。
+    #   回退：改回 false / 删掉该键 / `LIBMEM_LEX_UNION=0` / `LIBMEM_DISABLE=lexical_union`。
+    #   ⚠️ 与 B2 叠加：B2-1 会在融合前把每路名次表截到 100 条，S 命中 ≥100 时
+    #   并集的 R 独有段会被整段截掉（退化成 S）；两者要同时用须先调大配额。
+    "lexical_union": False,
     # ★ 2026-12-08（查询级路由）：把「实体路/时间路开不开」从配置级下沉到**查询级**。
     #   依据 `docs/reports/新场景基准-20261208.md` 的检索侧读数：30 题上语义 30/30、
     #   词法 30/30，而**实体 0/30、时间 2/30** —— 四路实际只有两路在供货。
@@ -82,6 +95,18 @@ DEFAULTS = {
     #        或单次调用 `retrieve(q, query_routing=True)`（仅供 A/B 与测试）。
     #   回退：改回 false / 删掉该键，或 `LIBMEM_DISABLE=retrieval_query_routing`。
     "retrieval_query_routing": False,
+    # ★ 2026-12-08（温记忆 facts 接入）：B2 提炼新增 `facts[]`（三元组 + 逐字
+    #   `source_quote`），B3 落库并把 `summary + facts` 拼进 FTS 索引文本。
+    #   依据 `docs/reports/温记忆v2-审计与原型-20261208.md`：只加 facts、摘要一字不改，
+    #   冲突 bench @5 6/21→15/21（BM25）/9/21→19/21（向量），9B 真抽 17/21，
+    #   source_quote 逐字 39/39（McNemar p<.005）。
+    #   **默认关**：关掉 = 旧 prompt / 旧 payload / 旧索引文本逐字一致（facts 不落库、
+    #   raw_excerpt 不落库、FTS 只索引 summary+entities）。
+    #   打开：config.yaml `features: warm_facts: true`（5 秒缓存，不用重启），
+    #        或 env `LIBMEM_WARM_FACTS=1`（单次进程，见 warm_extractor._facts_enabled）。
+    #   回退：改回 false / 删键，或 `LIBMEM_DISABLE=warm_facts`；已落库的 facts 不会删，
+    #        只是不再进索引（回滚的是行为，不是数据）。
+    "warm_facts": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
