@@ -1418,6 +1418,451 @@ def query_recall_intent(query_text: str) -> tuple:
     return False, 'no-recall-intent'
 
 
+# ★★★★★ 2026-12-08：查询级路由（`features.retrieval_query_routing`，默认关）★★★★★
+#
+# ## 它治的是什么（不是拍脑袋，是新场景基准的检索侧读数）
+#   `docs/reports/新场景基准-20261208.md` §3.4：30 题上语义 30/30 出候选、词法 30/30，
+#   而**实体 0/30、时间 2/30** —— 所谓"四路 RRF"实际是"两路 + 偶发时间路"。
+#   病根不是哪一路写坏了，是**开关粒度错了**：实体路/时间路是否参与，由
+#   `retrieval.routes` 这个**进程级配置**决定，与"这一句话里到底有没有实体/时间信号"
+#   完全无关。于是要么全开（大部分题白跑，实体路还要扫全表建倒排，实测首题 406ms），
+#   要么全关（真正该用的时候也用不上）。
+#
+# ## 做法：把"开不开某一路"从配置级下沉到**查询级**
+#   查询理解（信号分析）→ 按信号激活 retriever → RRF 融合 → cross-encoder 重排。
+#   这是主流做法（query understanding / routing），**不是按记忆选路**。
+#   判据全部是**规则**：零新依赖、零模型调用、确定性、可复现。
+#     · 实体信号：引号词 /「」『』“”""、英文型号与大写缩写（Q3、SKU、PP-10）、
+#                 受控词表词（编目 `terms` 倒排，含别名）、jieba.posseg 的专名（nr/ns/nt/nz）
+#     · 时间信号：绝对日期（2026-10-24 / 10月24日）+ 相对词（上次/最近/那回/之前/
+#                 当初/去年/上个月/这几天…）
+#     · 对象信号：编目字段词（许可证/版本/开关/路径/阈值/选型/调度/价格/剂量/学习率…）
+#     · 子问题信号：和/以及/分别/还有/另外（另外把"两个以上顿号"也算：那是枚举）
+#   激活规则：
+#     · 语义、词法 **总是开**（它们是底座，也是"收窄"的下限）；
+#     · 实体路：有实体信号才开；**开了但 0 命中** → 别名扩展词法兜底（只加不减）；
+#     · 时间路：有时间信号才开；**解析不出窗口** → 改用 recency 加成（不硬编窗口）；
+#     · 编目/对象词、子问题分句：**不单独投票**，只作为查询扩展并入词法（只加不减）。
+#
+# ## 三条硬规矩（写死在代码里，不是口头约定）
+#   ① **默认关**：关掉时本块一行都不执行 —— `rank_stats` 与改动前**逐字相同**，
+#      可直接 diff 旧结果验证（这是"回滚的是行为"的唯一可核验形态）。
+#   ② **路由只能收窄，不能越权**：调用方显式关掉的路（`routes=[...]`）不会被本块
+#      重新打开；语义/词法也不被强制塞回去。默认配置下"总是开"等价成立。
+#   ③ **兜底只加不减**：兜底/扩展补进来的 id 只**追加**到词法表尾部，
+#      不删除、不改任何一路原有名次；空/异常一律 fail-open（旁路增强不许拖垮检索）。
+#
+# ⚠️ 已知边界（写在这里，免得被当成 bug 查）：本块解决的是"什么时候开"，
+#    **解决不了"索引是空的"**。沙箱库 28 条里 26 条 `core_entities` 为 `[]`
+#    （全库倒排只剩 2 个实体），那种情况下实体路即使被正确激活也交不出候选 ——
+#    这一半要靠写入侧（B2 提炼）补，不是检索侧能修的。
+
+# 相对时间词：**这里是"路由信号"表，不是"窗口解析"表**。
+# 与 `query_time_window` 的区别（别再混）：
+#   `query_time_window` 判"有没有可解析的窗口"（`上次` 被**故意排除**，它是回溯指代）；
+#   本表判"这句话在问过去吗"（`上次/那回/当初` 正是最典型的回溯语气）。
+# ⇒ 所以本表**必须**包含 `上次/那回/之前/当初`：它们触发"时间路激活 + recency 兜底"，
+#   而不会去硬造一个"最近 N 天"的日期窗口（那是替用户发明精度）。
+_QR_REL_TIME_WORDS = (
+    '上次', '上回', '上一次', '那回', '那次', '最近', '近期', '近来',
+    '这几天', '这两天', '前几天', '前些天', '前阵子', '前段时间',
+    '之前', '当初', '当时', '去年', '上个月', '上月', '上周', '这周', '本周',
+    '今年', '年初', '年底', '刚才', '刚刚',
+)
+
+# 对象/编目字段词：出现即"这句话在问某个对象的某个字段"。
+# 用途**仅限查询扩展**（把这些词单独再打一次词法，把同对象的历史条目并进来），
+# **不单独投票** —— 单开第五路 RRF 实测稀释（`catalog_search` 的注释记着 −2.6 点）。
+_QR_OBJECT_WORDS = (
+    # 配置/工程类（任务书点名的那几个）
+    '许可证', '授权', '版本', '开关', '路径', '阈值', '选型', '调度', '配置', '参数',
+    '上限', '下限', '端口', '超时', '并发', '配额',
+    # 钱/单据类
+    '价格', '报价', '成本', '毛利', '折扣', '促销', '预算', '保额', '保费', '年费',
+    '月费', '利率', '违约金', '条款', '合同', '期限', '到期', '续约', '单价', '库存',
+    # 健康/用药类
+    '剂量', '用量', '频次', '服法', '复查', '复诊', '指标', '化验', '过敏', '处方',
+    # 实验/投放类
+    '学习率', '批大小', '轮数', '准确率', '损失', '完播率', '转化率', '点击率',
+    # 内容/交付类
+    '频率', '时长', '规格', '型号', 'SKU',
+)
+
+# 子问题信号词：问句在"一次问好几件事"。
+_QR_SUBQ_WORDS = ('以及', '分别', '还有', '另外', '和')
+
+# ★ 是否把 `jieba.posseg` 的专名标签当作实体信号。**默认关 —— 有实测证据**。
+#   30 题实测（`scratch/scenario-bench-new/probe/p11.txt`）：
+#     `Q3`→eng（真型号，但 ascii 档已经抓到了）· `SKU`→eng（同上）
+#     `滤芯`→nz（普通名词被标成"其他专名"）· `过敏`→nr（普通名词被标成**人名**）
+#   ⇒ 这一档在自然口语查询上 **0 真阳性 / 2 假阳性**，还会让实体路白跑一次词法兜底。
+#   所以默认不用它；真要开，必须换成"在有词表的前提下校验"的做法（不是直接信词性）。
+#   保留函数与开关，是为了让"加不加这一档值多少"可以**同运行内**量，而不是靠读代码猜。
+_QR_POS_ENABLED = False
+
+
+_QR_RE_QUOTED = re.compile(
+    r'「([^」]{1,24})」|『([^』]{1,24})』|“([^”]{1,24})”|"([^"]{1,24})"|《([^》]{1,24})》')
+
+# 英文型号 / 大写缩写：`Q3`、`SKU`、`PP-10`、`v2`、`N95`。
+# 为什么限定"字母开头 + 数字"或"全大写 ≥2"：纯数字（价格、日期）不是型号，
+# 而小写英文单词在中文库里几乎都是虚词（`API` 这类全大写已经覆盖）。
+_QR_RE_ASCII = re.compile(r'[A-Za-z]{1,8}[-_]?\d{1,5}|\b[A-Z]{2,}\b')
+
+# 子问题分句的切分符（**含顿号**：`体检复查、签证、搬家` 就是"一次问三件事"）。
+_QR_RE_SUBQ_SPLIT = re.compile(r'[、，,；;——]|—|以及|还有|另外')
+# "纯序号"从句（`第七`、`八`）：留着只会把词法打成噪声，丢掉。
+_QR_RE_ORDINAL_ONLY = re.compile(r'^第?[一二三四五六七八九十百零两\d]+[章节条项处步版回次个批组套]?$')
+
+_QR_SUBQ_MAX_CLAUSES = 3        # 最多拆几段（再多就是拿检索预算去换噪声）
+_QR_SUBQ_CLAUSE_K = 20          # 每段补齐多少条候选
+_QR_OBJECT_EXPAND_K = 20        # 对象词扩展上限
+_QR_ALIAS_LEX_K = 60            # 实体 0 命中时，别名扩展词法取多少条
+
+# 查询级路由是否也门控**交付层**那次融合（`fuse_routes`）。**默认 False = 不门控**。
+# 为什么默认不门控（三条，见 `retrieve` 里那段注释的展开）：
+#   ① 交付层的实体路是 seed 型（种子 = 语义路 top-5 的 core_entities），**不看查询实体**，
+#      拿"查询有没有实体信号"去关它属于把判据用错地方；
+#   ② 纪律「只加不减」：门控它实测会摘掉一条本来在供货的通道（小库 30 题里 LA-01
+#      的第 5 名因此换人；指标不变，但那是"减"），没有证据支持减；
+#   ③ 开销不在那儿：真正贵的是候选层每路 k=200 的全表倒排/扫描。
+# 留这个常量是为了让"两段都门控"可被**同运行内**量到，而不是靠读代码猜。
+_QR_GATE_DELIVERY_FUSION = False
+
+
+def qr_enabled(explicit: Optional[bool] = None) -> bool:
+    """查询级路由开关的最终状态：显式参数 > `features.retrieval_query_routing` > 默认关。
+
+    与 `b2_enabled()` 同一套优先级（环境变量 > config.yaml > 代码 DEFAULTS 由
+    `features.enabled()` 内部处理）。读不到 features 模块就**按关处理** ——
+    宁可不生效，也别误开一个会改排序的东西。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        from services.shared import features
+        return bool(features.enabled("retrieval_query_routing"))
+    except Exception:                          # noqa: BLE001 - 开关坏了不许拖垮检索
+        return False
+
+
+def _qr_quote_terms(text: str) -> list:
+    """引号/书名号里的词（用户明确括起来的 = 专名）。"""
+    out: list = []
+    for m in _QR_RE_QUOTED.finditer(text or ''):
+        for g in m.groups():
+            if g:
+                g = g.strip()
+                if g and g not in out:
+                    out.append(g)
+    return out
+
+
+def _qr_ascii_terms(text: str) -> list:
+    """英文型号 / 大写缩写（`Q3` / `SKU` / `PP-10` / `N95`）。"""
+    out: list = []
+    for m in _QR_RE_ASCII.finditer(text or ''):
+        tok = m.group(0).strip()
+        if len(tok) < 2:
+            continue
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def _qr_catalog_terms(text: str, max_terms: int = 8) -> list:
+    """受控词表命中：编目 `terms` 表（规范词 + 别名）里出现在查询中的词。
+
+    为什么复用 `B8_catalog._vocab_cached`（私有函数）而不是自己查一遍 `terms`：
+    词表归一（全半角/大小写/空白）必须与编目侧**完全同一套**，否则"同一个词"
+    两边认不出来，而且是静默的。那层缓存也一并复用（按写纪元失效）。
+    取不到（没编目 / 表不存在 / 任何异常）→ 返回 `[]`，本档信号自然缺席。
+    """
+    try:
+        from services.B3_header_engine.sqlite_store import _get_db_path  # noqa: PLC2701
+        from services.B8_catalog import _vocab_cached, normalize_term
+        path = _get_db_path()
+        if not path or not os.path.exists(path):
+            return []
+        # ⚠️ **只读打开**：信号分析只是"看看词表里有没有这个词"，绝不该改库。
+        #   共享的 `get_conn()` 会把连接设成 WAL/synchronous=NORMAL（那是写入侧要的），
+        #   用在这里等于让一次纯判断去动生产库的文件状态 —— 用 URI 只读连接避开。
+        import sqlite3
+        try:
+            conn = sqlite3.connect('file:%s?mode=ro' % str(path).replace('\\', '/'),
+                                   uri=True, timeout=5.0)
+        except Exception:                      # noqa: BLE001 - 只读打不开就退回共享连接
+            from services.B3_header_engine.sqlite_store import get_conn
+            conn = get_conn()
+        try:
+            entries = _vocab_cached(conn)
+        finally:
+            conn.close()
+    except Exception:                          # noqa: BLE001 - 编目不可用 = 这一档没信号
+        return []
+    q = normalize_term(text)
+    if not q:
+        return []
+    hits: list = []
+    for _tid, canon, aliases, _df in entries:
+        if canon and len(canon) >= 2 and canon in q:
+            hits.append(canon)
+        elif aliases and any(a and len(a) >= 2 and a in q for a in aliases):
+            hits.append(canon)
+        if len(hits) >= max_terms:
+            break
+    return hits
+
+
+def _qr_pos_proper_nouns(text: str, max_terms: int = 6) -> list:
+    """jieba 词性标注里的专名（nr 人名 / ns 地名 / nt 机构 / nz 其他专名 / eng 英文）。
+
+    为什么用它而不是 NER 模型：jieba 已经是本模块的既有依赖（`extract_query_entities`
+    就在用），posseg 是同一份词典的附带能力 —— 零新依赖、确定性、毫秒级。
+    拿不到 jieba 或标注异常 → 返回 `[]`（这一档信号缺席，不影响其它档）。
+    """
+    try:
+        import jieba.posseg as pseg
+    except Exception:                          # noqa: BLE001
+        return []
+    out: list = []
+    try:
+        for word, flag in pseg.cut(text or ''):
+            w = (word or '').strip()
+            if not w or len(w) < 2:
+                continue
+            if flag not in ('nr', 'ns', 'nt', 'nz', 'eng'):
+                continue
+            if w in out:
+                continue
+            out.append(w)
+            if len(out) >= max_terms:
+                break
+    except Exception:                          # noqa: BLE001
+        return []
+    return out
+
+
+_QR_AUTH_CACHE: dict = {'key': None, 'index': None}
+
+
+def _qr_authority_index():
+    """款目表（公版 + 私版）→ `{归一键: [该款目的全部写法]}`，按**文件 mtime** 缓存。
+
+    为什么必须自己缓存：`authority.records()` **每次调用都重新读两份 YAML**
+    （grep 过：内部没有缓存），而 `resolve()` 一次只解一个词 —— 一句查询里有 3~8 个
+    实体候选，就等于每次检索读 3~8 遍 YAML（实测 8.5ms/题，其中 8ms 全花在这儿）。
+    归一化（全半角/大小写/连字符/空白）必须与款目表**同一套**，所以复用
+    `authority._key()` 而不是自己另写一个 —— 两套归一化迟早会把同一个词认成两个。
+    """
+    try:
+        from services.B8_catalog import authority
+        paths = (authority.general_path(), authority.private_path())
+        key = tuple((p, os.path.getmtime(p)) if os.path.exists(p) else (p, 0.0)
+                    for p in paths)
+        if _QR_AUTH_CACHE['key'] == key and _QR_AUTH_CACHE['index'] is not None:
+            return _QR_AUTH_CACHE['index']
+        idx: dict = {}
+        for r in authority.records() or []:
+            forms = [r.get('canonical')] + list(r.get('aliases') or [])
+            forms = [x for x in forms if x]
+            for x in forms:
+                idx.setdefault(authority._key(x), forms)
+        _QR_AUTH_CACHE.update({'key': key, 'index': idx})
+        return idx
+    except Exception:                          # noqa: BLE001 - 款目表坏了 = 不扩展
+        return None
+
+
+def _qr_alias_forms(term: str, max_forms: int = 6) -> list:
+    """款目表（authority，公版 + 私版）别名扩展：一个写法 → 它的其它写法。
+
+    为什么这层单独做（而不用编目词表的 aliases）：编目词表是**这个库**里出现过的词，
+    款目表是**跨库**的写法差异（大小写/连字符/常见简称）。两者覆盖面不同，合并使用。
+    款目表读不到 → 只回退到"词本身"（等价于不扩展），绝不抛。
+    """
+    out = [term] if term else []
+    idx = _qr_authority_index()
+    if not idx:
+        return out
+    try:
+        from services.B8_catalog import authority
+        forms = idx.get(authority._key(term)) or []
+    except Exception:                          # noqa: BLE001
+        return out
+    for x in forms:
+        x = (x or '').strip()
+        if x and x not in out:
+            out.append(x)
+        if len(out) >= max_forms:
+            break
+    return out[:max_forms]
+
+
+def _qr_split_clauses(text: str) -> list:
+    """把"一次问好几件事"的问句切成几条子查询（只用于**补候选**，不用于改排序）。
+
+    三条护栏（都是为了不把噪声当信号）：
+      ① 丢掉纯序号从句（`第七`、`八`）—— 它自己不是查询；
+      ② 长度 <2 丢掉，>24 的截断（长句多半是原句的一部分，等于重打一次词法）；
+      ③ 最多 `_QR_SUBQ_MAX_CLAUSES` 段；切完只有 1 段 = 这不是多子问题，返回 []。
+    """
+    parts = []
+    for raw in _QR_RE_SUBQ_SPLIT.split(text or ''):
+        c = (raw or '').strip(' 　?？!！。.~～')
+        if len(c) < 2:
+            continue
+        if _QR_RE_ORDINAL_ONLY.match(c):
+            continue
+        parts.append(c[:24])
+        if len(parts) >= _QR_SUBQ_MAX_CLAUSES:
+            break
+    return parts if len(parts) > 1 else []
+
+
+def analyze_query_signals(query_text: str, today: Optional[str] = None) -> dict:
+    """★ 查询信号分析（纯规则、零模型、毫秒级）→ 四类信号 + 扩展词。
+
+    这是"查询级路由"的**理解**那一半：它只说"这句话里有什么信号"，
+    不决定开哪一路（那是 `_qr_apply_activation` 的事），也不碰任何索引。
+
+    Returns:（**JSON 可序列化**，会原样进 `rank_stats`）
+        {
+          'signals': ['entity','time','object','subq'],
+          'entity': {'on': bool, 'terms': [...], 'expansion': [...], 'why': [...]},
+          'time':   {'on': bool, 'abs': str|None, 'rel': [...], 'parsed': {...}|None,
+                     'why': [...]},
+          'object': {'on': bool, 'terms': [...]},
+          'subq':   {'on': bool, 'terms': [...], 'clauses': [...]},
+        }
+
+    ⚠️ `time.parsed` 是 `routes.parse_time` 的结果（架位用的窗口）；它**只用于诊断**，
+    真正的"要不要按新近度优先"仍由 `query_time_window` 决定（两者判的不是一回事，
+    见 `query_time_window` 的文档）。
+    """
+    import datetime as _dt
+    t = (query_text or '').strip()
+    empty = {
+        'signals': [],
+        'entity': {'on': False, 'terms': [], 'expansion': [], 'why': []},
+        'time': {'on': False, 'abs': None, 'rel': [], 'parsed': None, 'why': []},
+        'object': {'on': False, 'terms': []},
+        'subq': {'on': False, 'terms': [], 'clauses': []},
+    }
+    if len(t) < 2:
+        return empty
+
+    # ---- 实体信号 ----
+    quoted = _qr_quote_terms(t)
+    ascii_terms = _qr_ascii_terms(t)
+    vocab = _qr_catalog_terms(t)
+    # 词性那一档默认关（实测 0 真阳性 / 2 假阳性，见 `_QR_POS_ENABLED` 的注释）
+    proper = _qr_pos_proper_nouns(t) if _QR_POS_ENABLED else []
+    ent_terms: list = []
+    why: list = []
+    for tag, group in (('quote', quoted), ('ascii', ascii_terms),
+                       ('vocab', vocab), ('pos', proper)):
+        if group:
+            why.append('%s(%d)' % (tag, len(group)))
+            for x in group:
+                if x not in ent_terms:
+                    ent_terms.append(x)
+    ent_terms = ent_terms[:12]
+    expansion: list = []
+    for term in ent_terms:
+        for form in _qr_alias_forms(term):
+            if form not in expansion:
+                expansion.append(form)
+    empty['entity'] = {'on': bool(ent_terms), 'terms': ent_terms,
+                       'expansion': expansion, 'why': why}
+
+    # ---- 时间信号 ----
+    abs_raw = None
+    try:
+        _abs = _abs_date_from_query(t, today or _dt.date.today().isoformat())
+        abs_raw = _abs[1] if _abs else None
+    except Exception:                          # noqa: BLE001 - 解析失败 = 没这一档
+        abs_raw = None
+    rel_hits = [w for w in _QR_REL_TIME_WORDS if w in t]
+    parsed = None
+    try:
+        from services.B4_dual_gate_retrieval.routes import parse_time
+        _tgt = parse_time(t, anchor=today)
+        if _tgt is not None:
+            parsed = {'kind': _tgt.kind, 'lo': _tgt.lo, 'hi': _tgt.hi,
+                      'raw': _tgt.raw, 'resolved': bool(_tgt.lo)}
+    except Exception:                          # noqa: BLE001
+        parsed = None
+    t_why = []
+    if abs_raw:
+        t_why.append('abs(%s)' % abs_raw)
+    if rel_hits:
+        t_why.append('rel(%s)' % '/'.join(rel_hits[:4]))
+    if parsed:
+        t_why.append('parse(%s)' % parsed.get('kind'))
+    empty['time'] = {'on': bool(abs_raw or rel_hits or parsed),
+                     'abs': abs_raw, 'rel': rel_hits, 'parsed': parsed, 'why': t_why}
+
+    # ---- 对象信号（编目字段词）----
+    obj = [w for w in _QR_OBJECT_WORDS if w in t]
+    empty['object'] = {'on': bool(obj), 'terms': obj}
+
+    # ---- 子问题信号 ----
+    subq_words = [w for w in _QR_SUBQ_WORDS if w in t]
+    clauses = _qr_split_clauses(t)
+    # 两个以上顿号 = 枚举（"体检复查、签证、搬家"）也是多子问题。
+    # 单独判它是因为这类问句往往**一个子问题连词都没有**。
+    enum_like = t.count('、') >= 2
+    on_subq = bool(subq_words or clauses or enum_like)
+    empty['subq'] = {'on': on_subq, 'terms': subq_words,
+                     'clauses': clauses if on_subq else []}
+
+    empty['signals'] = [k for k in ('entity', 'time', 'object', 'subq')
+                        if empty[k].get('on')]
+    return empty
+
+
+def _qr_apply_activation(want: set, signals: Optional[dict]) -> tuple:
+    """按查询信号**收窄**参与融合的路集合。返回 `(want, activation)`。
+
+    规则（与任务书逐条对应）：
+      · `semantic` / `lexical`：**总是开** —— 只记进 `always_on`，从不因信号而摘掉；
+      · `entity` / `time`：**有信号才开**，没信号就摘掉（`off_by_signal`）；
+      · 调用方本来就没开的路（`routes=[...]`）**保持不开**（`caller_off`）——
+        路由只能收窄、不能越权打开，否则 `routes=` 这个硬开关就被旁路了。
+
+    `activation` 是**JSON 可序列化**的诊断块（进 `rank_stats['phase1_routes']`）。
+    """
+    want0 = set(want or ())
+    sig = signals or {}
+    act = {'enabled': True,
+           'signals': list(sig.get('signals') or []),
+           'want_before': sorted(want0),
+           'always_on': [], 'activated': [], 'off_by_signal': [], 'caller_off': [],
+           'signal_without_route': [], 'want_after': []}
+    for name in ('semantic', 'lexical'):
+        if name in want0:
+            act['always_on'].append(name)
+    out = set(want0)
+    for name in ('entity', 'time'):
+        on = bool((sig.get(name) or {}).get('on'))
+        if name in want0:
+            if on:
+                act['activated'].append(name)
+            else:
+                out.discard(name)
+                act['off_by_signal'].append(name)
+        else:
+            # 调用方本来就没开这一路：**保持不开**（路由只收窄、不越权）。
+            # 但"有信号却没有这条路可开"必须留下痕迹 —— 否则事后看诊断
+            # 会误以为"这条路对这句没信号"。
+            act['caller_off'].append(name)
+            if on:
+                act['signal_without_route'].append(name)
+    act['want_after'] = sorted(out)
+    return out, act
+
+
 def recency_scores(candidates: list, window: dict,
                    cfg: Optional[dict] = None) -> dict:
     """算 `{memory_id: _recency}` —— 窗口内为正、窗口外按天衰减。
@@ -2907,7 +3352,8 @@ def build_candidates_from_routes(
     stats: Optional[dict] = None, q_lang: Optional[str] = None,
     routes: Optional[set] = None, legacy: bool = False,
     lang_gate: Optional[bool] = None, time_order: Optional[bool] = None,
-    b2: bool = False,
+    b2: bool = False, qr: bool = False,
+    qr_signals: Optional[dict] = None,
 ) -> tuple[list[dict], dict]:
     """四路各出名次表 → 裁剪到显式过滤 → RRF 融合 → 物化成候选 dict 列表。
 
@@ -2928,6 +3374,15 @@ def build_candidates_from_routes(
         b2: **B2-1**（`features.retrieval_b2`，默认关）。True 时融合前把每路名次表
             截到 `_B2_ROUTE_QUOTA`=100 条 —— 治「语义路 200 条把词法/实体的名次稀释掉」。
             False（默认）= 原列表原样进 RRF，行为与改动前**逐字一致**。
+        qr: **查询级路由**（`features.retrieval_query_routing`，默认关）。True 时按
+            `analyze_query_signals()` 的结论**收窄**参与的路（见 `_qr_apply_activation`），
+            并启用两处兜底（实体 0 命中 → 别名扩展词法；时间无窗口 → 交回 recency）
+            与两处**只加不减**的查询扩展（对象字段词 / 子问题分句）。
+            False（默认）= 本参数一行都不生效，行为与改动前**逐字一致**。
+        qr_signals: 预先算好的信号（`analyze_query_signals()` 的结果）。`None` 且
+            `qr=True` → 本函数自己算一次。由 `retrieve()` 传入的作用是：同一份信号
+            在两段融合与 recency 兜底里**共用一份**，避免同一次检索判两次（判两次
+            迟早不一致，这是本仓反复踩过的形态）。
 
     Returns: `(candidates, info)`
         candidates: 与 `phase1_filter` 输出**同形**的行 dict（`core_entities` 已解析），
@@ -2935,7 +3390,9 @@ def build_candidates_from_routes(
             **空列表 = 四路全空**（或过滤裁剪后为空）→ 调用方退回旧路径。
         info: `sema/lex/ent/time`（各 n）、`fused`、`pool`、`allowed`、
             `route_skipped`、`fallback`、`ms`（另有 `k/pool_max/route_ms/only/...` 诊断；
-            B2 打开时多一个 `b2_quota` 诊断块，关闭时**不增加任何字段**）。
+            B2 打开时多一个 `b2_quota` 诊断块，关闭时**不增加任何字段**；
+            查询级路由打开时多 `route_activation` / `route_unique` / `qr_fallback`
+            三个块，关闭时**同样不增加任何字段**）。
     """
     t0 = time.time()
     k = cand_per_route()
@@ -2952,6 +3409,16 @@ def build_candidates_from_routes(
     want, dropped, lex_table = _split_routes(
         enabled_routes() if routes is None else routes, q_lang, lang_gate)
 
+    # ★★ 2026-12-08：查询级路由（默认关）—— 按信号**收窄**要跑的路。
+    #   位置必须在 `_split_routes` **之后**：语言门控先摘掉该语言不参与的路，
+    #   这里再按信号摘一次；两道都是"只收窄"，顺序不影响正确性，但门控在前更省。
+    #   `qr=False` 时整段不执行，`want` 与旧行为逐字一致。
+    _qr_signals = qr_signals
+    if qr:
+        if _qr_signals is None:
+            _qr_signals = analyze_query_signals(query_text)
+        want, _qr_act = _qr_apply_activation(want, _qr_signals)
+
     info: dict = {
         'k': int(k), 'pool_max': int(pool_max), 'q_lang': q_lang,
         'want': sorted(want), 'dropped_by_lang': sorted(dropped),
@@ -2962,6 +3429,8 @@ def build_candidates_from_routes(
         'route_skipped': [], 'route_ms': {}, 'only': {},
         'ms': 0.0,
     }
+    if qr:
+        info['route_activation'] = _qr_act
 
     def _note_error(name: str, error: Exception) -> None:
         info.setdefault('route_errors', {})[name] = f'{type(error).__name__}: {error}'
@@ -3046,6 +3515,94 @@ def build_candidates_from_routes(
                 _note_error('lexical', error)
         info['route_ms']['lex'] = round((time.time() - t) * 1000, 1)
 
+    # ★★ 2026-12-08：查询级路由的两处兜底 + 两处**只加不减**的查询扩展（默认关）★★
+    #
+    # 位置：**在显式过滤裁剪之前**。这样兜底/扩展补进来的 id 也会走同一道
+    #       "按允许集保序裁剪"的硬约束 —— 兜底绝不能成为过滤被旁路的缺口
+    #       （这正是 `fuse_routes` 那个 `allowed_ids` bug 的教训）。
+    #
+    # 四条纪律（每一条都对应一个具体的失效形态）：
+    #   ① **只加不减**：一律 `lex_ids + 新增`，绝不删除/重排已有条目 ——
+    #      兜底的价值是"多给"，一旦允许它"换掉"，就等于让一条弱信号去否决两路底座的结论。
+    #   ② 只往**词法表尾部追加**：RRF 按名次投票，追加在尾部 = 投一票弱票，不会翻盘。
+    #   ③ 条数**硬上限**（`_QR_*/K`）：扩展是拿检索预算买覆盖面，没有上限就是拿噪声换召回。
+    #   ④ 任何异常 fail-open：兜底坏掉 = 等同没开，绝不拖垮检索。
+    _qr_fb: dict = {}
+    if qr:
+        _qr_exp_added = 0
+        _lex_have = set(lex_ids)
+
+        def _qr_lex_extra(terms: list, cap_k: int, tag: str) -> int:
+            """用一组词单独打一次词法，把**新**id 追加到 `lex_ids` 尾部。返回新增条数。"""
+            nonlocal _qr_exp_added
+            terms = [x for x in (terms or []) if isinstance(x, str) and x.strip()]
+            if not terms or cap_k <= 0:
+                return 0
+            try:
+                fn, _tag = pick_lexical(query_text, legacy=legacy, table=lex_table)
+                if fn is None:
+                    return 0
+                got = fn(" ".join(terms[:12]), k=max(1, int(cap_k)), **filters) or []
+            except Exception as error:                 # noqa: BLE001
+                _note_error('qr_expand_%s' % tag, error)
+                return 0
+            added = 0
+            for mid in got:
+                if not mid or mid in _lex_have:
+                    continue
+                _lex_have.add(mid)
+                lex_ids.append(mid)
+                added += 1
+            _qr_exp_added += added
+            return added
+
+        # ① 实体路：有信号且被激活，但**0 命中** → 别名扩展词法兜底。
+        #    为什么需要它：实体路的种子来自库里的 `core_entities` 倒排；
+        #    写入侧没抽出实体时（沙箱 28 条里 26 条为空）这一路**结构上**交不出候选。
+        #    此时不该整路作废 —— 用"同一批实体词（含款目表别名）"打一次词法，
+        #    等价于"按实体名的字面去找"，这是实体路在倒排残缺时的合理退化。
+        if 'entity' in want and not ent_ids:
+            ent_sig = (_qr_signals or {}).get('entity') or {}
+            forms = list(ent_sig.get('expansion') or ent_sig.get('terms') or [])
+            if not forms:
+                _qr_fb['entity'] = {'reason': 'no_entity_form', 'added': 0}
+            else:
+                added = _qr_lex_extra(forms, _QR_ALIAS_LEX_K, 'entity_alias')
+                _qr_fb['entity'] = {'reason': 'entity_route_zero_hit',
+                                    'terms': forms[:8], 'added': added}
+
+        # ② 时间路：有信号且被激活，但**没有窗口**（`上次/那回/当初/之前` 这类回溯语气）
+        #    → 这里交空，由 `retrieve()` 改用 recency 加成（不硬编窗口：那是替用户发明精度）。
+        #    这里只负责把"为什么空"写清楚，免得事后把"没候选"误读成"这一路坏了"。
+        if 'time' in want and not time_ids:
+            t_sig = (_qr_signals or {}).get('time') or {}
+            _parsed = t_sig.get('parsed') or {}
+            _qr_fb['time'] = {'reason': ('window_unresolved' if not _parsed.get('resolved')
+                                         else 'window_no_candidate'),
+                              'signal': list(t_sig.get('why') or [])[:4],
+                              'use': 'recency_bonus'}
+
+        # ③ 对象/编目字段词：**不单独投票**，只作为查询扩展并入词法（同对象历史候选）。
+        #    为什么不进 RRF 当第五路：实测第五路会稀释四路（`catalog_search` 注释 −2.6 点）。
+        obj_sig = (_qr_signals or {}).get('object') or {}
+        if obj_sig.get('on'):
+            added = _qr_lex_extra(obj_sig.get('terms') or [], _QR_OBJECT_EXPAND_K, 'object')
+            _qr_fb['object'] = {'terms': (obj_sig.get('terms') or [])[:8], 'added': added}
+
+        # ④ 子问题信号：问题一次问好几件事 → 拆成子查询各打一次词法再合并（只加不减）。
+        #    ⚠️ 这不是"按子问题分配名额"（那是覆盖规则，未做）；只是让**每一件事**
+        #    都单独获得一次词法机会，避免整句 BM25 被某一件事的词主导。
+        subq_sig = (_qr_signals or {}).get('subq') or {}
+        _clauses = list(subq_sig.get('clauses') or [])[:_QR_SUBQ_MAX_CLAUSES]
+        if subq_sig.get('on') and _clauses:
+            added = 0
+            for clause in _clauses:
+                added += _qr_lex_extra([clause], _QR_SUBQ_CLAUSE_K, 'subq')
+            _qr_fb['subq'] = {'clauses': _clauses, 'added': added}
+
+        info['qr_fallback'] = _qr_fb
+        info['qr_expand_added'] = _qr_exp_added
+
     # ---- 显式过滤是**硬约束**：先求允许集，再把四路名次表按允许集保序裁剪 ----
     # 无显式过滤时**不做**这步（省一次全表查询，`count_total()+1` 只为不在上限处截断）。
     has_explicit = bool(filters)
@@ -3086,6 +3643,19 @@ def build_candidates_from_routes(
         info['only'][name] = len(ids - others)
     info['unique_non_sema'] = len((sets['lex'] | sets['ent'] | sets['time'])
                                   - sets['sema'])
+    # ★ 2026-12-08：查询级路由的「每路唯一贡献」（只在开关打开时出现）。
+    #   与上面的 `only` 口径不同，别混：
+    #     `only[x]`        = 只被 x 这一路带进来的（其它三路都没有）；
+    #     `route_unique[x]` = x 带来的、**语义路没有**的 id 数（"新维度"的净贡献）。
+    #   后者才是"这条路由有没有价值"该看的数：语义路是底座，被它覆盖住的不算新信息。
+    if qr:
+        info['route_unique'] = {
+            'entity': len(sets['ent'] - sets['sema'] - sets['lex'] - sets['time']),
+            'time': len(sets['time'] - sets['sema'] - sets['lex'] - sets['ent']),
+            'entity_or_time': len((sets['ent'] | sets['time']) - sets['sema']),
+            'expand_lex': len(sets['lex'] - sets['sema']),
+            'expand_added': int(info.get('qr_expand_added') or 0),
+        }
 
     lists = [x for x in (sem_ids, lex_ids, ent_ids, time_ids) if x]
     if not lists:
@@ -3408,6 +3978,13 @@ def retrieve(
     #   `True/False` = 本次调用强制，供**同运行内配对** A/B（不用改配置、不用重启）。
     #   详见模块常量 `_B2_ROUTE_QUOTA` / `_B2_FUSE_WEIGHT` 上方的说明。
     retrieval_b2: Optional[bool] = None,
+    # ★ 2026-12-08：查询级路由（`features.retrieval_query_routing`，**默认 False**）。
+    #   `None` = 听配置；`True/False` = 本次调用强制（A/B 与测试用，不用改配置、不用重启）。
+    #   打开后：语义/词法总开；实体/时间路按**查询信号**决定是否参与；
+    #   实体 0 命中 → 别名扩展词法兜底；时间无窗口 → recency 加成；
+    #   编目字段词/子问题分句 → 只加不减的词法扩展。
+    #   详见模块内「查询级路由」那一块与 `analyze_query_signals()`。
+    query_routing: Optional[bool] = None,
 ) -> dict:
     """端到端检索管道。
 
@@ -3530,6 +4107,33 @@ def retrieve(
     # 哪几路参与融合：`None` = 听 config（`retrieval.routes`）。
     # 显式传列表可覆盖 —— 测试端与生产端的"该开哪几路"结论不同（见 `enabled_routes`）。
     _want_routes = set(routes) if routes else enabled_routes()
+    # ★ 2026-12-08：查询级路由（默认关）。**只在这里解析一次**，信号也只算一次。
+    #
+    #   作用范围（这条决定很重要，别想当然）：**只作用于候选层**（第一段融合，
+    #   `build_candidates_from_routes`）。交付层那次 `fuse_routes` 仍用**原来的**路由集合，
+    #   理由三条：
+    #     ① 交付层的实体路是 **seed 型**（种子来自语义路 top-5 的 core_entities，
+    #        见 `EntityRoute.rank`），它**不看查询实体** —— "这句话没有实体信号"
+    #        并不等于"这一路没话可说"，拿查询信号去关它是**把判断用错地方**；
+    #     ② 纪律「只加不减」：门控交付层实测会摘掉一条本来在供货的通道
+    #        （小库 30 题里 LA-01 因此换了第 5 名；指标不变、但是"减"），没有证据支持减；
+    #     ③ 省的不是它 —— 真正的开销在候选层（每路 k=200 的全表倒排/扫描）。
+    #   想量"两段都门控"的代价时把 `_QR_GATE_DELIVERY_FUSION` 改 True（常量，不进配置）。
+    _qr_on = qr_enabled(query_routing)
+    _qr_signals = None
+    _qr_act = None
+    _want_routes_p1 = _want_routes
+    if _qr_on:
+        try:
+            _qr_signals = analyze_query_signals(query_text)
+            _want_routes_p1, _qr_act = _qr_apply_activation(_want_routes, _qr_signals)
+            if _QR_GATE_DELIVERY_FUSION:
+                _want_routes = _want_routes_p1
+        except Exception as error:                 # noqa: BLE001 - 信号分析坏了 = 等同没开
+            _qr_on = False
+            _want_routes_p1 = _want_routes
+            _qr_act = {'enabled': False,
+                       'error': '%s: %s' % (type(error).__name__, error)}
     # ★ `routes_legacy`：还原**2026-10-01 修复前**的路由行为（三处一起还原）——
     #   `pick_lexical` 一律打原文表 · 路2 不看查询且 `min_hits=1` · 时间路锚点弃权。
     #   存在的理由：要回答"这次修复值多少分"，唯一干净的做法是**同一次运行内**
@@ -3664,9 +4268,9 @@ def retrieve(
     if routes_only:
         candidates, _routes_info = build_candidates_from_routes(
             query_text, filters=_filters, stats=rank_stats, q_lang=_q_lang,
-            routes=_want_routes, legacy=routes_legacy,
+            routes=_want_routes_p1, legacy=routes_legacy,
             lang_gate=routes_lang_gate, time_order=routes_time_order,
-            b2=_b2_on)
+            b2=_b2_on, qr=_qr_on, qr_signals=_qr_signals)
         if candidates:
             _cand_is_fusion = True
             phase1_stats = {"sql": len(candidates),
@@ -3765,6 +4369,9 @@ def retrieve(
         import datetime as _dt
         return _dt.date.today().isoformat()
 
+    # ★ 2026-12-08：查询级路由是否**真的**用 recency 兜了时间信号（诊断用）。
+    _qr_time_fb = False
+
     if recency is not False and _recency_cfg.get('enabled', True):
         _recency_window = query_time_window(query_text, cfg=_recency_cfg)
         if _recency_window and recency_days:
@@ -3798,6 +4405,26 @@ def retrieve(
                     _recency_gate['inside_window_before'] = None
                 _recency_window = None
                 _recency_gate['gated_off'] = True
+        # ★★ 2026-12-08：查询级路由的时间兜底（默认关，只在 `query_routing=True` 时生效）。
+        #   情形：查询里有**时间信号**（`上次/那回/当初/之前/这几天`），但
+        #   `query_time_window` 解析不出窗口（`上次` 被它**故意排除**：那是回溯指代）。
+        #   这一档以前的结果是"时间路交空表 + recency 也不加"，等于信号被整个丢掉。
+        #   现在改成 **recency 加成**：不硬编一个"最近 N 天"的窗口（那是替用户发明精度），
+        #   只把"新近的东西更可能是答案"这个弱先验轻量地加回去（权重见 `recency.*`）。
+        #   ⚠️ 位置必须在这里（闸门之后、`recency_scores` 之前），并且**必须尊重闸门**：
+        #   闸门已经明确判过"有时间词但不是在问过去 → 不加 recency"的题，本兜底不得
+        #   把它翻回来（那正是这批代码反复踩的"上面闸了、下面又漏回去"）。
+        #   所以条件是"窗口为空**且**闸门没有闸过东西"。
+        if (_qr_on and not _recency_window and not _recency_gate['gated_off']
+                and recency is not False
+                and bool(((_qr_signals or {}).get('time') or {}).get('on'))):
+            try:
+                _days = int(_recency_cfg.get('default_days') or _RECENCY_DEFAULT_DAYS)
+            except Exception:                  # noqa: BLE001
+                _days = _RECENCY_DEFAULT_DAYS
+            _recency_window = {'days': max(1, _days), 'anchor': _today_iso(),
+                               'reason': 'qr-time-signal'}
+            _qr_time_fb = True
         if _recency_window:
             _recency_map = recency_scores(candidates, _recency_window, cfg=_recency_cfg)
     elif recency is True:
@@ -3812,6 +4439,19 @@ def retrieve(
     # 开关打开时才写这块诊断（关掉 = 不多一个字段，保持旧响应形状）。
     if _recency_gate['enabled']:
         rank_stats['recency_intent_gate'] = _recency_gate
+    # ★ 2026-12-08：查询级路由的总诊断（只在开关打开时出现 —— 关掉时 rank_stats
+    #   逐字不变，这样"关掉=旧行为"是可以逐字 diff 出来的，而不是靠信任）。
+    if _qr_on:
+        rank_stats['qr'] = {
+            'enabled': True,
+            'signals': list((_qr_signals or {}).get('signals') or []),
+            'routes_phase1': list((_qr_act or {}).get('want_after') or []),
+            'routes_delivery': sorted(_want_routes),
+            'gate_delivery_fusion': bool(_QR_GATE_DELIVERY_FUSION),
+            'routes_off_by_signal': list((_qr_act or {}).get('off_by_signal') or []),
+            'time_signal_recency_fallback': bool(_qr_time_fb),
+            'time_window_reason': (_recency_window or {}).get('reason'),
+        }
 
     # ★ P0'（2026-10-24）：标目加分表 —— 只抬命中「专指标目词」的条目，不改变融合结构。
     #   ⚠️ 默认关闭（`retrieval.catalog_bonus: 0`）：两套基准实测无收益（见 B8 注释）；

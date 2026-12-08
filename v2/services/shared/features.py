@@ -70,6 +70,18 @@ DEFAULTS = {
     #        或单次调用 `retrieve(q, retrieval_b2=True)`（仅供 A/B 与测试）。
     #   回退：改回 false / 从配置删掉该键，或用 `LIBMEM_DISABLE=retrieval_b2`。
     "retrieval_b2": False,
+    # ★ 2026-12-08（查询级路由）：把「实体路/时间路开不开」从配置级下沉到**查询级**。
+    #   依据 `docs/reports/新场景基准-20261208.md` 的检索侧读数：30 题上语义 30/30、
+    #   词法 30/30，而**实体 0/30、时间 2/30** —— 四路实际只有两路在供货。
+    #   打开后：语义/词法总开；实体路只在查询里出现实体信号（引号词/英文型号/
+    #   受控词表词/款目表别名）时才开；时间路只在出现时间信号（绝对日期 + 相对词）时
+    #   才开，解析不出窗口改用 recency 加成；编目/对象词与子问题**不独立投票**，
+    #   只作为查询扩展并入词法（只加不减）。
+    #   **默认关**：关掉 = 逐字回到 2026-12-07 的生产行为（本块一行都不执行）。
+    #   打开：config.yaml `features: retrieval_query_routing: true`，
+    #        或单次调用 `retrieve(q, query_routing=True)`（仅供 A/B 与测试）。
+    #   回退：改回 false / 删掉该键，或 `LIBMEM_DISABLE=retrieval_query_routing`。
+    "retrieval_query_routing": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
