@@ -61,6 +61,15 @@ DEFAULTS = {
     # ★ 2026-12-04（WP3.1 声明优先）：写入时抽状态声明（新表 state_declarations）。
     #   默认关；开之前先跑声明抽检（单轮可判，n>=30）。
     "state_declarations": False,
+    # ★ 2026-12-08（B2 接入）：检索融合修复 —— 「每路配额 + Phase2 保留融合名次」。
+    #   依据 `docs/reports/检索AB-四路对五路-20261207.md`：留出 44 题
+    #   R@5 86.4%→88.6%、MRR 0.784→0.830、零回退（+2.2 点在 44 题上统计不成立，
+    #   只能算方向证据）。它治的是「RRF 等权被条数稀释 + Phase2 余弦洗掉词法名次」。
+    #   **默认关**：关掉 = 逐字回到 2026-12-07 的生产行为（连一个浮点加法都不多）。
+    #   打开：config.yaml `features: retrieval_b2: true`（5 秒缓存，不用重启），
+    #        或单次调用 `retrieve(q, retrieval_b2=True)`（仅供 A/B 与测试）。
+    #   回退：改回 false / 从配置删掉该键，或用 `LIBMEM_DISABLE=retrieval_b2`。
+    "retrieval_b2": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}

@@ -200,6 +200,39 @@ _FULLVEC_MAX_ROWS = 50000
 _TOPK_FINAL = 5
 _MIN_SIM_THRESHOLD = 0.15   # 低于此值视为"无有效匹配"，不进入 Final Top-N
 
+# ---------- ★ 2026-12-08：B2 融合修复（开关 `features.retrieval_b2`，**默认关**）----------
+#
+# 治的病（实测，见 `docs/reports/检索AB-四路对五路-20261207.md` 与
+# `docs/reports/生产检索评估-20261207.md` 的弱点清单）：
+#   ① RRF 号称「等权」，实际是**按条数加权**：语义路固定出 200 条、词法常常只有
+#      7~129 条、时间路 0 条。A7-002 就是典型——词法第 6 名（唯一捞到金标的一路）
+#      进 312 条融合池后被稀释到第 35 名。
+#   ② Phase2 只按余弦 + heat/count 排，**进池后名次由余弦单独决定**：结构路
+#      （词法/实体/时间）就算把条目送进池，也发不出第二声。于是"找到了但排不进前 10"。
+#
+# B2 的两处改动（**只在开关打开时生效**，关闭时连一次 list 拷贝/浮点加法都不发生）：
+#   B2-1 每路配额 `_B2_ROUTE_QUOTA`：融合前把每路名次表截到 100 条再走 RRF。
+#        → 四路在融合里的「票数」接近了，不再是"谁出得多谁说话"。
+#        实测：只做配额（B1）召回 0 收益，但把候选池从 ~300 压到 ~180（顺带省延迟）；
+#        与 B2-2 合用时 MRR 再 +0.012。所以它并进同一个开关，不单独上线。
+#   B2-2 Phase2 融合名次加分 `_B2_FUSE_WEIGHT`：
+#        score = sim + α·heat + β·count + recency + 近期 + 标目 + **w × 名次归一**
+#        名次归一 = 1 − (融合名次 − 1)/(N − 1) ∈ [0,1]（N = 进 Phase2 的候选数，
+#        融合名次 = 候选在 `build_candidates_from_routes` 输出里的下标）。
+#        → 只**加**不减：融合第 1 名最多 +0.10、最后一名 +0。余弦仍是主项（同量纲），
+#          融合名次只负责"余弦分接近时，把结构路挣来的名次还回去"。
+#        为什么用**归一化名次**而不是 RRF 原始分：RRF 分 ≈ 1/(60+rank)，量级 0.01~0.08，
+#        还随"参与融合的路数"漂移，和余弦（0~1）不同量纲，直接加权等于没加。
+#        权重敏感性（留出 44 题、开重排）：0.05 / 0.10 / 0.15 三档 R@5 与 MRR
+#        **完全一致**，所以 0.10 不是调出来的数，是实验 B 臂的原始取值。
+#
+# ⚠️ 明确**不动**：RRF 的 k=60、跨路权重、cross-encoder 重排、池 30、相似度阈值、
+#    去重、MMR、预算裁剪。B2 只改「谁进池」和「Phase2 怎么给名次」这两处。
+# ⚠️ 第二段融合（`fuse_routes`）每路只有 20 条（`routes.VEC_N/ENT_N/TIME_N/LEX_N`），
+#    本身就远小于配额 100 —— 所以配额只在**第一段（候选层）**起作用，不是漏了。
+_B2_ROUTE_QUOTA = 100
+_B2_FUSE_WEIGHT = 0.10
+
 # ---------- 进程内候选向量缓存 LRU 上限 ----------
 # 2026-09-24 加：A4 修复时顺带加 LRU。10 万行常驻 1024 维向量 ≈ 400MB，
 # 5000 是 5 倍于 Phase1 上限（1000）的余量，正常不会触发淘汰。
@@ -318,6 +351,41 @@ def _cfg_float(key: str, default: float) -> float:
         return float(v)
     except Exception:
         return default
+
+
+def b2_enabled(explicit: Optional[bool] = None) -> bool:
+    """B2 开关的最终状态：显式参数 > `features.retrieval_b2` > 默认关。
+
+    优先级与项目里其他功能开关一致（`features.enabled()` 内部已经是
+    「环境变量 LIBMEM_DISABLE 最高 > config.yaml > 代码 DEFAULTS」）。
+    读不到 features 模块（或它自己抛错）时**按关处理** —— 宁可不生效，也别误开。
+
+    Args:
+        explicit: `None` = 听配置；`True/False` = 本次调用强制（A/B 与测试用）。
+            这是「同一次运行内配对」的入口：不用改 config、不用重启，两组可以贴着跑。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        from services.shared import features
+        return bool(features.enabled("retrieval_b2"))
+    except Exception:                          # noqa: BLE001 - 开关坏了不许拖垮检索
+        return False
+
+
+def _b2_quota_lists(ranked_lists: list, quota: int = _B2_ROUTE_QUOTA) -> list:
+    """B2-1：每路名次表截到 `quota` 条，空表丢弃（顺序不变）。
+
+    与实验 `scratch/libmem-wp/retrieval-ab/ab_lib.py::rrf_fuse_ab` 的截断**逐字同一逻辑**：
+    `cut = list(lst)[:quota]`，非空才保留。只在开关打开时被调用，
+    所以关闭时**连一次 list 拷贝都不发生**（原列表直接进 `rrf_fuse`）。
+    """
+    out = []
+    for lst in ranked_lists or []:
+        cut = list(lst)[:max(1, int(quota))]
+        if cut:
+            out.append(cut)
+    return out
 
 
 def _recent_bonus(row: dict, now_ts: float) -> float:
@@ -1466,7 +1534,8 @@ def _describe_recency(window: Optional[dict], scores: dict, candidates: list) ->
 def phase2_rank(query_text: str, candidates: list[dict],
                 top_k: int = _TOPK_PHASE2, stats: Optional[dict] = None,
                 recency: Optional[dict] = None,
-                bonus_map: Optional[dict] = None) -> list[dict]:
+                bonus_map: Optional[dict] = None,
+                fuse_weight: float = 0.0) -> list[dict]:
     """Phase2：候选集内精排（向量相似度 + heat/count 加权 + **时间窗口优先**）
 
     score = sim + α·heat + β·count + recency
@@ -1478,6 +1547,15 @@ def phase2_rank(query_text: str, candidates: list[dict],
     同时又不至于把"完全不相关但很新"的内容顶到真正相关的内容前面
     （后者 sim 差一般 >0.4）。
 
+    ★ 2026-12-08 加 `fuse_weight`（B2-2，默认 0 = 逐字旧行为）：
+    候选**在入参列表里的下标**就是第一段 RRF 融合名次（`build_candidates_from_routes`
+    的输出顺序），把它线性归一到 [0,1] 后乘 `fuse_weight` 加进 score：
+        fuse = 1 − index/(N−1)，score += fuse_weight × fuse
+    只加不减、量纲与余弦相同；`0.10` 是实验 B 臂的原始权重（0.05~0.15 不敏感）。
+    为什么在**这里**加：本函数本来就是对全部候选算完分才截 top_k，所以融合名次
+    在截断**之前**就已经进入排序 —— 否则融合名次再好也进不了重排池（池 30）。
+    ⚠️ `fuse_weight <= 0`（默认）时：不多一个字段、不多一次浮点加法，与改动前逐字一致。
+
     Args:
         query_text: 用户原始 query（用于生成嵌入）
         candidates: Phase1 输出（最多百级）
@@ -1485,11 +1563,21 @@ def phase2_rank(query_text: str, candidates: list[dict],
         stats: 诊断字典；会被写入 `stats['recency']`
         recency: 已算好的 `{memory_id: 分数}`；None = 按 query 自己算一次。
             **显式传空 dict `{}` = 本次不启用**（供 A/B 对照，且不重复跑检测）。
+        fuse_weight: B2-2 融合名次权重；`0.0`（默认）= 关闭 = 旧行为。
 
     Returns: 按最终 score 排序的 top_k 条目
     """
     if not candidates:
         return []
+
+    # ★ B2-2：融合名次归一表。**必须在 `window_only` 裁剪之前**按原始 candidates 建，
+    #   否则名次会被"裁剪后的相对位置"改写（裁剪默认关，但不能留这个坑）。
+    #   `fuse_weight <= 0` 时不建表（连字典都不创建），保证关闭路径零开销。
+    _fuse_n = len(candidates)
+    _fuse_pos: dict = {}
+    if fuse_weight > 0.0:
+        _fuse_pos = {r.get('memory_id'): i for i, r in enumerate(candidates)
+                     if r.get('memory_id')}
 
     # 时间窗口：`recency={}` 表示"调用方明确要求不启用"；`None` 才会自己检测。
     window = None
@@ -1581,8 +1669,19 @@ def phase2_rank(query_text: str, candidates: list[dict],
                  + _BETA * min(1.0, count / _COUNT_NORM) + rec + recent
                  + (float((bonus_map or {}).get(mid, 0.0))))
 
+        # ★ B2-2：融合名次加分（开关关闭时 `fuse_norm` 恒 0.0，下面两个 `if` 都不进，
+        #   score 与 `_score` 与改动前**逐字相同**）。
+        fuse_norm = 0.0
+        if _fuse_pos:
+            _p = _fuse_pos.get(mid)
+            if _p is not None and _fuse_n > 1:
+                fuse_norm = 1.0 - (_p / float(_fuse_n - 1))
+
         row = dict(r)
         row["_sim"] = round(sim, 4)
+        if fuse_norm:
+            score = score + fuse_weight * fuse_norm
+            row["_fuse"] = round(fuse_norm, 4)
         row["_score"] = round(score, 4)
         if rec:
             row["_recency"] = round(rec, 4)
@@ -2808,6 +2907,7 @@ def build_candidates_from_routes(
     stats: Optional[dict] = None, q_lang: Optional[str] = None,
     routes: Optional[set] = None, legacy: bool = False,
     lang_gate: Optional[bool] = None, time_order: Optional[bool] = None,
+    b2: bool = False,
 ) -> tuple[list[dict], dict]:
     """四路各出名次表 → 裁剪到显式过滤 → RRF 融合 → 物化成候选 dict 列表。
 
@@ -2825,12 +2925,17 @@ def build_candidates_from_routes(
             与 `fuse_routes` 的 `legacy` 同义，供同运行内配对。
         lang_gate: None = 听 config `retrieval.routes_lang_gate`。
         time_order: None = 听 config `retrieval.routes_time_order`。
+        b2: **B2-1**（`features.retrieval_b2`，默认关）。True 时融合前把每路名次表
+            截到 `_B2_ROUTE_QUOTA`=100 条 —— 治「语义路 200 条把词法/实体的名次稀释掉」。
+            False（默认）= 原列表原样进 RRF，行为与改动前**逐字一致**。
 
     Returns: `(candidates, info)`
         candidates: 与 `phase1_filter` 输出**同形**的行 dict（`core_entities` 已解析），
-            顺序 = 融合名次。**空列表 = 四路全空**（或过滤裁剪后为空）→ 调用方退回旧路径。
+            顺序 = 融合名次（B2-2 的 `fuse_weight` 正是把这个顺序当"融合名次"用）。
+            **空列表 = 四路全空**（或过滤裁剪后为空）→ 调用方退回旧路径。
         info: `sema/lex/ent/time`（各 n）、`fused`、`pool`、`allowed`、
-            `route_skipped`、`fallback`、`ms`（另有 `k/pool_max/route_ms/only/...` 诊断）。
+            `route_skipped`、`fallback`、`ms`（另有 `k/pool_max/route_ms/only/...` 诊断；
+            B2 打开时多一个 `b2_quota` 诊断块，关闭时**不增加任何字段**）。
     """
     t0 = time.time()
     k = cand_per_route()
@@ -2991,6 +3096,19 @@ def build_candidates_from_routes(
         if stats is not None:
             stats['phase1_routes'] = info
         return [], info
+
+    # ★ B2-1（默认关）：融合前把每路名次表截到配额。
+    #   位置在 `only` 诊断之后 —— 诊断仍报"各路真实产出多少条"，
+    #   被截掉多少单独记在 `b2_quota` 里，两者不混。
+    if b2:
+        before_n = [len(x) for x in lists]
+        lists = _b2_quota_lists(lists)
+        if not lists:
+            # 理论上不可能（配额 >= 1 且 lists 非空），但绝不返回空池。
+            info['b2_quota'] = {'quota': _B2_ROUTE_QUOTA, 'before': before_n, 'after': []}
+        else:
+            info['b2_quota'] = {'quota': _B2_ROUTE_QUOTA, 'before': before_n,
+                                'after': [len(x) for x in lists]}
 
     from services.B4_dual_gate_retrieval.routes import rrf_fuse, RRF_K
     # 只有一路有候选时不必过 RRF（单列表的 RRF 名次与输入逐位相同，见 `rrf_fuse`）
@@ -3285,6 +3403,11 @@ def retrieve(
     #   `False` = **逐字回到改动前行为**（`phase1_filter` 全表截断 ∪ FTS 预筛，
     #             四路融合只在 Phase2 之后由 `fuse_routes` 跑一次）。这是阶段 2 唯一的总回退开关。
     routes_only: Optional[bool] = None,
+    # ★ 2026-12-08：B2 融合修复（每路配额 + Phase2 保留融合名次）。
+    #   `None` = 听 `features.retrieval_b2`（**默认 False** = 逐字回到 2026-12-07 生产行为）。
+    #   `True/False` = 本次调用强制，供**同运行内配对** A/B（不用改配置、不用重启）。
+    #   详见模块常量 `_B2_ROUTE_QUOTA` / `_B2_FUSE_WEIGHT` 上方的说明。
+    retrieval_b2: Optional[bool] = None,
 ) -> dict:
     """端到端检索管道。
 
@@ -3398,6 +3521,10 @@ def retrieve(
     #   （同一信号投两票），见后面 `legacy_fuse_skipped`。
     if routes_only is None:
         routes_only = _cfg_bool("routes_only", True)
+    # ★ 2026-12-08：B2 融合修复（默认关）。只解析一次，往下的两处（配额 / Phase2 名次）
+    #   都用这一个值 —— 不允许"配额开了、名次没开"这种半生效状态（实验证明那没有收益，
+    #   B1 单独做召回 0 变化）。
+    _b2_on = b2_enabled(retrieval_b2)
     if rerank_doc is None:
         rerank_doc = _cfg_str("rerank_doc", "auto")
     # 哪几路参与融合：`None` = 听 config（`retrieval.routes`）。
@@ -3529,12 +3656,19 @@ def retrieve(
                 'session_ids': session_ids}
     t_p1 = time.time()
     rank_stats: dict = {}
+    # ★ B2-2 的前提：**候选顺序必须是第一段 RRF 融合名次**。
+    #   只有 `routes_only=True` 且四路真的产出了候选时才成立；旧路径（SQL/FTS）
+    #   与「四路全空退回」都**不是**融合顺序 —— 那时绝不能给融合名次加权
+    #   （否则等于把"插入顺序"当名次，是假信号）。B2 打开时把这个事实如实记进诊断。
+    _cand_is_fusion = False
     if routes_only:
         candidates, _routes_info = build_candidates_from_routes(
             query_text, filters=_filters, stats=rank_stats, q_lang=_q_lang,
             routes=_want_routes, legacy=routes_legacy,
-            lang_gate=routes_lang_gate, time_order=routes_time_order)
+            lang_gate=routes_lang_gate, time_order=routes_time_order,
+            b2=_b2_on)
         if candidates:
+            _cand_is_fusion = True
             phase1_stats = {"sql": len(candidates),
                             "phase1_limit": None,
                             # 新路径没有"截断"概念：池子由 k 决定，`cap_bound` 恒 False。
@@ -3705,9 +3839,24 @@ def retrieve(
         _recency_arg = {}
     else:
         _recency_arg = None      # 旧行为：交给 phase2_rank 自己检测
+    # ★ B2-2：融合名次加分只在「候选顺序真的是融合名次」时给 —— 见上面
+    #   `_cand_is_fusion` 的说明。关闭时传 `0.0`，phase2_rank 里连名次表都不建。
+    _b2_fuse_w = _B2_FUSE_WEIGHT if (_b2_on and _cand_is_fusion) else 0.0
+    if _b2_on:
+        # 只在打开时多这个诊断块（关闭时 rank_stats 逐字不变，便于 diff 旧结果）。
+        rank_stats['b2'] = {
+            'enabled': True,
+            'quota': _B2_ROUTE_QUOTA,
+            'fuse_weight': _B2_FUSE_WEIGHT,
+            'fusion_rank_applied': bool(_b2_fuse_w > 0.0),
+            'fusion_rank_why': (None if _b2_fuse_w > 0.0 else
+                                ('routes_only_off' if not routes_only
+                                 else 'candidates_not_from_fusion')),
+        }
     ranked = phase2_rank(query_text, candidates, top_k=_phase2_topk, stats=rank_stats,
                          recency=_recency_arg,
-                         bonus_map=_catalog_bonus_map)
+                         bonus_map=_catalog_bonus_map,
+                         fuse_weight=_b2_fuse_w)
     total_ranked = len(ranked)
     # 诊断：把本轮的 top-5 id 记进闸门块 —— 开/关对照时可直接 diff 这几列。
     if _recency_gate['enabled']:
