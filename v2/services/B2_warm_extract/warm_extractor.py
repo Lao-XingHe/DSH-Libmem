@@ -35,15 +35,63 @@ _ERROR_PATTERNS = [
     "请确认后端", "未初始化", "请先配置",
 ]
 
+# ★ 2026-12-08：写入侧门槛改为环境变量可调，默认值与改前**逐字相同**（10/400/15）。
+#   为什么：自造冲突 bench（17 段）被这两条规则吃掉 14 段 —— 9 段压根没有助手、
+#   8 段只有 12~20 字的「记下了：X」回声，于是全被判成寒暄/错误回复，后面检索再准
+#   也看不到这些事实（见 docs/reports/自造冲突bench-交付层-20261208.md）。
+#   不直接改默认值的原因：放宽会放进更多寒暄/错误回复，得先能量化噪声；所以做成
+#   「生产默认不动、bench/回填用 env 放宽」，噪声抽查也在同一套口径下跑。
+_DEFAULT_MIN_USER = 10
+_DEFAULT_MIN_ASSIST = 400
+_DEFAULT_MIN_ASSIST_ERROR = 15
+
+
+def _int_env(name: str, default: int) -> int:
+    """读一个整数环境变量；缺失或非法一律回默认值（绝不因坏配置中断提炼）。"""
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _limits() -> tuple:
+    """当前生效的三条门槛：(user 短, assistant 短, 助手回复判错误)。
+
+    每次调用都重读 env —— 测试在导入后改 env 即可生效，不用 reload 模块。
+    默认值 = 改前硬编码值，所以不设 env 时生产行为不变。
+    """
+    return (_int_env("LIBMEM_WARM_MIN_USER", _DEFAULT_MIN_USER),
+            _int_env("LIBMEM_WARM_MIN_ASSIST", _DEFAULT_MIN_ASSIST),
+            _int_env("LIBMEM_WARM_MIN_ASSIST_ERROR", _DEFAULT_MIN_ASSIST_ERROR))
+
+
 def _is_error_response(text: str) -> bool:
     """检查助手回复是否属于错误/无意义回复"""
+    _min_user, _min_assist, min_assist_error = _limits()
     text_short = text[:100]
     for pattern in _ERROR_PATTERNS:
         if pattern in text_short:
             return True
-    if len(text.strip()) < 15:
+    if len(text.strip()) < min_assist_error:
         return True
     return False
+
+
+def _skip_reason(user: str, assistant: str) -> str:
+    """写入侧该不该筛掉这一轮：返回 "" = 放行，否则是规则名。
+
+    与 `extract_warm_from_date` 里的两次 continue 一一对应。抽成函数只为两件事：
+    单测能直接打；抽样脚本按**同一份口径**判断，不另抄一份规则出去走样。
+    """
+    min_user, min_assist, _ = _limits()
+    if len(user) < min_user and len(assistant) < min_assist:
+        return "short_turn"
+    if _is_error_response(assistant):
+        return "error_response"
+    return ""
 
 def _protocol_prompt(user: str, assistant: str) -> str:
     """按「模型协议」表生成 prompt；协议不可用时回退旧 prompt（绝不中断提炼）。"""
@@ -207,11 +255,14 @@ def extract_warm_from_date(date_str: str, llm) -> int:
         #   是这条规则拦下的，57 条属于"用户短 + 助手 ≥500 字"，正文合计 12.7 万字符。
         #   修法：**只在"用户短且助手也短"时才跳过**（寒暄/确认类），有实质内容就提炼。
         #   证据：eval/20261106-lis-fix/work/lead/quantify_loss.py
-        if len(user) < 10 and len(assistant) < 400:
+        # ★ 2026-12-08：门槛走 `_skip_reason`（默认 10/400/15，可用 env 放宽；
+        #   抽样/单测与这里共用同一份口径，不另抄一份规则）。
+        reason = _skip_reason(user, assistant)
+        if reason == "short_turn":
             if i % 50 == 0:
                 _eprint(f"  [{i+1}/{total}] 跳过（用户与助手都很短）")
             continue
-        if _is_error_response(assistant):
+        if reason == "error_response":
             if i % 20 == 0:
                 _eprint(f"  [{i+1}/{total}] 跳过（助手回复包含错误信息）")
             continue
