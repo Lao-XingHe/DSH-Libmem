@@ -145,6 +145,18 @@ DEFAULTS = {
     #        或单次调用 `retrieve(q, subject_gate=True)`（仅 A/B 与测试）。
     #   回退：改回 false / 删键 / `LIBMEM_SUBJECT_GATE=0` / `LIBMEM_DISABLE=subject_gate`。
     "subject_gate": False,
+    # ★ 2026-12-10（方案 C：facts 重排门控）：**只对值类查询**让重排读 facts，其余查询
+    #   重排只读 `summary + core_entities`（= 方案 A 现状）。
+    #   依据 `docs/reports/方案C-facts重排门控-20261210.md`：全量 facts 进重排时 44 题
+    #   37/37、值探针 @1 41/60；facts 不进重排时 44 题 39/40、值探针 @1 19/60 ——
+    #   收益与回退同源。门控想两边都要：值类查询（多少/是哪个/版本/阈值/路径/开关/
+    #   许可/几…，或"直接把值当查询"短片段）恢复 facts，语义类查询保持方案 A。
+    #   **默认关**：关掉 = 方案 A 的现状（facts 不进重排，只进 FTS），交付逐字不变。
+    #   打开：config.yaml `features: rerank_facts_gate: true`（5 秒缓存，不用重启），
+    #        或 env `LIBMEM_RERANK_FACTS_GATE=1`（进程级最高优先；=0 强制关），
+    #        或单次调用 `retrieve(q, rerank_facts_gate=True)`（仅 A/B 与测试）。
+    #   回退：改回 false / 删键 / `LIBMEM_RERANK_FACTS_GATE=0` / `LIBMEM_DISABLE=rerank_facts_gate`。
+    "rerank_facts_gate": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}

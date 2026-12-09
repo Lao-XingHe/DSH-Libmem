@@ -521,6 +521,9 @@ def _retrieve_and_build(req: MemoryRequest, apply_heat: bool = True
                 # 典型失败案例：`GT=21 August, 2022` 而模型答 `Yesterday` —— 它没错，是上下文没给日期。
                 "source_date": r.get("source_date") or "",
                 "time_bucket": r.get("time_bucket") or "",
+                # ★ 2026-12-10（V1.5）：来源范围（current/legacy）必须出到交付面。
+                #   检索**不按它过滤**（legacy 默认可见）；页面/调用方可据此筛选。
+                "scope": r.get("scope") or "",
             },
             confidence=round(max(0.0, min(1.0, raw_conf)), 3),
             has_deeper=bool(r.get("content_path") and req.allow_followup),

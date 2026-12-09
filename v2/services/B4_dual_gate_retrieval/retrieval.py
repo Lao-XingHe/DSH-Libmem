@@ -646,6 +646,146 @@ def subject_gate_enabled(explicit: Optional[bool] = None) -> bool:
         return False
 
 
+# ---------- ★ 2026-12-10：facts 重排门控（开关 `features.rerank_facts_gate`，**默认关**）----------
+#
+# ## 治的病（沙箱实测，见 `docs/reports/方案C-facts重排门控-20261210.md`）
+#   全量 facts（1211 条记忆 / 2483 条事实）有两个互相矛盾的读数，且**同源**：
+#     * 44 题留出集：重排能看到 facts 时 **37/37**，看不到时 **39/40**（零回退）；
+#     * 值探针 60 条（直接拿 facts 的 value 当查询）：重排能看到 facts 时 **41/56/56**，
+#       看不到时 **19/34/39**（@1 差 22 条）。
+#   机制是同一个：facts 拼进重排文本后，**值类查询**靠它对准了参数值，**语义类查询**被
+#   "事实串"（subject attribute value date）带偏 —— 后者在 44 题上表现为 3 掉 2 涨。
+#   方案 A（facts 一律不进重排）选了零回退那一侧，代价是把值探针的 +22 全丢了。
+#
+# ## 本块做什么（只改"重排这一环读到哪份文本"）
+#   查询是**值类** → 重排文本 = `summary + facts + entities`（恢复方案 C 的收益面）；
+#   其他查询     → 重排文本 = `summary + entities`（= 方案 A 的现状，facts 不进重排）。
+#   facts **仍留在 FTS 索引里**（数据层，不归本开关管）→ 词法路照样能靠 facts 命中；
+#   候选向量也仍按 `_candidate_text()`（摘要+实体）算 —— 本开关不碰向量、不碰候选池。
+#
+# ## 为什么只裁"重排文本"，不裁候选向量/全库矩阵
+#   候选向量与 `_build_fullvec_matrix()` 是**进程级缓存**（按 `(行数, 写纪元)` 与文本
+#   hash 缓存，缓存键里没有"口径"这一维）。按查询逐次切换文本会让全库矩阵在两种口径间
+#   抖动、语义路结果不可复现。重排文本**每次调用现拼**、不缓存，是唯一能安全做
+#   "按查询分流"的那一层。→ 本开关的语义是：值类查询把 facts 从"索引证据"升回
+#   "重排证据"，不是让 facts 在库里消失。
+#
+# ## 值类判定（两条，任一命中即算；见 `value_query_hits()`）
+#   ① **词面**：查询含 `_VALUE_QUERY_WORDS` 里的词（多少/是哪个/版本/阈值/路径/开关/许可/几…）。
+#   ② **值形状**：查询**没有疑问标记**（？/吗/呢/怎么/为什么/哪些/什么/谁/是否/来着/哪/几/多少…）
+#      且是**值片段**（长度 ≤ 14 字，或含数字/英文/路径符号/计量单位；总长 ≤ 40）——
+#      典型是直接把一个值/短语当查询（`200行/25KB`、`data/cold_vault/`、`每轮对话结束自动追加`）。
+#   ② 是必需的，不是锦上添花：60 条值探针里 **0 条**含 ① 的词，只按 ① 判会把全部探针判成
+#   "非值类"，facts 一条都进不了重排，@1 就回落到 19/60（= 方案 A 口径）。
+#
+# ## 三条纪律
+#   ① **默认关**：`features.rerank_facts_gate=false`（缺省）时 `_rerank_docs()` 走原路径，
+#      重排文本与方案 A **逐字相同**（facts 不进重排）。
+#   ② **只减不猜**：不改候选、不改排序池、不改交付条数，只决定重排看哪份文本。
+#   ③ **可观测**：开关打开时 `rank_stats["rerank_facts_gate"]` 记 `value_query/rule/words/
+#      shape` —— 诊断时能直接看出"这条查询为什么读了 facts"。
+#
+# ## 回滚
+#   `features.rerank_facts_gate=false` / 删键 / `LIBMEM_RERANK_FACTS_GATE=0` /
+#   `LIBMEM_DISABLE=rerank_facts_gate` → 立刻回到方案 A（秒级，不用重建索引）。
+
+_RERANK_FACTS_GATE_ENV = "LIBMEM_RERANK_FACTS_GATE"
+_RERANK_FACTS_GATE_RULE_ENV = "LIBMEM_FACTS_GATE_RULE"
+
+# ① 词面：问值/问版本/问阈值/问路径/问开关/问许可…（用户口径原话：多少/是什么/版本/阈值/
+#    路径/开关/许可/哪个/几）。"几"单字足够：它只在数量/次数/时间间隔的语境里出现。
+_VALUE_QUERY_WORDS = (
+    "多少", "多大", "多久", "多远", "几", "哪个", "哪一", "哪几", "哪层",
+    "是什么", "叫什么", "是啥", "啥", "版本", "阈值", "路径", "开关",
+    "许可", "端口", "型号", "编号",
+)
+# ② 值形状：没有疑问标记 + 短片段（或含数字/英文/路径/单位这类"值标记"）。
+#    为什么不是"只要无疑问标记"：那样任何陈述句查询（更别提一大段话）都会被判成值类。
+_QUESTION_MARKS = (
+    "？", "?", "吗", "呢", "怎么", "为什么", "如何", "哪些", "什么", "谁",
+    "是否", "有没有", "来着", "哪", "几", "多少",
+)
+_VALUE_SHAPE_MAX_CHARS = 40      # 超过这个长度一律不算"值片段"
+_VALUE_SHAPE_SHORT_CHARS = 14    # 片段长度（边界实测 12~16 都能覆盖 60/60 条值探针）
+_VALUE_SHAPE_MARKER = re.compile(r"[0-9A-Za-z_/\\.~`'\"=<>≥≤+%:：，,、（）()\[\]{}#\-—]")
+_VALUE_SHAPE_UNITS = ("KB", "MB", "GB", "TB", "%", "token", "Token", "行", "字", "次",
+                      "天", "月", "年", "分钟", "秒", "小时", "篇", "条", "个", "级")
+# 规则档位：word = 只按词面；shape = 只按值形状；word+shape = 默认（两条任一命中）。
+_VALUE_QUERY_RULES = ("word", "word+shape", "shape")
+
+
+def rerank_facts_gate_enabled(explicit: Optional[bool] = None) -> bool:
+    """facts 重排门控的最终状态：显式参数 > `LIBMEM_RERANK_FACTS_GATE` > 配置。
+
+    优先级与 `subject_gate_enabled` / `lex_union_enabled` 一致：
+      1. `explicit`（True/False）—— 单次调用强制，供同运行内 A/B（不读环境/配置）；
+      2. 环境变量 `LIBMEM_RERANK_FACTS_GATE`（1/true/yes/on 开，0/false/no/off 关；
+         其它值不认，继续往下走）；
+      3. `features.rerank_facts_gate`（config.yaml，5 秒缓存）—— 持久选择，**默认 False**。
+
+    读不到 features 模块（或它自己抛错）时**按关处理** —— 关着就是方案 A 的现状。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    raw = (os.environ.get(_RERANK_FACTS_GATE_ENV) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    try:
+        from services.shared import features
+        return bool(features.enabled("rerank_facts_gate"))
+    except Exception:                          # noqa: BLE001 - 开关坏了不许拖垮检索
+        return False
+
+
+def _value_query_rule() -> str:
+    """判定档位（`LIBMEM_FACTS_GATE_RULE`，缺省 `word+shape`）。
+
+    为什么留这个环境变量：沙箱要能量"只按词面/只按值形状"各值多少分，否则报告里
+    "② 是必需的那条"就只是断言。生产只认缺省档，不暴露到 config。
+    """
+    raw = (os.environ.get(_RERANK_FACTS_GATE_RULE_ENV) or "").strip().lower()
+    return raw if raw in _VALUE_QUERY_RULES else "word+shape"
+
+
+def value_query_hits(query_text: str, rule: Optional[str] = None) -> dict:
+    """值类判定（**只此一处**，闸门与诊断共用同一份结果）。
+
+    返回 `{value_query, rule, words, question_marks, shape}`：
+      * `words`：命中的词面词（按 `_VALUE_QUERY_WORDS` 顺序，去重后原样列出）；
+      * `question_marks`：命中的疑问标记 —— 有它就说明"这是一句问句"，交给词面判；
+      * `shape`：值形状是否成立（无疑问标记 + 长度 ≤ 40）。
+    `rule` 不传时读 `LIBMEM_FACTS_GATE_RULE`（缺省 `word+shape`）。
+    """
+    q = (query_text or "").strip()
+    rule = rule or _value_query_rule()
+    words, seen = [], set()
+    for w in _VALUE_QUERY_WORDS:
+        if w in q and w not in seen:
+            seen.add(w)
+            words.append(w)
+    marks = [m for m in _QUESTION_MARKS if m in q]
+    # 值片段：短（≤14 字）或含值标记（数字/英文/路径符号/计量单位）—— 两者都要无疑问标记。
+    short_fragment = 0 < len(q) <= _VALUE_SHAPE_SHORT_CHARS
+    has_marker = bool(_VALUE_SHAPE_MARKER.search(q)) or any(u in q for u in _VALUE_SHAPE_UNITS)
+    shape = ((not marks) and 0 < len(q) <= _VALUE_SHAPE_MAX_CHARS
+             and (short_fragment or has_marker))
+    if rule == "word":
+        hit = bool(words)
+    elif rule == "shape":
+        hit = bool(shape)
+    else:
+        hit = bool(words) or bool(shape)
+    return {"value_query": bool(hit), "rule": rule, "words": words,
+            "question_marks": marks, "shape": bool(shape)}
+
+
+def is_value_query(query_text: str, rule: Optional[str] = None) -> bool:
+    """查询是不是"问值"（True = 重排该看 facts）。"""
+    return value_query_hits(query_text, rule)["value_query"]
+
+
 def _coerce_facts(raw) -> list:
     """把一行的 `facts` 收成 list[dict]；坏数据/空 → []（绝不因 facts 拖垮检索）。
 
@@ -820,11 +960,26 @@ def _facts_text(r: dict) -> str:
 
 
 def _candidate_text(r: dict) -> str:
-    """候选条目用于生成向量/重排的文本（摘要 + facts + 核心实体），全流程唯一入口。
+    """候选条目用于生成向量/重排的文本（摘要 + 核心实体），全流程唯一入口。
 
-    ★ 2026-12-08：加 facts。依据 `docs/reports/90验收-20261208.md`：重排只看
-    `summary+entities` 时冲突 bench 17/21；重排能看到 facts 后 21/21 @10。
-    facts 为空（生产当前全部为空）时与改前逐字一致。
+    ★ 2026-12-10（方案 A，用户拍板）：**facts 只进 FTS/索引文本，不进重排文本**。
+      列入选理由：全量 facts 进重排后 44 题 @5 从 39 掉到 37（回退 2 题），
+      而值探针 @1 从 20 涨到 41 —— 收益与回退同源（都是「重排看到 facts」）。
+      改成 summary+entities 后 44 题回到 39/40；facts 仍由 B3 的 FTS 索引承载
+      （`_facts_index_text`），词法路照样能命中参数值。
+      回滚到「facts 进重排」只需把 `_facts_text(r)` 加回这一行。
+    """
+    return ((r.get("summary") or "") + " "
+            + " ".join(r.get("core_entities") or [])).strip()
+
+
+def _candidate_text_with_facts(r: dict) -> str:
+    """`summary + facts + entities` —— 2026-12-08 口径的候选文本（方案 C 专用）。
+
+    只在 `features.rerank_facts_gate` 打开**且查询是值类**时，由 `_rerank_docs()` 拿来
+    当重排文本（= 值类查询恢复"重排能看到 facts"这一收益）。除此之外全流程仍走
+    `_candidate_text()`（摘要+实体），所以本函数**不影响向量、不影响索引**。
+    facts 为空时它与 `_candidate_text()` 只差一个空格。
     """
     return ((r.get("summary") or "") + " " + _facts_text(r) + " "
             + " ".join(r.get("core_entities") or [])).strip()
@@ -2852,7 +3007,8 @@ def _rerank_status() -> dict:
             'batch_chars': _RERANK_BATCH_CHARS}
 
 
-def _rerank_docs(head: list, doc_source: str = 'auto') -> list:
+def _rerank_docs(head: list, doc_source: str = 'auto',
+                 query_text: str = '', facts_gate: Optional[bool] = None) -> list:
     """重排这一环该拿**哪份文本**去评（V1.3 增量 1，2026-09-30）。
 
     * `auto`（**生产默认**）：`_candidate_text` = `summary + core_entities`。
@@ -2870,6 +3026,13 @@ def _rerank_docs(head: list, doc_source: str = 'auto') -> list:
 
     ⚠️ `raw` 走的是索引时存好的 `head`，**不在热路径上现读冷库** ——
     重排池 30 条/查询，现读就是每查询 30 次扫盘。
+
+    ★ 2026-12-10（方案 C，`features.rerank_facts_gate`，**默认关**）：
+    开关打开且 `query_text` 是**值类查询**（`is_value_query()`）时，`auto` 改用
+    `_candidate_text_with_facts()` —— 让重排重新看到 facts（值探针的收益面）；
+    其他查询仍用 `_candidate_text()`（摘要+实体，= 方案 A 现状）。
+    `facts_gate=None` 时按 `rerank_facts_gate_enabled()` 解析；显式 False 一律走现状。
+    ⚠️ `raw` 分支不受本开关影响（原文本来就没有 facts 段）。
     """
     if doc_source == 'raw':
         try:
@@ -2879,7 +3042,11 @@ def _rerank_docs(head: list, doc_source: str = 'auto') -> list:
             heads = {}
     else:
         heads = {}
-    return [((heads.get(it.get('memory_id')) or _candidate_text(it) or '')
+    gate_on = (rerank_facts_gate_enabled() if facts_gate is None
+               else bool(facts_gate))
+    use_facts = bool(gate_on) and is_value_query(query_text)
+    text_fn = _candidate_text_with_facts if use_facts else _candidate_text
+    return [((heads.get(it.get('memory_id')) or text_fn(it) or '')
              [:_RERANK_DOC_CHARS]) for it in head]
 
 
@@ -2887,7 +3054,8 @@ def rerank_top(query_text: str, ranked: list, pool: int,
                stats: Optional[dict] = None, doc_source: str = 'auto',
                recency_map: Optional[dict] = None,
                recency_pool_first: bool = True,
-               bonus_map: Optional[dict] = None) -> list:
+               bonus_map: Optional[dict] = None,
+               facts_gate: Optional[bool] = None) -> list:
     """用 cross-encoder 重排 ``ranked[:pool]``，返回整体重排后的列表。
 
     尾部（``ranked[pool:]``）保持原序接在后面 —— 后续 `budget_clip` 是**保序截断**，
@@ -2922,7 +3090,15 @@ def rerank_top(query_text: str, ranked: list, pool: int,
                 reordered_for_pool = True
 
     head = ranked[:pool]
-    docs = _rerank_docs(head, doc_source)
+    # ★ 2026-12-10（方案 C）：门控只在重排文本这一环生效；关着时 `facts_gate=False`
+    #   让 `_rerank_docs()` 走 `_candidate_text()`（与改动前逐字相同）。
+    docs = _rerank_docs(head, doc_source, query_text=query_text,
+                        facts_gate=facts_gate)
+    if stats is not None and rerank_facts_gate_enabled(facts_gate):
+        try:
+            stats["rerank_facts_gate"] = value_query_hits(query_text)
+        except Exception:                      # noqa: BLE001 - 诊断坏了不许拖垮检索
+            pass
     _t0 = time.time()
     scores = _rerank_scores(query_text, docs)
     _ms = round((time.time() - _t0) * 1000, 1)
@@ -4484,6 +4660,13 @@ def retrieve(
     #   facts 条目去掉；无 facts 的条目、无主体信号的查询**一律不动**。
     #   详见模块内「检索侧主体过滤」那一块（规则、否定窗、误杀兜底都在那里）。
     subject_gate: Optional[bool] = None,
+    # ★ 2026-12-10（方案 C）：facts 重排门控（`features.rerank_facts_gate` / env
+    #   `LIBMEM_RERANK_FACTS_GATE`，**默认 False**）。`None` = 听环境/配置；
+    #   `True/False` = 本次调用强制（同运行内配对 A/B 用，不读环境/配置）。
+    #   打开后：**值类查询**的重排文本恢复 `summary + facts + entities`，其他查询
+    #   仍是 `summary + entities`（= 方案 A 现状）。facts 始终留在 FTS 索引里。
+    #   详见模块内「facts 重排门控」那一块的规则、指标与回滚说明。
+    rerank_facts_gate: Optional[bool] = None,
 ) -> dict:
     """端到端检索管道。
 
@@ -5193,7 +5376,8 @@ def retrieve(
         try:
             ranked = rerank_top(query_text, ranked, rerank_pool, stats=rank_stats,
                                 doc_source=rerank_doc, recency_map=_recency_map,
-                                bonus_map=_catalog_bonus_map)
+                                bonus_map=_catalog_bonus_map,
+                                facts_gate=rerank_facts_gate_enabled(rerank_facts_gate))
             total_ranked = len(ranked)
         except Exception as error:  # noqa: BLE001 - 旁路增强失败绝不能拖垮检索
             rank_stats["rerank_error"] = f"{type(error).__name__}: {error}"

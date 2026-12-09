@@ -41,6 +41,32 @@ def _get_db_path() -> str:
         return p
 
 
+def scope_for_path(content_path: str) -> str:
+    """来源范围（V1.5，2026-12-10 用户拍板）：只做筛选，不过滤检索。
+
+    * `content_path` 含 `shufang-os`  → `legacy`（旧工程 4–7 月那批）
+    * 含 `dsh-libmem`                 → `current`
+    * 其他/空                         → `""`（不猜）
+
+    同一份规则被三处复用：写入时算列、读侧 NULL 兜底、页面筛选。
+    `memories.scope` 可空，存量库由 `ensure_schema()` 补列；新写入由
+    `rows_from_memories()` 调用本函数，所以代码恢复旧版后也不会出现 NULL。
+    """
+    p = str(content_path or "")
+    if "shufang-os" in p:
+        return "legacy"
+    if "dsh-libmem" in p:
+        return "current"
+    return ""
+
+
+def _with_scope(row: dict) -> dict:
+    """读侧兜底：`scope` 列为空（老库/新写入未带）时按 content_path 现算。"""
+    if isinstance(row, dict) and not row.get("scope"):
+        row["scope"] = scope_for_path(row.get("content_path"))
+    return row
+
+
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -226,8 +252,8 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
          (memory_id, layer, content_path, summary, task_type, session_id,
           time_bucket, core_entities, emotional_tone, source_weight,
           token_peaks, heat, count, confidence, created_at, updated_at, data_sovereignty,
-          relations, source_date, has_l3, facts, raw_excerpt)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          relations, source_date, has_l3, facts, raw_excerpt, scope)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(memory_id) DO UPDATE SET
              content_path   = excluded.content_path,
              summary        = excluded.summary,
@@ -244,7 +270,9 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
              source_date    = excluded.source_date,
              has_l3         = excluded.has_l3,
              facts          = excluded.facts,
-             raw_excerpt    = excluded.raw_excerpt
+             raw_excerpt    = excluded.raw_excerpt,
+             -- V1.5：scope 由写入侧按 content_path 兜底；空值不覆盖已有值
+             scope          = COALESCE(NULLIF(excluded.scope, ''), memories.scope)
          -- 刻意**不**更新的列：heat / count / updated_at（B4·B5 运行时状态，
          -- 且 updated_at 是衰减基准时间）、layer（B5 派生）、data_sovereignty（数据主权）
          """
@@ -296,6 +324,8 @@ def _upsert_sql(guard: bool) -> str:
     # token_peaks / has_l3 保持原语义（0 是有效值，不是"空"）
     sets.append("token_peaks = excluded.token_peaks")
     sets.append("has_l3 = excluded.has_l3")
+    # V1.5：scope 空值不覆盖已有值（新写入在 rows_from_memories 里已按 content_path 算好）
+    sets.append("scope = COALESCE(NULLIF(excluded.scope, ''), memories.scope)")
 
     if key:
         sql = _MEMORY_UPSERT_SQL.split("ON CONFLICT(memory_id) DO UPDATE SET", 1)[0]
@@ -360,6 +390,8 @@ def rows_from_memories(memories: list[dict]) -> list[tuple]:
             #   写入 '[]' / ''（空值保护会保留库里旧值），FTS 也不读它们。
             json.dumps(m.get("facts") or [], ensure_ascii=False),
             m.get("raw_excerpt") or "",
+            # ★ 2026-12-10（V1.5）：scope 由 content_path 机械兜底（不猜来源）
+            m.get("scope") or scope_for_path(m.get("content_path", "")),
         ))
     return rows
 
@@ -397,6 +429,7 @@ def insert_memory(
         now, now, "app",
         "[]", "", 0,  # relations, source_date, has_l3 —— 内容字段，后续可 UPSERT 更新
         "[]", "",  # facts, raw_excerpt —— features.warm_facts；默认关时恒为空
+        scope_for_path(content_path),  # V1.5 scope：按 content_path 机械兜底
     )
     conn = get_conn()
     try:
@@ -661,6 +694,7 @@ def phase1_filter(
     results = []
     for r in rows:
         row = dict(r)
+        row = _with_scope(row)          # V1.5：老库无 scope 列/值为空时按 content_path 兜底
         try:
             row["core_entities"] = json.loads(row.get("core_entities") or "[]")
         except Exception:
@@ -1467,7 +1501,7 @@ def get_by_id(memory_id: str) -> Optional[dict]:
             "SELECT * FROM memories WHERE memory_id=?", (memory_id,)
         ).fetchone()
         if row:
-            return dict(row)
+            return _with_scope(dict(row))
         return None
     finally:
         conn.close()
@@ -1499,7 +1533,7 @@ def get_by_ids(memory_ids: list) -> list[dict]:
                     row["core_entities"] = []
                 if not isinstance(row["core_entities"], list):
                     row["core_entities"] = []
-                out.append(row)
+                out.append(_with_scope(row))
     finally:
         conn.close()
     return out

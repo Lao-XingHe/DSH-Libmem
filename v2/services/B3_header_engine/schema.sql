@@ -44,8 +44,17 @@ CREATE TABLE IF NOT EXISTS memories (
     --     facts      = JSON 数组 [{subject,attribute,value,date,source_quote}]，最多 5 条
     --     raw_excerpt= 原文关键句（≤300 字，逐字），**只落库给重排读，不进 FTS**
     facts           TEXT,                            -- JSON 数组；NULL = 没抽/开关关
-    raw_excerpt     TEXT                             -- 原文摘录（逐字，≤300 字），不进索引
+    raw_excerpt     TEXT,                            -- 原文摘录（逐字，≤300 字），不进索引
+    -- ★ 2026-12-10（V1.5 全量迁移，用户拍板）：来源范围，**只做筛选、不过滤检索**。
+    --   `legacy` = content_path 含 shufang-os（旧工程 4–7 月那批，392 条）
+    --   `current`= content_path 含 dsh-libmem（1180 条）
+    --   可空：存量库由 `ensure_schema()` 自动 ALTER 补上；新写入由
+    --   `rows_from_memories()` 按 content_path 兜底计算，读侧 NULL 时也按同一规则兜底。
+    scope           TEXT
 );
+
+-- 页面按来源筛选（默认不筛；legacy 不隐藏）
+CREATE INDEX IF NOT EXISTS idx_memories_scope       ON memories(scope);
 
 -- Phase1 过滤核心索引（WHERE 组合条件）
 -- 10 万行规模下复合索引是 Phase1 从全表扫 → 索引扫的关键。
