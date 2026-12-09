@@ -41,29 +41,53 @@ def _get_db_path() -> str:
         return p
 
 
+#: `memories.scope` 的三个合法值（2026-12-10 修订：显式三态，空串不再是合法值）。
+SCOPE_CURRENT = "current"
+SCOPE_LEGACY = "legacy"
+SCOPE_UNKNOWN = "unknown"
+SCOPE_STATES = (SCOPE_CURRENT, SCOPE_LEGACY, SCOPE_UNKNOWN)
+
+
 def scope_for_path(content_path: str) -> str:
-    """来源范围（V1.5，2026-12-10 用户拍板）：只做筛选，不过滤检索。
+    """来源范围（V1.5，2026-12-10 修订）：显式规则，三态，**永不返回空串**。
 
     * `content_path` 含 `shufang-os`  → `legacy`（旧工程 4–7 月那批）
     * 含 `dsh-libmem`                 → `current`
-    * 其他/空                         → `""`（不猜）
+    * 其他 / 空                       → `unknown`（不猜）
 
-    同一份规则被三处复用：写入时算列、读侧 NULL 兜底、页面筛选。
-    `memories.scope` 可空，存量库由 `ensure_schema()` 补列；新写入由
-    `rows_from_memories()` 调用本函数，所以代码恢复旧版后也不会出现 NULL。
+    为什么从「不含 `dsh-libmem` 就返回空」改成 `unknown`：旧规则把部署路径
+    耦合进了语义 —— 1.5 实验台/迁移沙箱的数据根是 `scratch/lab15`，新写入的
+    `scope` 全部落成空串，页面上「空」与「未知来源」被混成同一个东西，三态
+    只剩两态。改成显式三态后：空值只可能是历史遗留，读侧统一兜底成三态之一，
+    写侧也不再写 NULL/空串。
+
+    同一份规则被三处复用：写入时算列、读侧兜底、页面筛选/体检统计。
     """
     p = str(content_path or "")
     if "shufang-os" in p:
-        return "legacy"
+        return SCOPE_LEGACY
     if "dsh-libmem" in p:
-        return "current"
-    return ""
+        return SCOPE_CURRENT
+    return SCOPE_UNKNOWN
+
+
+def normalize_scope(scope, content_path: str = "") -> str:
+    """把「库里的值 + `content_path`」合成三态之一（读/写/体检共用）。
+
+    库里已是三态之一（空白/大小写归一后）就用它 —— 显式写入的范围优先；
+    否则按 `scope_for_path()` 兜底。**永不返回空串/NULL**，这样页面与统计
+    不需要再猜「空」是什么意思。
+    """
+    s = str(scope or "").strip().lower()
+    if s in SCOPE_STATES:
+        return s
+    return scope_for_path(content_path)
 
 
 def _with_scope(row: dict) -> dict:
-    """读侧兜底：`scope` 列为空（老库/新写入未带）时按 content_path 现算。"""
-    if isinstance(row, dict) and not row.get("scope"):
-        row["scope"] = scope_for_path(row.get("content_path"))
+    """读侧兜底：统一走 `normalize_scope()`（空/NULL/脏值 → 三态之一）。"""
+    if isinstance(row, dict):
+        row["scope"] = normalize_scope(row.get("scope"), row.get("content_path"))
     return row
 
 
@@ -248,6 +272,18 @@ def ensure_schema(db_path: Optional[str] = None) -> dict:
 #
 #   * 温层有值  → 覆盖（新提炼出来的行会带来真实会话 id）；
 #   * 温层空/NULL → **保留库里的值**（`NULLIF` 把空串折成 NULL，`COALESCE` 再兜底）。
+# ★ 2026-12-10（V1.5 修订）：scope 的 UPSERT 语义。
+#   `unknown` 是「不知道」，不是「知道了但为空」——所以它**不许覆盖**已有的
+#   current/legacy；双方都不知道时写 `unknown`（而不是 NULL/空串）。
+#   为什么用 CASE 而不是 COALESCE(NULLIF(...))：旧写法在「excluded.scope='unknown'、
+#   memories.scope='current'」时会把已知范围降级成 unknown，属于静默丢信息。
+_SCOPE_UPSERT = (
+    "scope = CASE "
+    "WHEN excluded.scope IN ('current', 'legacy') THEN excluded.scope "
+    "WHEN memories.scope IN ('current', 'legacy') THEN memories.scope "
+    "ELSE 'unknown' END"
+)
+
 _MEMORY_UPSERT_SQL = """INSERT INTO memories
          (memory_id, layer, content_path, summary, task_type, session_id,
           time_bucket, core_entities, emotional_tone, source_weight,
@@ -271,8 +307,8 @@ _MEMORY_UPSERT_SQL = """INSERT INTO memories
              has_l3         = excluded.has_l3,
              facts          = excluded.facts,
              raw_excerpt    = excluded.raw_excerpt,
-             -- V1.5：scope 由写入侧按 content_path 兜底；空值不覆盖已有值
-             scope          = COALESCE(NULLIF(excluded.scope, ''), memories.scope)
+             -- V1.5：scope 三态兜底；unknown 不覆盖已知值，双方都不知道才写 unknown
+             """ + _SCOPE_UPSERT + """
          -- 刻意**不**更新的列：heat / count / updated_at（B4·B5 运行时状态，
          -- 且 updated_at 是衰减基准时间）、layer（B5 派生）、data_sovereignty（数据主权）
          """
@@ -324,8 +360,8 @@ def _upsert_sql(guard: bool) -> str:
     # token_peaks / has_l3 保持原语义（0 是有效值，不是"空"）
     sets.append("token_peaks = excluded.token_peaks")
     sets.append("has_l3 = excluded.has_l3")
-    # V1.5：scope 空值不覆盖已有值（新写入在 rows_from_memories 里已按 content_path 算好）
-    sets.append("scope = COALESCE(NULLIF(excluded.scope, ''), memories.scope)")
+    # V1.5：scope 三态兜底（unknown 不覆盖已知值；见 `_SCOPE_UPSERT` 说明）
+    sets.append(_SCOPE_UPSERT)
 
     if key:
         sql = _MEMORY_UPSERT_SQL.split("ON CONFLICT(memory_id) DO UPDATE SET", 1)[0]
@@ -390,8 +426,9 @@ def rows_from_memories(memories: list[dict]) -> list[tuple]:
             #   写入 '[]' / ''（空值保护会保留库里旧值），FTS 也不读它们。
             json.dumps(m.get("facts") or [], ensure_ascii=False),
             m.get("raw_excerpt") or "",
-            # ★ 2026-12-10（V1.5）：scope 由 content_path 机械兜底（不猜来源）
-            m.get("scope") or scope_for_path(m.get("content_path", "")),
+            # ★ 2026-12-10（V1.5 修订）：scope 三态显式兜底 —— 空值写 `unknown`，
+            #   不再写 NULL/空串（读侧 normalize_scope 也不返回空）。
+            normalize_scope(m.get("scope"), m.get("content_path", "")),
         ))
     return rows
 
@@ -429,7 +466,7 @@ def insert_memory(
         now, now, "app",
         "[]", "", 0,  # relations, source_date, has_l3 —— 内容字段，后续可 UPSERT 更新
         "[]", "",  # facts, raw_excerpt —— features.warm_facts；默认关时恒为空
-        scope_for_path(content_path),  # V1.5 scope：按 content_path 机械兜底
+        normalize_scope("", content_path),  # V1.5 scope：按 content_path 三态兜底（空→unknown）
     )
     conn = get_conn()
     try:

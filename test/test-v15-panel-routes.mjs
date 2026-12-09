@@ -112,6 +112,7 @@ function makeService (mode = {}) {
   const entryItem = {
     memory_id: 'm2',
     summary: '用户改用极空间 Z4。',
+    scope: 'current',
     source_date: '2026-01-02',
     task_type: '决策',
     layer: 'cold',
@@ -143,7 +144,7 @@ function makeService (mode = {}) {
             items: [{
               memory_id: 'm2',
               summary: '用户改用极空间 Z4。',
-              header: { task_type: '决策', source_date: '2026-01-02', score: 0.82 },
+              header: { task_type: '决策', source_date: '2026-01-02', score: 0.82, scope: 'legacy' },
             }],
             dimension: { child: 'A1' },
           }
@@ -158,6 +159,7 @@ function makeService (mode = {}) {
             ok: true,
             measuredAt: '2026-12-09T19:10:00+08:00',
             facts: { total: 1569, withFacts: 0, emptyArray: 10, nullRows: 1559, invalid: 0 },
+            scope: { current: 1177, legacy: 392, unknown: 0 },
             status: { table: false, rows: 0, current: 0, superseded: 0, edges: 0, edgesTable: false, conflicts: 0 },
             declarations: { table: true, rows: 6, edges: 2, note: '1.4 旧声明层' },
             fts: {
@@ -249,6 +251,8 @@ check('注册了 1.5 的三条只读路由', () => {
     assert.equal(s.json.mounted, false)
     assert.equal(s.json.facts.total, 0)
     assert.equal(s.json.status.table, false)
+    // 旧进程降级结构也要字段齐全（P1-1：scope 三态不能因为接口不可用就缺键）
+    assert.deepEqual(s.json.scope, { current: 0, legacy: 0, unknown: 0 })
     return String(s.json.error).slice(0, 40)
   })
 
@@ -268,6 +272,9 @@ check('注册了 1.5 的三条只读路由', () => {
     assert.equal(se.json.indexReady, false)
     assert.equal(se.json.items[0].facts, undefined)
     assert.equal(se.json.items[0].ref, '')
+    // 旧桥缺 memory_index_entry：降级成 1.4 字段，但 header（含 scope）仍是检索层给的
+    assert.equal(se.json.items[0].scope, 'legacy')
+    assert.equal(se.json.items[0].header.scope, 'legacy')
     return `items=${se.json.items.length} indexReady=${se.json.indexReady}`
   })
 }
@@ -282,6 +289,8 @@ check('注册了 1.5 的三条只读路由', () => {
     assert.equal(r.json.status.table, false)
     assert.equal(r.json.fts.summary.orphans, 51)
     assert.equal(r.json.fts.raw.orphans, 46)
+    // P1-1：三态分布原样透传（不是页面自己编的）
+    assert.deepEqual(r.json.scope, { current: 1177, legacy: 392, unknown: 0 })
     return `facts 0/1569 · 孤儿 ${r.json.fts.summary.orphans + r.json.fts.raw.orphans}`
   })
 }
@@ -295,6 +304,7 @@ check('注册了 1.5 的三条只读路由', () => {
     assert.equal(one.json.items[0].status, 'current')
     assert.equal(one.json.items[0].facts.length, 1)
     assert.equal(one.json.items[0].char_start, 4120)
+    assert.equal(one.json.items[0].scope, 'current')
     return `${one.json.items[0].status} · ${one.json.items[0].ref}`
   })
 
@@ -325,7 +335,11 @@ check('注册了 1.5 的三条只读路由', () => {
     assert.equal(it.ref, 'D:/vault/2025-08-14.jsonl')
     assert.equal(it.char_start, 4120)
     assert.equal(it.superseded_note, '另有旧值：群晖 NAS（2025-08-14 已作废）')
-    return `status=${it.status} facts=${it.facts.length}`
+    // P1-1：scope 来自索引层（entry 的 current），同时 header 整段不再被剥掉
+    assert.equal(it.scope, 'current')
+    assert.equal(it.header && it.header.scope, 'legacy')
+    assert.equal(it.header.task_type, '决策')
+    return `status=${it.status} facts=${it.facts.length} scope=${it.scope}`
   })
 
   const call = service.calls.filter((c) => c.name === 'memory_index_entry').pop()

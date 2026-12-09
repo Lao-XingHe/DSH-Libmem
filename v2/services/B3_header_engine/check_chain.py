@@ -38,9 +38,50 @@ V2 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, V2)
 sys.path.insert(0, os.path.join(V2, 'services'))
 
-COLD = os.path.join(V2, 'data', 'cold_vault')
-WARM = os.path.join(V2, 'data', 'warm')
-DB = os.path.join(V2, 'data', 'index', 'header.db')
+
+def data_paths() -> dict:
+    """三层路径（**跟随 `SHUFANG_DATA_DIR` / config.yaml**，2026-12-10 P2-1）。
+
+    为什么不再硬编码 `<repo>/v2/data`：1.5 实验台/迁移沙箱把数据根换成
+    `scratch/lab15` 时，体检仍去读仓库的 `v2/data` —— 报出来的是一套**别的库**
+    的读数（实测 lab 冷库是空的，体检却报「冷库 1234 行 / 59 天」，看起来自洽，
+    其实两个库）。体检是**只读**的，但"读错库"比读不到更坏。
+
+    解析优先级：
+      1. `services.shared.config.loader.get_config()` 的 `paths.*`
+         （它已经把 `SHUFANG_DATA_DIR` 作为 BASE_DIR 重算成 `<base>/data/*`，
+         与写入/索引/FTS 用的是同一份来源）；
+      2. `SHUFANG_DATA_DIR` 直接兜底（`<env>/data` 或 `<env>` 本身就是 data 根）；
+      3. 最后才是仓库内的 `v2/data`（老行为，保证裸跑 `python -m
+         services.B3_header_engine.check_chain` 仍可用）。
+    """
+    try:
+        from services.shared.config.loader import get_config
+        paths = (get_config() or {}).get("paths") or {}
+        cold = str(paths.get("cold_vault") or "")
+        warm = str(paths.get("warm_dir") or "")
+        index = str(paths.get("index_dir") or "")
+        if cold and warm and index:
+            return {"cold": cold, "warm": warm, "db": os.path.join(index, "header.db"),
+                    "source": "config"}
+    except Exception:                    # noqa: BLE001 - 配置读不到就退回环境变量
+        pass
+
+    env_dir = str(os.environ.get("SHUFANG_DATA_DIR") or "").strip()
+    if env_dir:
+        root = env_dir
+        if os.path.exists(os.path.join(env_dir, "data", "index", "header.db")):
+            root = os.path.join(env_dir, "data")
+        return {"cold": os.path.join(root, "cold_vault"),
+                "warm": os.path.join(root, "warm"),
+                "db": os.path.join(root, "index", "header.db"),
+                "source": "env"}
+
+    root = os.path.join(V2, "data")
+    return {"cold": os.path.join(root, "cold_vault"),
+            "warm": os.path.join(root, "warm"),
+            "db": os.path.join(root, "index", "header.db"),
+            "source": "repo-default"}
 
 
 def _load_jsonl(path: str) -> list[dict]:
@@ -80,16 +121,21 @@ def check_chain(today: str | None = None) -> dict:
         today: 仅供参考的回显（不看它做判断），便于报告里写清"哪一天数的"。
 
     Returns:
-        `{"ok": bool, "counts": {...}, "problems": [...], "legacy": {...}, "checked_at": str}`
+        `{"ok": bool, "checked_at": str, "paths": {...}, "counts": {...},
+          "problems": [...], "legacy": {...}}`
+        `paths` 是本次实际读的三层路径（跟随 `SHUFANG_DATA_DIR` / config.yaml，
+        2026-12-10 P2-1 起不再硬编码 `v2/data`；读数对不上先看这里）。
     """
     import datetime
     import sqlite3
 
     problems: list[str] = []
     counts: dict = {}
+    paths = data_paths()
+    cold_dir, warm_dir, db_path = paths["cold"], paths["warm"], paths["db"]
 
     # ---- 冷库 ----
-    cold_days = _day_files(COLD)
+    cold_days = _day_files(cold_dir)
     cold_lines = 0
     cold_dup = 0
     cold_ids_by_day: dict[str, set] = {}
@@ -116,7 +162,7 @@ def check_chain(today: str | None = None) -> dict:
         problems.append(f'冷库有 {cold_dup} 行重复写入（user+assistant 双同）—— 写入侧幂等可能失效')
 
     # ---- 温层 ----
-    warm_days = _day_files(WARM)
+    warm_days = _day_files(warm_dir)
     warm_refs: dict[str, set] = {}
     warm_entries = 0
     warm_no_cold = 0
@@ -149,7 +195,22 @@ def check_chain(today: str | None = None) -> dict:
     counts['cold_unrefined'] = pending
 
     # ---- 索引 ----
-    conn = sqlite3.connect(DB)
+    if not os.path.exists(db_path):
+        # ⚠️ 不能直接 sqlite3.connect：它会给不存在的路径**建一个空库**，
+        #    然后 `SELECT ... FROM memories` 抛 no such table，报错信息还以为是库坏了。
+        return {
+            'ok': False,
+            'checked_at': datetime.datetime.now().isoformat(timespec='seconds'),
+            'paths': paths,
+            'counts': {'cold_days': len(cold_days), 'cold_lines': cold_lines,
+                       'cold_dup': cold_dup, 'warm_days': len(warm_days),
+                       'warm_entries': warm_entries, 'warm_no_cold': warm_no_cold,
+                       'cold_unrefined': pending, 'index_rows': 0, 'index_orphan': 0,
+                       'index_legacy': 0, 'index_dup': 0, 'index_empty': 0},
+            'problems': [f'索引库不存在：{db_path}'],
+            'legacy': {'index_legacy_rows': 0, 'note': '索引库不存在，无法对账'},
+        }
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute('SELECT memory_id, summary, source_date FROM memories').fetchall()
     index_rows = len(rows)
@@ -195,6 +256,9 @@ def check_chain(today: str | None = None) -> dict:
     return {
         'ok': not problems,
         'checked_at': datetime.datetime.now().isoformat(timespec='seconds'),
+        # ★ 2026-12-10（P2-1）：把「这次读的是哪三层」一起返回 —— 读数对不上时
+        #   第一件事就是确认有没有读错库（实验台踩过）。
+        'paths': paths,
         'counts': counts,
         'problems': problems,
         'legacy': {'index_legacy_rows': legacy,

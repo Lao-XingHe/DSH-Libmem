@@ -54,16 +54,24 @@ def _fact(subject, attribute, value, date, quote="原文证据"):
 
 
 def _seed(db, tmp):
-    raw_path = os.path.join(tmp, "2025-08-14.jsonl")
-    with open(raw_path, "w", encoding="utf-8") as fh:
-        fh.write('{"x":1}\n')
+    # ★ 2026-12-10（P1-3）：scope 三态要有真实路径可验 —— m1 走旧工程目录（legacy）、
+    #   m2 走当前插件目录（current）、m3/m4 走实验台式路径（unknown）。
+    legacy_dir = os.path.join(tmp, "shufang-os", "backend", "data", "cold_vault")
+    current_dir = os.path.join(tmp, "dsh-libmem", "v2", "data", "cold_vault")
+    os.makedirs(legacy_dir)
+    os.makedirs(current_dir)
+    legacy_path = os.path.join(legacy_dir, "2025-08-14.jsonl")
+    current_path = os.path.join(current_dir, "2026-01-02.jsonl")
+    for path in (legacy_path, current_path):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"x":1}\n')
     rows = [
         {"memory_id": "m1", "summary": "用户把存储方案定成群晖 NAS。",
-         "task_type": "决策", "source_date": "2025-08-14", "content_path": raw_path,
+         "task_type": "决策", "source_date": "2025-08-14", "content_path": legacy_path,
          "facts": [_fact("我", "存储方案", "群晖 NAS", "2025-08-14", "最后选了群晖 NAS。")],
          "raw_excerpt": "最后选了群晖 NAS。"},
         {"memory_id": "m2", "summary": "用户改用极空间 Z4。",
-         "task_type": "决策", "source_date": "2026-01-02", "content_path": raw_path,
+         "task_type": "决策", "source_date": "2026-01-02", "content_path": current_path,
          "facts": [_fact("我", "存储方案", "极空间 Z4", "2026-01-02", "换成了极空间 Z4。")]},
         {"memory_id": "m3", "summary": "抽了但没有留下三元组。",
          "task_type": "其他", "source_date": "2026-01-03", "facts": []},
@@ -104,6 +112,15 @@ def _seed(db, tmp):
 
 
 def main():
+    # ---- 版本号与 package.json 同源（P2-3：页头/桥/包三处一个数）----
+    with open(os.path.join(HERE, "..", "package.json"), encoding="utf-8") as fh:
+        pkg = json.load(fh)
+    ok("SERVICE_VERSION 与 package.json 同源",
+       T.SERVICE_VERSION == f"LibMem/{pkg['version']}（书房 OS 内核）",
+       f"{T.SERVICE_VERSION} vs {pkg['version']}")
+    ok("_plugin_version() 与 package.json 一致",
+       T._plugin_version() == pkg["version"], f"{T._plugin_version()} vs {pkg['version']}")
+
     # ---- 7 之前：开关名单必须与 DEFAULTS 同步（否则 /libmem/flags 会误报「进程旧」）----
     for key in T.V15_FLAGS:
         ok(f"1.5 开关 {key} 在 features.DEFAULTS 里", key in features.DEFAULTS)
@@ -120,6 +137,8 @@ def main():
     ok("空库：facts 字段齐全",
        set(st["facts"]) == {"total", "withFacts", "emptyArray", "nullRows", "invalid"},
        st["facts"])
+    ok("空库：scope 三态字段齐全且全 0（P1-1）",
+       st.get("scope") == {"current": 0, "legacy": 0, "unknown": 0}, st.get("scope"))
     ok("空库：fact_status table=false（不回退旧沿革表）",
        st["status"]["table"] is False and st["status"]["rows"] == 0, st["status"])
     ok("空库：FTS 两张表 table=false",
@@ -142,6 +161,8 @@ def main():
     ok("facts.emptyArray=1", st["facts"]["emptyArray"] == 1, st["facts"])
     ok("facts.nullRows=1", st["facts"]["nullRows"] == 1, st["facts"])
     ok("facts.invalid=1（坏 JSON 单列，不冒充覆盖率）", st["facts"]["invalid"] == 1, st["facts"])
+    ok("scope 三态：legacy 1 / current 1 / unknown 3（和 = memories 5）",
+       st.get("scope") == {"legacy": 1, "current": 1, "unknown": 3}, st.get("scope"))
     ok("status 行数=2", st["status"]["table"] and st["status"]["rows"] == 2, st["status"])
     ok("status current=1 / superseded=1",
        st["status"]["current"] == 1 and st["status"]["superseded"] == 1, st["status"])
@@ -156,7 +177,9 @@ def main():
     ok("entry m2：facts 一条且逐字引文在",
        len(e2["facts"]) == 1 and e2["facts"][0]["source_quote"] == "换成了极空间 Z4。",
        e2["facts"])
-    ok("entry m2：ref 就是 content_path", e2["ref"].endswith("2025-08-14.jsonl"), e2["ref"])
+    ok("entry m2：ref 就是 content_path", e2["ref"].endswith("2026-01-02.jsonl"), e2["ref"])
+    ok("entry m2：scope=current（写侧按 content_path 三态兜底）",
+       e2["scope"] == "current", e2.get("scope"))
     ok("entry m2：char_start 来自 items 表", e2["char_start"] == 4120, e2["char_start"])
     ok("entry m2：has_raw=true", e2["has_raw"] is True, e2["has_raw"])
     ok("entry m2：superseded_note 与 G2 同款",
@@ -166,10 +189,32 @@ def main():
     e1 = T.memory_index_entry("m1")["items"][0]
     ok("entry m1：status=superseded", e1["status"] == "superseded", e1["status"])
     ok("entry m1：没有现行行时不乱加说明", e1["superseded_note"] == "", e1["superseded_note"])
+    ok("entry m1：scope=legacy（旧工程目录）", e1["scope"] == "legacy", e1.get("scope"))
 
     e4 = T.memory_index_entry("m4")["items"][0]
     ok("坏 JSON：facts 回 []（不抛）", e4["facts"] == [], e4["facts"])
     ok("无 status 行：显式 unknown", e4["status"] == "unknown", e4["status"])
+    ok("entry m4：scope=unknown（无 content_path）", e4["scope"] == "unknown", e4.get("scope"))
+
+    # ---- P1-3：写侧落库形状 ----
+    conn = S.get_conn()
+    try:
+        stored_m3 = conn.execute("SELECT scope FROM memories WHERE memory_id='m3'").fetchone()[0]
+        stored_m5 = conn.execute("SELECT scope FROM memories WHERE memory_id='m5'").fetchone()[0]
+    finally:
+        conn.close()
+    ok("新写入 scope 落 'unknown' 而不是 NULL/空串", stored_m3 == "unknown", repr(stored_m3))
+    ok("历史 NULL scope 读侧兜底成 unknown",
+       stored_m5 is None and T.memory_index_entry("m5")["items"][0]["scope"] == "unknown",
+       repr(stored_m5))
+
+    # UPSERT：unknown 是「不知道」，不许把已知的 legacy/current 降级
+    S.bulk_insert([{
+        "memory_id": "m1", "summary": "重写（路径换成实验台）", "task_type": "决策",
+        "source_date": "2025-08-14", "content_path": os.path.join(tmp, "lab15", "x.jsonl"),
+    }])
+    ok("UPSERT：unknown 不覆盖已知 legacy",
+       T.memory_index_entry("m1")["items"][0]["scope"] == "legacy")
 
     batch = T.memory_index_entry(ids=["m2", "m1", "gone"])
     ok("批量：按请求顺序、缺的跳过",

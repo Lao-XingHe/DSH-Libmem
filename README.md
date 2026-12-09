@@ -297,6 +297,32 @@ node bin/verify-libmem.mjs --check-copy
 
 ---
 
+### 1.5.5 1.5 索引层开关（facts / status / scope）与生效方式
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `features.warm_facts` | `false` | 温提炼抽 `facts[]`（三元组 + 逐字 `source_quote`），写入 `memories.facts` 并进 FTS |
+| `features.write_side_status` | `false` | 写入侧打标（G1）：同 `(subject, attribute)` 出现不同值 → 旧条 `superseded`、新条 `current`、建沿革边 |
+| `features.conflict_delivery` | `false` | 交付层加「另有旧值：X（日期 已作废）」行（G2），不删旧值 |
+| `features.delivery_k10` | `false` | `timeline` / `multi_hop` 交付 10 条，`superseded` 补一条「上一版」 |
+| `features.subject_gate` | `false` | 检索侧主体过滤：去掉明确属于别的主体的 facts |
+| `features.rerank_facts_gate` | `false` | 只对值类查询让重排读 facts（方案 C），语义类查询维持方案 A |
+
+> ⚠️ **改 `features:` 开关必须重启桥（3–5 s）才生效。**
+> 进程在启动时读一次 `config.yaml` 并缓存；`features` 侧那个 5 秒 TTL 重读的是
+> **同一份启动快照**，不会重新读文件。2026-12-10 实验台端到端实测：同一份配置，
+> 改完不重启 → 新写入 **0 条 facts**；重启后同一份配置 → **5 条**。
+> 旧文档里「5 秒热加载，不用重启」的说法**作废**，灰度/回滚都按「重启 3–5 s」算。
+
+**`scope` 三态（来源范围）**：`memories.scope` 只有三个合法值，
+`content_path` 含 `shufang-os` → `legacy`；含 `dsh-libmem` → `current`；
+其他（含实验台/沙箱目录）→ `unknown`。**空值/ NULL 一律兜底成 `unknown`**，
+读侧、写侧、`/libmem/index-status`、`/libmem/entry`、`/libmem/search` 用同一份规则；
+检索**不按 scope 过滤**（legacy 默认可见），它只用于展示与筛选。
+
+**版本**：仓库版本 `1.5.0-alpha`（`package.json` / `VERSION` / 桥自报 `SERVICE_VERSION` /
+页头同源）。生产桥在覆盖前仍自报 1.4.6 —— 这是预期的，不代表仓库版本。
+
 ## 1.6 1.4.5 产品健康层度量（2026-12-04）
 
 **一句话**：把 CHARTER 的三个真指标——**重复交代率 / 矛盾率 / 找回成本**——从"写在纸上"

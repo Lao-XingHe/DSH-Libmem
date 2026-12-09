@@ -13,7 +13,7 @@
  */
 import assert from 'node:assert/strict'
 import {
-  createApp, readyPayloads, emptyPayloads, oldProcessPayloads,
+  createApp, readyPayloads, emptyPayloads, oldProcessPayloads, PKG_VERSION,
 } from './v15-render-harness.mjs'
 
 // 页面里的 15 秒轮询会让 Node 挂住；只验证渲染，不验证定时器。
@@ -49,7 +49,7 @@ check('总览正常渲染 + 页头版本来自 status.pluginVersion', () => {
   const text = clean(ready)
   assert.ok(text.includes('自动回忆 · 决策漏斗'), '缺决策漏斗')
   assert.ok(text.includes('服务状态'), '缺服务状态')
-  assert.ok(text.includes('LibMem v1.4.6'), '页头版本不是 1.4.6')
+  assert.ok(text.includes(`LibMem v${PKG_VERSION}`), `页头版本不是 ${PKG_VERSION}`)
   assert.ok(!text.includes('v1.4.1'), '仍在硬编码 1.4.1')
   return 'overview ok'
 })
@@ -129,8 +129,8 @@ check('设置页「1.5 开关（只读）」：5 行 + 来源 + 只读说明', (
   assert.ok(text.includes('warm_facts · 来源 default'), '缺来源')
   assert.ok(text.includes('只读：改配置走 v2/config.yaml'), '缺只读说明')
   assert.ok(text.includes('插件版本') && text.includes('桥版本'), '版本没分两行')
-  assert.ok(text.includes('v1.4.6'), '插件版本不对')
-  assert.ok(text.includes('LibMem/1.4.6'), '桥版本没自报 1.4.6')
+  assert.ok(text.includes(`v${PKG_VERSION}`), '插件版本不对')
+  assert.ok(text.includes(`LibMem/${PKG_VERSION}`), `桥版本没自报 ${PKG_VERSION}`)
   assert.ok(text.includes('flags · index-status · entry'), '接口前缀没补新路由')
   return 'settings ok'
 })
@@ -165,9 +165,9 @@ check('空表场景无 undefined / NaN', () => assertNoBugs(empty, 'empty'))
 
 /* ================================================================== 旧进程 */
 const old = await (await createApp(oldProcessPayloads())).mount()
-check('旧桥 + 新插件：页头显示插件版本 1.4.6（桥版本单列）', () => {
+check(`旧桥 + 新插件：页头显示插件版本 ${PKG_VERSION}（桥版本单列）`, () => {
   const text = clean(old)
-  assert.ok(text.includes('LibMem v1.4.6'), '缺页头插件版本')
+  assert.ok(text.includes(`LibMem v${PKG_VERSION}`), '缺页头插件版本')
   return 'header ok'
 })
 await old.click('检索')
@@ -193,7 +193,7 @@ check('旧进程：设置页画「开关接口不可用」', () => {
   const text = clean(old)
   assert.ok(text.includes('开关接口不可用'), '缺开关降级')
   assert.ok(text.includes('运行期开关'), '旧区块不该消失')
-  assert.ok(text.includes('v1.4.6') && text.includes('1.4.3'), '插件/桥版本没分开显示')
+  assert.ok(text.includes(`v${PKG_VERSION}`) && text.includes('1.4.3'), '插件/桥版本没分开显示')
   return 'settings old ok'
 })
 check('旧进程场景无 undefined / NaN', () => assertNoBugs(old, 'old'))

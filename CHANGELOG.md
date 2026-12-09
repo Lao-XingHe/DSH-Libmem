@@ -3,6 +3,28 @@
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.5.0-alpha] - 2026-12-10
+
+### 修复（1.5 实验台端到端验收的阻断项）
+- **`scope` 在接口面缺失**：`memory_index_status` 新增 `scope:{current,legacy,unknown}`
+  三态分布；`memory_index_entry` 每条返回 `scope`；页面 `/libmem/search` 不再把
+  `header` 整段剥掉（透传 `scope` 与 `header`），顶层 `scope` 也随 `memory_search`
+  一起抬出来。数据层本来就有 scope，缺的是交付层。
+- **scope 兜底与部署路径耦合**：`scope_for_path()` 从「不含 `dsh-libmem` 就返回空串」
+  改成显式三态（含 `shufang-os` → `legacy`；含 `dsh-libmem` → `current`；其他 →
+  `unknown`）。新写入写 `unknown` 而不是 NULL/空串；UPSERT 时 `unknown` 不覆盖
+  已知的 current/legacy。
+- **`chain_check` 读错库**：三层路径改为跟随 `SHUFANG_DATA_DIR` / `config.yaml`，
+  不再硬编码 `<repo>/v2/data`；返回值新增 `paths` 段（读数对不上先看它），
+  索引库不存在时明确报错而不是静默建空库。
+- **版本号统一**：`package.json` / `VERSION` / `SERVICE_VERSION` / 页头 / 桥
+  统一到 `1.5.0-alpha`（仍只改仓库，生产未覆盖）。
+
+### 文档
+- **删掉「5 秒热加载」说法**：`features:` 开关读的是**进程启动时的配置快照**，
+  改 `config.yaml` 必须重启桥才生效（实测：同一份配置，重启前新写入 0 条 facts，
+  重启后 5 条）。README 与代码注释统一改为「改开关必须重启桥」。
+
 ## [1.4.6] - 2026-12-04
 
 ### 修复

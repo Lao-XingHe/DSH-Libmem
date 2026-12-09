@@ -49,7 +49,7 @@ def _plugin_version() -> str:
             return version
     except Exception:                                        # noqa: BLE001
         pass
-    return "1.4.6"
+    return "1.5.0-alpha"
 
 
 #: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；版本号跟 `package.json` 走。
@@ -709,7 +709,7 @@ def memory_search(query: str, top_k: int = 20, depth: str = "L1",
         for it in (out.get("items") or []):
             hdr = it.get("header") or {}
             for k in ("source_date", "time_bucket", "task_type", "layer",
-                      "core_entities", "heat", "count", "content_path"):
+                      "core_entities", "heat", "count", "content_path", "scope"):
                 if k in hdr and k not in it:
                     it[k] = hdr[k]
     except Exception:  # noqa: BLE001 - 抬字段失败不影响检索
@@ -1880,6 +1880,9 @@ def _index_empty_status() -> dict:
         "ok": True,
         "measuredAt": "",
         "facts": {"total": 0, "withFacts": 0, "emptyArray": 0, "nullRows": 0, "invalid": 0},
+        # ★ 2026-12-10（P1-1）：来源范围三态分布。旧版本这里**一个 scope 都不报**，
+        #   页面上看不到「这条来自 legacy 还是 current」；三态显式后空库也保证字段齐全。
+        "scope": {"current": 0, "legacy": 0, "unknown": 0},
         "status": {"table": False, "rows": 0, "current": 0, "superseded": 0,
                    "edges": 0, "edgesTable": False, "conflicts": 0},
         "declarations": {"table": False, "rows": 0, "edges": 0,
@@ -1937,11 +1940,30 @@ def _index_facts_counts(conn) -> dict:
     return out
 
 
+def _index_scope_counts(conn) -> dict:
+    """`memories.scope` 的三态分布（current / legacy / unknown，2026-12-10 P1-1）。
+
+    为什么不在 SQL 里直接 `GROUP BY scope`：老库里有空串/NULL（1.5 之前的写入），
+    直接分组会多出 `''` 这个第四态，页面上又得猜「空 = 什么」。这里每一行都过
+    `sqlite_store.normalize_scope()` —— 与写侧、读侧、`/libmem/search` **同一份规则**，
+    所以三列相加恒等于 memories 总数。
+    """
+    from services.B3_header_engine import sqlite_store as S
+
+    out = {"current": 0, "legacy": 0, "unknown": 0}
+    for row in conn.execute("SELECT scope, content_path FROM memories"):
+        scope = S.normalize_scope(row["scope"], row["content_path"])
+        out[scope] = out.get(scope, 0) + 1
+    return out
+
+
 def memory_index_status() -> dict:
     """1.5 索引层体检（**只读**）：facts 覆盖 / 状态行与边 / FTS 行与孤儿。
 
     结构见 `docs/reports/1.5二级页面-审计与原型-20261210.md` §6.2：
       * `facts`   —— memories.facts 的 total / withFacts / emptyArray / nullRows
+      * `scope`   —— 来源范围三态 `{current, legacy, unknown}`（P1-1，2026-12-10；
+                     三列之和恒等于 memories 总数，空值/NULL 兜底成 unknown）
       * `status`  —— `fact_status` 是否存在 + 行数 + 现行/已作废/冲突组 + 沿革边
       * `declarations` —— 1.4 旧声明层（与 G1 不同源，单列并标注）
       * `fts`     —— 摘要索引 / 原文索引的行数与孤儿
@@ -1962,6 +1984,8 @@ def memory_index_status() -> dict:
     try:
         # ---- facts 覆盖（非空数组 / 空数组 / NULL / 坏 JSON 分开数）----
         out["facts"] = _index_facts_counts(conn)
+        # ---- 来源范围三态（P1-1）----
+        out["scope"] = _index_scope_counts(conn)
 
         # ---- G1 状态行 ----
         if _index_table_exists(conn, "fact_status"):
@@ -2096,9 +2120,10 @@ def memory_index_entry(memory_id: str = "", ids=None) -> dict:
         memory_id: 单条 id（`/libmem/entry?id=` 用）。
         ids: 批量 id 列表（`/libmem/entry?ids=a,b,c` 用）；与 `memory_id` 合并去重。
 
-    每条返回：`memory_id / summary / source_date / task_type / layer / facts /
+    每条返回：`memory_id / summary / source_date / task_type / layer / scope / facts /
     status / superseded_note / ref / char_start / has_raw / raw_excerpt`。
 
+    * `scope` 三态显式给 `current / legacy / unknown`（P1-1，2026-12-10）；
     * `facts` 解析失败回 `[]`（坏 JSON 不能把面板打崩）；
     * `status` 三态显式给 `current / superseded / unknown`（不用 null 让界面猜）；
     * `ref` 就是 `memories.content_path`（**不是**检索面另造的字段）；
@@ -2118,7 +2143,7 @@ def memory_index_entry(memory_id: str = "", ids=None) -> dict:
         ph = ",".join("?" * len(wanted))
         rows = conn.execute(
             f"SELECT memory_id, summary, source_date, task_type, layer, "
-            f"content_path, has_l3, facts, raw_excerpt FROM memories "
+            f"content_path, has_l3, facts, raw_excerpt, scope FROM memories "
             f"WHERE memory_id IN ({ph})", wanted).fetchall()
         by_id = {str(r["memory_id"]): r for r in rows}
 
@@ -2153,6 +2178,9 @@ def memory_index_entry(memory_id: str = "", ids=None) -> dict:
                 "source_date": row["source_date"] or "",
                 "task_type": row["task_type"] or "",
                 "layer": row["layer"] or "",
+                # ★ 2026-12-10（P1-1）：来源范围（current/legacy/unknown）必须出到接口面。
+                #   用读侧同一份规则：库里值合法就用，空/NULL/脏值按 content_path 兜底。
+                "scope": S.normalize_scope(row["scope"], content_path),
                 "facts": _index_facts(row["facts"]),
                 "status": _index_memory_status(status_map, mid),
                 "superseded_note": notes.get(mid, ""),
