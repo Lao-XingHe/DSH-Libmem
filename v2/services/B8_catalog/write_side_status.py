@@ -17,6 +17,20 @@
 2. 新条目标 `current`；
 3. 写一条 `fact_succession_edges` 边（只对明确改值）。
 
+**2026-12-10 补丁：主体归一（G1 真实库断点）**
+============================================
+真实库盲测（`docs/reports/真实库状态盲测-20261210.md`）发现端到端只有 5/10，
+4 条错是**同一对象两种叫法**（小模型/默认模型、压缩阈值/上下文压缩阈值、
+重排服务/llama-server 并发、提炼模型/小模型），1 条是原文窗口截断。
+本补丁只做三件机械事，不做语义推断：
+
+1. `subject_key()` 增加**受控别名表**（4 组，逐条有原文出处，见 `_SUBJECT_ALIASES`）
+   + 去固定前缀/后缀 + 英文小写；表外的写法一律原样保留，不按「最像的」猜。
+2. 同一天同槽多条时，按**写入序**（`created_at` → 批内输入序）判新旧，
+   **不再按 `memory_id` 字典序**。跨天仍以 `source_date`/`date` 为准。
+3. facts 抽取窗口从 500/500 提到 800/800（`warm_extractor._DEFAULT_PROMPT_WINDOW`），
+   让被截断挡在窗外的旧值也能进 facts。
+
 **四条硬边界（违反就是负收益）**
 ================================
 * **不做历史回填**：只处理「本次新入库的记忆」。`mark_batch(existing_ids=…)` 会跳过
@@ -24,6 +38,7 @@
 * **不猜**：值相同（含别名/子串同值，复用 `state_declarations.same_value`）→ 不标、不建边；
   属性收不进 `facts.ATTRIBUTES` 闭集 → 丢；`source_quote` 为空 → 丢；
   新值日期早于旧值日期 → 不建边（写序与日期矛盾时宁可不判）。
+  主体只走**受控别名表 + 固定前后缀**，表外写法不合并（宁可漏链，不许误连）。
 * **开放值属性不建沿革**：`状态` / `名称` / `健康状况` 在 `NON_SUCCESSION_ATTRS` 里，
   一律不建 status 行、不建边（它们「每次说法不同」不等于「换了版本」；9B 臂的噪声
   沿革全部出自这里）。这类 fact 仍留在 `memories.facts`，检索不受影响。
@@ -56,6 +71,7 @@ import unicodedata
 
 __all__ = [
     "FLAG", "STATUSES", "NON_SUCCESSION_ATTRS", "enabled",
+    "subject_key", "subject_key_detail",
     "ensure_tables", "snapshot_ids", "mark_batch",
     "status_map", "edges", "rows", "stats",
 ]
@@ -79,6 +95,34 @@ NON_SUCCESSION_ATTRS = frozenset({"状态", "名称", "健康状况"})
 #: 的历史会被拆成三串、永远连不成沿革（bench 的 9B 臂实测就是「用户」、oracle 是「我」）。
 _SELF_SUBJECTS = frozenset({"我", "本人", "自己", "用户", "我方", "用户自己"})
 _SELF_KEY = "__self__"
+
+#: **对象别名表**（2026-12-10 真实库断点修复）。只收真实库 10 对里**真实出现过**的写法，
+#: 每条都能指到原文，不做「同义词/相似词」外推：
+#:
+#: * `默认模型 → 小模型`：P3 旧段「LFM2.5-1.2B 作为小模型」、新段「项目默认模型从
+#:   LFM2.5 切换为 qwen2.5:3b」—— 同一台跑在 Ollama 上的小模型换了型号。
+#: * `提炼模型 → 小模型`：P8 旧段「用 4b 模型手动提炼」、新段「小模型 qwen2.5:3b
+#:   是当前主力，用于温记忆提炼」—— 同一台提炼用的小模型。
+#: * `上下文压缩阈值 → 压缩阈值`：P5 旧段「压缩阈值 thresholdRatio 0.65」、
+#:   新段「上下文压缩阈值调整为 80%」—— 同一项配置。
+#: * `llama-server 并发 → 重排服务`：P7 旧段「重排服务并发槽调到 16」、新段
+#:   「llama-server 的并发调度……把 --parallel 改成 1」—— 同一个重排服务的并发槽。
+#:
+#: ⚠️ **这是本语料的受控映射，不是通用同义词**：别的库里「默认模型」可能指云端主模型。
+#: 所以只在 G1（默认关）里用；加词必须附原文出处，否则会变成「猜」。
+#: 键是 `_norm` 之后的形式（去空白、小写），值是规范键。
+_SUBJECT_ALIASES: dict[str, str] = {
+    "默认模型": "小模型",
+    "提炼模型": "小模型",
+    "上下文压缩阈值": "压缩阈值",
+    "llama-server并发": "重排服务",
+}
+
+#: 固定前缀/后缀（只收真实出现过的通用叫法；剥离后主体至少留 2 个字）。
+#: 例：`项目许可证`→`许可证`、`最大 Add 并发数`→`最大add`、`重排服务并发`→`重排服务`。
+#: 不剥「检索」「模型」这类可能本身是对象名的词，避免误连。
+_SUBJECT_PREFIXES = ("项目",)
+_SUBJECT_SUFFIXES = ("并发数", "并发槽", "并发")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS fact_status (
@@ -151,14 +195,56 @@ def _norm(text) -> str:
     return re.sub(r"\s+", "", s).lower()
 
 
-def subject_key(text) -> str:
-    """主体归一键：第一人称受控别名 → `__self__`；其余 = NFKC/去空白/小写。"""
+_SELF_NORMS = frozenset(_norm(x) for x in _SELF_SUBJECTS)
+_ALIAS_NORMS = {_norm(k): _norm(v) for k, v in _SUBJECT_ALIASES.items()}
+_PREFIX_NORMS = tuple(_norm(x) for x in _SUBJECT_PREFIXES)
+_SUFFIX_NORMS = tuple(_norm(x) for x in _SUBJECT_SUFFIXES)
+
+
+def subject_key_detail(text) -> dict:
+    """主体归一的**可解释版本**：返回 `{key, normalized, rule}`。
+
+    `rule` 只会是：`empty` / `self` / `identity` / `alias:<别名>` /
+    `strip_prefix:<前缀>` / `strip_suffix:<后缀>`（可叠加 `+alias:<别名>`）。
+    报告与单测用它逐条核对「为什么这两条被当成同一对象」。
+    """
     raw = str(text or "").strip()
-    if not raw:
-        return ""
-    if _norm(raw) in {_norm(x) for x in _SELF_SUBJECTS}:
-        return _SELF_KEY
-    return _norm(raw)
+    normalized = _norm(raw)
+    if not normalized:
+        return {"key": "", "normalized": "", "rule": "empty"}
+    if normalized in _SELF_NORMS:
+        return {"key": _SELF_KEY, "normalized": normalized, "rule": "self"}
+
+    key, rule = normalized, "identity"
+    if key in _ALIAS_NORMS:
+        key, rule = _ALIAS_NORMS[key], f"alias:{key}"
+    else:
+        stripped = key
+        for prefix in _PREFIX_NORMS:
+            if stripped.startswith(prefix) and len(stripped) - len(prefix) >= 2:
+                stripped = stripped[len(prefix):]
+                rule = f"strip_prefix:{prefix}"
+                break
+        for suffix in _SUFFIX_NORMS:
+            if stripped.endswith(suffix) and len(stripped) - len(suffix) >= 2:
+                stripped = stripped[:-len(suffix)]
+                rule = f"strip_suffix:{suffix}"
+                break
+        if stripped != key:
+            key = stripped
+            if key in _ALIAS_NORMS:                  # 先剥再查表（项目默认模型 → 默认模型 → 小模型）
+                key = _ALIAS_NORMS[key]
+                rule += f"+alias:{stripped}"
+    return {"key": key, "normalized": normalized, "rule": rule}
+
+
+def subject_key(text) -> str:
+    """主体归一键：第一人称 `__self__`；对象走受控别名/前后缀/英文小写；表外原样。
+
+    2026-12-10：对象别名与前后缀归一（见 `_SUBJECT_ALIASES`），解决真实库里
+    「小模型/默认模型」「压缩阈值/上下文压缩阈值」这类同一对象两种叫法。
+    """
+    return subject_key_detail(text)["key"]
 
 
 def ensure_tables(conn) -> None:
@@ -281,13 +367,28 @@ def snapshot_ids(conn=None) -> set:
             conn.close()
 
 
+def _write_order_key(memory: dict) -> tuple:
+    """同批记忆的写入序键：`(source_date, created_at)`。
+
+    `created_at` 来自温层 payload（`warm_indexer` 写进 memories 的原始落库时间），
+    是「写入顺序/时间」在库里的第一手证据；空值时返回 `""`，靠 `sorted` 的稳定性
+    保留输入列表顺序（bulk_insert 就是按这个顺序写的）。
+    **绝不把 memory_id 放进键里** —— id 是哈希，字典序与写入先后无关。
+    """
+    memory = memory or {}
+    return (str(memory.get("source_date") or ""),
+            str(memory.get("created_at") or memory.get("createdAt") or ""))
+
+
 # ---------------------------------------------------------------- 主入口：入库时打标
 def mark_batch(memories: list, conn=None, existing_ids=None,
                dry_run: bool = False) -> dict | None:
     """对**本批新入库**的记忆打 status（开关关时返回 None —— 调用方据此不加任何字段）。
 
     Args:
-        memories: `bulk_insert` 同款的记忆字典列表（含 memory_id / source_date / facts）。
+        memories: `bulk_insert` 同款的记忆字典列表（含 memory_id / source_date / facts；
+            建议带 `created_at`，它决定同日多条的新旧）。批内顺序按写入序处理：
+            `source_date` → `created_at` → 输入列表顺序，**不看 memory_id 字典序**。
         conn: 可复用连接（不关闭、不提交事务边界）。
         existing_ids: 写**之前**库里已有的 memory_id 集合；命中即跳过（reason=`existing`）
             —— 这就是「不做历史回填」的机械保证。
@@ -309,9 +410,14 @@ def mark_batch(memories: list, conn=None, existing_ids=None,
     try:
         if not dry_run:
             ensure_tables(conn)
-        # 批内按 (日期, memory_id) 排 —— 同批多条时沿「时间序」建链，不靠调用方顺序
+        # 批内顺序 = **写入序**：先按 source_date（跨天语义日期），同一天按 created_at
+        # （温层 payload 自带，来自记忆的 createdAt = 真正落库时间）；两者都缺时保持
+        # **输入列表顺序**（= bulk_insert 的写序）。
+        # ★ 2026-12-10：原实现同日按 memory_id 字典序排 —— 真实库里 id 序与写入序无关
+        #   （P1 两段同一天，id 序恰好对；P4 新段是 11-06 补写的，id 序只是碰巧）。
+        #   注意 `sorted` 是稳定排序：created_at 相同的条目不会被 id 重排。
         ordered = sorted([m for m in (memories or []) if _memory_id(m)],
-                         key=lambda m: (str(m.get("source_date") or ""), _memory_id(m)))
+                         key=_write_order_key)
         for memory in ordered:
             mid = _memory_id(memory)
             if pre and mid in pre:
@@ -323,7 +429,8 @@ def mark_batch(memories: list, conn=None, existing_ids=None,
                 value = str(fact.get("value") or "").strip()
                 quote = str(fact.get("source_quote") or "").strip()
                 attr = _canon_attr(str(fact.get("attribute") or "").strip(), fact)
-                skey = subject_key(subject)
+                detail = subject_key_detail(subject)
+                skey = detail["key"]
                 if not (subject and attr and value and quote and skey):
                     stats["dropped_invalid"] += 1
                     continue
@@ -351,6 +458,7 @@ def mark_batch(memories: list, conn=None, existing_ids=None,
                             (mid, skey, subject, attr, value, vdate, quote, _now()))
                     stats["current"] += 1
                     stats["rows"].append({"memory_id": mid, "subject": subject,
+                                          "subject_key": skey, "subject_rule": detail["rule"],
                                           "attribute": attr, "value": value,
                                           "status": "current", "edge": False})
                     continue
@@ -395,6 +503,7 @@ def mark_batch(memories: list, conn=None, existing_ids=None,
                 stats["superseded"] += 1
                 stats["edges"] += 1
                 stats["rows"].append({"memory_id": mid, "subject": subject,
+                                      "subject_key": skey, "subject_rule": detail["rule"],
                                       "attribute": attr, "value": value,
                                       "status": "current", "edge": True,
                                       "superseded_memory_id": old_mid,

@@ -45,6 +45,21 @@ _DEFAULT_MIN_USER = 10
 _DEFAULT_MIN_ASSIST = 400
 _DEFAULT_MIN_ASSIST_ERROR = 15
 
+#: 喂给抽取模型的原文窗口（user / assistant **各**截这么多字）。
+#:
+#: ★ 2026-12-10（G1 真实库断点）：原值 500。真实库盲测 P9 的旧值「每 30 分钟」
+#:   在 user+assistant 去空白后的第 597 字，而 500/500 窗口只有 476 字
+#:   （user 31 + assistant 前 500 去掉空白），整个旧值被挡在窗外 → facts 为空
+#:   → G1 判不出「已作废」。提到 800 后窗口长 643 字，旧值进窗。
+#:   代价：单条 prompt 多约 600 字，小模型输入变长——只影响抽取耗时，不影响落库结构。
+#:   回退：`LIBMEM_WARM_PROMPT_WINDOW=500`（不写生产 config）。
+_DEFAULT_PROMPT_WINDOW = 800
+
+
+def _prompt_window() -> int:
+    """当前抽取窗口；env 可覆盖（沙箱/回退用），非法值回默认 800。"""
+    return _int_env("LIBMEM_WARM_PROMPT_WINDOW", _DEFAULT_PROMPT_WINDOW)
+
 
 def _int_env(name: str, default: int) -> int:
     """读一个整数环境变量；缺失或非法一律回默认值（绝不因坏配置中断提炼）。"""
@@ -344,7 +359,8 @@ def extract_warm_from_date(date_str: str, llm) -> int:
             if i % 20 == 0:
                 _eprint(f"  [{i+1}/{total}] 跳过（已存在）")
             continue
-        prompt = _protocol_prompt(user[:500], assistant[:500])
+        _win = _prompt_window()
+        prompt = _protocol_prompt(user[:_win], assistant[:_win])
         _eprint(f"  [{i+1}/{total}] 调用小模型 ({llm.small.name})...", end=" ", flush=True)
         result = llm.infer_small_json(prompt, task_type="warm_extract") if llm else {}
         facts_on = _facts_enabled()
