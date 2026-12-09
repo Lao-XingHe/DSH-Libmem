@@ -35,8 +35,25 @@ for _p in (_V2, _SERVICES):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-#: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；改名时只改这一处。
-SERVICE_VERSION = "LibMem/1.4.3（书房 OS 内核）"
+def _plugin_version() -> str:
+    """插件版本：优先读插件根目录的 `package.json`（**单一真源**），读不到退回内置值。
+
+    为什么不再写死：1.4.x 时页头 1.4.1 / 桥 1.4.3 / 插件 1.4.6 三个数同时存在，
+    用户看到的版本取决于打开的是哪个面。桥自报的版本必须跟插件包一致。
+    """
+    try:
+        root = os.path.dirname(_V2)                      # <plugin>/v2 → <plugin>
+        with open(os.path.join(root, "package.json"), encoding="utf-8") as fh:
+            version = str((json.load(fh) or {}).get("version") or "").strip()
+        if version:
+            return version
+    except Exception:                                        # noqa: BLE001
+        pass
+    return "1.4.6"
+
+
+#: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；版本号跟 `package.json` 走。
+SERVICE_VERSION = f"LibMem/{_plugin_version()}（书房 OS 内核）"
 
 
 # ---------------------------------------------------------------------------
@@ -1733,9 +1750,21 @@ def features_status() -> dict:
 
     排查"为什么这个功能没生效"先看它：环境变量 `LIBMEM_DISABLE` 优先级最高，
     会盖过 config.yaml，而且不看这里根本发现不了。
+
+    ★ 2026-12-10（1.5 二级页面）：额外报 1.5 五开关的 `expected/loaded/missing`，
+    让 `/libmem/flags` 能区分「开关关着」与「进程是旧代码」。旧进程不跑这段代码、
+    不会返回这三个字段 —— 宿主侧保留自己的五开关名单作兜底（见 `lib/panel.js`）。
     """
     from services.shared import features
-    return {"ok": True, "flags": features.all_flags()}
+    flags = features.all_flags()
+    missing = [key for key in V15_FLAGS if key not in flags]
+    return {
+        "ok": True,
+        "flags": flags,
+        "expected": list(V15_FLAGS),
+        "loaded": not missing,
+        "missing": missing,
+    }
 
 
 def see_also_stats() -> dict:
@@ -1826,6 +1855,423 @@ def memory_state_stats() -> dict:
     """沿革表体检：多少条记录、多少条被取代、多少个作品有真正的沿革链。"""
     from services.B8_catalog import succession as _succ
     return _succ.stats()
+
+
+# ---------------------------------------------------------------------------
+# ★ 2026-12-10（1.5 二级页面接线）：索引层只读面 —— facts / status / FTS
+# ---------------------------------------------------------------------------
+# 为什么放在后端而不是让界面拼 SQL：
+#   界面（`lib/client.js` / `assets/panel.js`）不该碰库，也不该知道「表不存在时怎么办」。
+#   这里把「空表 / 坏 JSON / 表没建」全翻译成**结构稳定的字段**，界面只负责画。
+#   三个函数里只有 `memory_fts_rebuild` 会写库，且默认 dry_run（只报数）。
+#
+# 为什么状态只读 `fact_status`、不去读 `succession_v2`：
+#   后者是 1.4 的旧沿革表（1069 行），不是 G1 的写入侧打标；拿它充数会让界面显示
+#   「G1 已生效」的假象（审计报告 §8 风险 3）。
+V15_FLAGS = ("warm_facts", "write_side_status", "conflict_delivery",
+             "delivery_k10", "subject_gate")
+
+_INDEX_FACTS_LIMIT = 5
+
+
+def _index_empty_status() -> dict:
+    """`memory_index_status` 的空结构（表全不存在时也保证字段齐全）。"""
+    return {
+        "ok": True,
+        "measuredAt": "",
+        "facts": {"total": 0, "withFacts": 0, "emptyArray": 0, "nullRows": 0, "invalid": 0},
+        "status": {"table": False, "rows": 0, "current": 0, "superseded": 0,
+                   "edges": 0, "edgesTable": False, "conflicts": 0},
+        "declarations": {"table": False, "rows": 0, "edges": 0,
+                         "note": "1.4 旧声明层，与 G1 不同源"},
+        "fts": {
+            "summary": {"table": False, "rows": 0, "memories": 0, "orphans": 0},
+            "raw": {"table": False, "rows": 0, "meta": 0, "metaTable": False,
+                    "orphans": 0},
+        },
+    }
+
+
+def _index_table_exists(conn, name: str) -> bool:
+    try:
+        return bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone())
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def _index_facts_counts(conn) -> dict:
+    """`memories.facts` 的四种状态分开数：非空数组 / 空数组 / NULL / 坏 JSON。
+
+    为什么用 `json_valid` 而不是「非空字符串」：坏 JSON 在界面上**没有任何可校验的
+    三元组**，把它算进「有 facts」会让覆盖率虚高、让用户以为提炼生效了。SQLite 的
+    JSON1 在 3.38+ 内置；万一没有，退回文本口径（此时 `invalid` 记 0）。
+    """
+    out = {"total": 0, "withFacts": 0, "emptyArray": 0, "nullRows": 0, "invalid": 0}
+    try:
+        out["total"] = int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+    except Exception:                                        # noqa: BLE001
+        return out
+    try:
+        out["withFacts"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE facts IS NOT NULL "
+            "AND json_valid(facts) AND json_type(facts)='array' "
+            "AND json_array_length(facts) > 0").fetchone()[0])
+        out["emptyArray"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE facts IS NOT NULL "
+            "AND json_valid(facts) AND json_type(facts)='array' "
+            "AND json_array_length(facts) = 0").fetchone()[0])
+        out["invalid"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE facts IS NOT NULL "
+            "AND TRIM(facts) <> '' AND NOT json_valid(facts)").fetchone()[0])
+    except Exception:                                        # noqa: BLE001 - 没有 JSON1
+        out["withFacts"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE facts IS NOT NULL "
+            "AND TRIM(facts) NOT IN ('', '[]')").fetchone()[0])
+        out["emptyArray"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories "
+            "WHERE TRIM(COALESCE(facts, '')) = '[]'").fetchone()[0])
+    out["nullRows"] = int(conn.execute(
+        "SELECT COUNT(*) FROM memories WHERE facts IS NULL").fetchone()[0])
+    return out
+
+
+def memory_index_status() -> dict:
+    """1.5 索引层体检（**只读**）：facts 覆盖 / 状态行与边 / FTS 行与孤儿。
+
+    结构见 `docs/reports/1.5二级页面-审计与原型-20261210.md` §6.2：
+      * `facts`   —— memories.facts 的 total / withFacts / emptyArray / nullRows
+      * `status`  —— `fact_status` 是否存在 + 行数 + 现行/已作废/冲突组 + 沿革边
+      * `declarations` —— 1.4 旧声明层（与 G1 不同源，单列并标注）
+      * `fts`     —— 摘要索引 / 原文索引的行数与孤儿
+
+    **表不存在就回 `table:false`**，不回退去读 `succession_v2` 充数。
+    """
+    import datetime
+    from services.B3_header_engine import sqlite_store as S
+
+    out = _index_empty_status()
+    out["measuredAt"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    conn = None
+    try:
+        conn = S.get_conn()
+    except Exception as error:                               # noqa: BLE001
+        return {**out, "ok": False, "error": f"读不到 header.db：{error}"}
+
+    try:
+        # ---- facts 覆盖（非空数组 / 空数组 / NULL / 坏 JSON 分开数）----
+        out["facts"] = _index_facts_counts(conn)
+
+        # ---- G1 状态行 ----
+        if _index_table_exists(conn, "fact_status"):
+            out["status"]["table"] = True
+            for status, n in conn.execute(
+                    "SELECT status, COUNT(*) FROM fact_status GROUP BY status"):
+                if str(status) in ("current", "superseded"):
+                    out["status"][str(status)] = int(n)
+            out["status"]["rows"] = out["status"]["current"] + out["status"]["superseded"]
+            out["status"]["conflicts"] = int(conn.execute(
+                "SELECT COUNT(*) FROM ("
+                "  SELECT subject_key, attribute FROM fact_status"
+                "  GROUP BY subject_key, attribute"
+                "  HAVING SUM(status='current') > 0 AND SUM(status='superseded') > 0"
+                ")").fetchone()[0])
+        if _index_table_exists(conn, "fact_succession_edges"):
+            out["status"]["edgesTable"] = True
+            out["status"]["edges"] = int(conn.execute(
+                "SELECT COUNT(*) FROM fact_succession_edges").fetchone()[0])
+
+        # ---- 1.4 旧声明层（单列，标注不同源）----
+        if _index_table_exists(conn, "state_declarations"):
+            out["declarations"]["table"] = True
+            out["declarations"]["rows"] = int(conn.execute(
+                "SELECT COUNT(*) FROM state_declarations").fetchone()[0])
+        if _index_table_exists(conn, "declaration_edges"):
+            out["declarations"]["edges"] = int(conn.execute(
+                "SELECT COUNT(*) FROM declaration_edges").fetchone()[0])
+
+        # ---- FTS 摘要索引 ----
+        if _index_table_exists(conn, "memories_fts"):
+            out["fts"]["summary"]["table"] = True
+            out["fts"]["summary"]["rows"] = int(conn.execute(
+                "SELECT COUNT(*) FROM memories_fts").fetchone()[0])
+            out["fts"]["summary"]["memories"] = out["facts"]["total"]
+            out["fts"]["summary"]["orphans"] = int(conn.execute(
+                "SELECT COUNT(*) FROM memories_fts "
+                "WHERE rowid NOT IN (SELECT rowid FROM memories)").fetchone()[0])
+        # ---- FTS 原文索引 ----
+        if _index_table_exists(conn, "memories_fts_raw"):
+            out["fts"]["raw"]["table"] = True
+            out["fts"]["raw"]["rows"] = int(conn.execute(
+                "SELECT COUNT(*) FROM memories_fts_raw").fetchone()[0])
+        if _index_table_exists(conn, "memories_raw_meta"):
+            out["fts"]["raw"]["metaTable"] = True
+            out["fts"]["raw"]["meta"] = int(conn.execute(
+                "SELECT COUNT(*) FROM memories_raw_meta").fetchone()[0])
+            out["fts"]["raw"]["orphans"] = int(conn.execute(
+                "SELECT COUNT(*) FROM memories_raw_meta "
+                "WHERE memory_id NOT IN (SELECT memory_id FROM memories)").fetchone()[0])
+        return out
+    finally:
+        try:
+            conn.close()
+        except Exception:                                    # noqa: BLE001
+            pass
+
+
+def _index_facts(raw, limit: int = _INDEX_FACTS_LIMIT) -> list:
+    """条目上的 facts（可能是 JSON 字符串）；坏 JSON / 非数组 / 非 dict 一律丢掉。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except Exception:                                    # noqa: BLE001
+            return []
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for fact in raw:
+        if not isinstance(fact, dict):
+            continue
+        out.append({
+            "subject": fact.get("subject"),
+            "attribute": fact.get("attribute"),
+            "value": fact.get("value"),
+            "date": fact.get("date"),
+            "source_quote": fact.get("source_quote"),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _index_memory_status(status_map: dict, memory_id: str) -> str:
+    """一条记忆的三态：有现行就算现行（与 G2 同一口径），否则看有没有已作废。"""
+    rows = status_map.get(memory_id) or []
+    statuses = {str(r.get("status") or "") for r in rows}
+    if "current" in statuses:
+        return "current"
+    if "superseded" in statuses:
+        return "superseded"
+    return "unknown"
+
+
+def _index_superseded_notes(conn, status_map: dict, memory_ids: list) -> dict:
+    """给「有现行行」的条目拼 G2 同款说明：`另有旧值：X（YYYY-MM-DD 已作废）`。
+
+    只读 `fact_status`，**不看 `conflict_delivery` 开关** —— 面板要看的是状态原貌，
+    开关只决定交付排序与说明行加不加（审计报告 §8 风险 4）。
+    """
+    out: dict = {}
+    for mid in memory_ids:
+        rows = status_map.get(mid) or []
+        current = [r for r in rows if str(r.get("status") or "") == "current"]
+        if not current:
+            continue
+        parts = []
+        for row in current:
+            try:
+                olds = conn.execute(
+                    "SELECT value, value_date FROM fact_status "
+                    "WHERE subject_key=? AND attribute=? AND status='superseded' "
+                    "AND superseded_by=?",
+                    (row.get("subject_key"), row.get("attribute"), mid)).fetchall()
+            except Exception:                                # noqa: BLE001
+                olds = []
+            for old in olds:
+                value = str(old["value"] or "").strip()
+                if not value:
+                    continue
+                day = str(old["value_date"] or "").strip() or "日期不明"
+                parts.append(f"另有旧值：{value}（{day} 已作废）")
+        if parts:
+            out[mid] = "；".join(list(dict.fromkeys(parts))[:3])
+    return out
+
+
+def memory_index_entry(memory_id: str = "", ids=None) -> dict:
+    """1.5 索引层卡片数据（**只读**）：单条或批量取 facts / status / 原文指针。
+
+    Args:
+        memory_id: 单条 id（`/libmem/entry?id=` 用）。
+        ids: 批量 id 列表（`/libmem/entry?ids=a,b,c` 用）；与 `memory_id` 合并去重。
+
+    每条返回：`memory_id / summary / source_date / task_type / layer / facts /
+    status / superseded_note / ref / char_start / has_raw / raw_excerpt`。
+
+    * `facts` 解析失败回 `[]`（坏 JSON 不能把面板打崩）；
+    * `status` 三态显式给 `current / superseded / unknown`（不用 null 让界面猜）；
+    * `ref` 就是 `memories.content_path`（**不是**检索面另造的字段）；
+    * `char_start` 来自 `items` 表，没有就 null；`raw_excerpt` ≤300 字。
+    """
+    wanted: list = []
+    for raw in [memory_id] + list(ids or []):
+        mid = str(raw or "").strip()
+        if mid and mid not in wanted:
+            wanted.append(mid)
+    if not wanted:
+        return {"ok": True, "items": []}
+
+    from services.B3_header_engine import sqlite_store as S
+    conn = S.get_conn()
+    try:
+        ph = ",".join("?" * len(wanted))
+        rows = conn.execute(
+            f"SELECT memory_id, summary, source_date, task_type, layer, "
+            f"content_path, has_l3, facts, raw_excerpt FROM memories "
+            f"WHERE memory_id IN ({ph})", wanted).fetchall()
+        by_id = {str(r["memory_id"]): r for r in rows}
+
+        char_map: dict = {}
+        if _index_table_exists(conn, "items"):
+            try:
+                for row in conn.execute(
+                        f"SELECT item_id, char_start FROM items WHERE item_id IN ({ph})",
+                        wanted):
+                    char_map[str(row["item_id"])] = row["char_start"]
+            except Exception:                                # noqa: BLE001
+                char_map = {}
+
+        status_map: dict = {}
+        try:
+            from services.B8_catalog.write_side_status import status_map as _status_map
+            status_map = _status_map(conn, wanted)
+        except Exception:                                    # noqa: BLE001 - 没表=没依据
+            status_map = {}
+        notes = _index_superseded_notes(conn, status_map, wanted)
+
+        items = []
+        for mid in wanted:
+            row = by_id.get(mid)
+            if row is None:
+                continue
+            content_path = str(row["content_path"] or "")
+            excerpt = str(row["raw_excerpt"] or "")[:300]
+            items.append({
+                "memory_id": mid,
+                "summary": row["summary"] or "",
+                "source_date": row["source_date"] or "",
+                "task_type": row["task_type"] or "",
+                "layer": row["layer"] or "",
+                "facts": _index_facts(row["facts"]),
+                "status": _index_memory_status(status_map, mid),
+                "superseded_note": notes.get(mid, ""),
+                "ref": content_path,
+                "char_start": char_map.get(mid),
+                "has_raw": bool(row["has_l3"]) or bool(content_path),
+                "raw_excerpt": excerpt,
+            })
+        return {"ok": True, "items": items}
+    finally:
+        try:
+            conn.close()
+        except Exception:                                    # noqa: BLE001
+            pass
+
+
+def _index_fts_counts(conn) -> dict:
+    """FTS 两套索引的行数 / 孤儿（表不存在时 table:false，不抛）。"""
+    out = {
+        "summary": {"table": False, "rows": 0, "memories": 0, "orphans": 0},
+        "raw": {"table": False, "rows": 0, "meta": 0, "metaTable": False, "orphans": 0},
+    }
+    try:
+        out["summary"]["memories"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories").fetchone()[0])
+    except Exception:                                        # noqa: BLE001
+        pass
+    if _index_table_exists(conn, "memories_fts"):
+        out["summary"]["table"] = True
+        out["summary"]["rows"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories_fts").fetchone()[0])
+        out["summary"]["orphans"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories_fts "
+            "WHERE rowid NOT IN (SELECT rowid FROM memories)").fetchone()[0])
+    if _index_table_exists(conn, "memories_fts_raw"):
+        out["raw"]["table"] = True
+        out["raw"]["rows"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories_fts_raw").fetchone()[0])
+    if _index_table_exists(conn, "memories_raw_meta"):
+        out["raw"]["metaTable"] = True
+        out["raw"]["meta"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories_raw_meta").fetchone()[0])
+        out["raw"]["orphans"] = int(conn.execute(
+            "SELECT COUNT(*) FROM memories_raw_meta "
+            "WHERE memory_id NOT IN (SELECT memory_id FROM memories)").fetchone()[0])
+    return out
+
+
+def memory_fts_rebuild(dry_run: bool = True) -> dict:
+    """重建 FTS（摘要 + 原文），顺带清孤儿；**默认 dry_run，只报数不写库**。
+
+    为什么复用 `fts_rebuild()` + `raw_rebuild()` 而不是自己写 SQL：
+      两者都是「DELETE + 按 memories 重新分词」，所以孤儿会一起消失；
+      单跑 `INSERT INTO memories_fts(memories_fts) VALUES('rebuild')` **不会**清孤儿
+      （实测 rebuild 只重算已有行）。这两条实现在 `sqlite_store.py` 已有，别再抄一份。
+
+    返回（dry_run）：
+      `{ok, dryRun:true, summary:{table,rows,memories,orphans},
+        raw:{...}, orphansRemoved, ms}`
+    返回（真跑）：
+      `{ok, dryRun:false, summary_rows, raw_rows, orphans_removed, ms, raw:{...}}`
+    `-1` 表示该索引不可用（不静默成功）。
+    """
+    import time
+    from services.B3_header_engine import sqlite_store as S
+
+    started = time.time()
+    before = None
+    try:
+        conn = S.get_conn()
+        try:
+            before = _index_fts_counts(conn)
+        finally:
+            try:
+                conn.close()
+            except Exception:                                # noqa: BLE001
+                pass
+    except Exception as error:                               # noqa: BLE001
+        return {"ok": False, "dryRun": bool(dry_run),
+                "error": f"读不到 header.db：{error}", "ms": 0}
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dryRun": True,
+            "summary": before["summary"],
+            "raw": before["raw"],
+            "orphansRemoved": before["summary"]["orphans"] + before["raw"]["orphans"],
+            "ms": int((time.time() - started) * 1000),
+        }
+
+    summary_rows = S.fts_rebuild()
+    raw = S.raw_rebuild()
+    raw_rows = int(raw.get("rows", -1)) if isinstance(raw, dict) else -1
+    after = None
+    try:
+        conn = S.get_conn()
+        try:
+            after = _index_fts_counts(conn)
+        finally:
+            try:
+                conn.close()
+            except Exception:                                # noqa: BLE001
+                pass
+    except Exception:                                        # noqa: BLE001 - 重建成功但回读失败
+        after = None
+
+    orphans_after = ((after or {}).get("summary", {}).get("orphans", 0)
+                     + (after or {}).get("raw", {}).get("orphans", 0))
+    return {
+        "ok": summary_rows >= 0 and raw_rows >= 0,
+        "dryRun": False,
+        "summary_rows": summary_rows,
+        "raw_rows": raw_rows,
+        "orphans_removed": max(0, before["summary"]["orphans"]
+                               + before["raw"]["orphans"] - orphans_after),
+        "ms": int((time.time() - started) * 1000),
+        "raw": raw,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2399,6 +2845,10 @@ TOOLS = {
     # ★ 2026-11-03（沿革）：回答"现在是什么状态"
     "memory_state": memory_state,
     "memory_state_stats": memory_state_stats,
+    # ★ 2026-12-10（1.5 二级页面接线）：索引层只读面 + FTS 重建（默认 dry-run）
+    "memory_index_status": memory_index_status,
+    "memory_index_entry": memory_index_entry,
+    "memory_fts_rebuild": memory_fts_rebuild,
     # ★ 2026-12-01（条目管理）：二级页面「条目」的三件事
     #   entries=清单（日期/会话/关键词）；sessions=会话段清单；
     #   delete=跨五层真删（界面点删除按钮走这个）。

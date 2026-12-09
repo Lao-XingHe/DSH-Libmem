@@ -6,6 +6,10 @@
  *
  * 面板能做什么：看状态（服务 / 模型 / 自动回忆 / 写入侧）、试搜一句、温提炼、重建知识库索引、
  * 开关自动回忆。**只做这些** —— 它是"少问我一句"用的，不是管理台。
+ *
+ * ★ 2026-12-10（1.5）：增加**索引层只读展示**（facts 覆盖 / 状态行 / FTS 孤儿 +
+ *   1.5 开关的 loaded/missing），试搜命中带上 status 徽章与一行 facts。
+ *   仍然不做写操作 —— 改配置走 config.yaml，重建索引走二级页面「运行」页。
  */
 ;(function () {
   'use strict'
@@ -35,6 +39,9 @@
     '#' + ID + ' .lm-row button:hover{background:rgba(255,255,255,.12)}',
     '#' + ID + ' input.lm-q{width:100%;box-sizing:border-box;margin-top:8px;padding:6px 8px;border-radius:6px;border:1px solid rgba(255,255,255,.18);background:rgba(0,0,0,.25);color:#e6edf3}',
     '#' + ID + ' .lm-hit{margin:6px 0 0;padding:6px 8px;border-radius:6px;background:rgba(255,255,255,.04)}',
+    '#' + ID + ' .lm-stat{display:inline-block;margin-left:5px;padding:0 6px;border-radius:999px;border:1px solid rgba(255,255,255,.18);color:#8b949e;font-size:10.5px}',
+    '#' + ID + ' .lm-stat.current{color:#3fb950;border-color:rgba(63,185,80,.38)}',
+    '#' + ID + ' .lm-stat.superseded{color:#d29922;border-color:rgba(210,153,34,.38)}',
     '#' + ID + ' .lm-mut{color:#8b949e;font-size:12px}',
     '#' + ID + ' .lm-err{color:#f85149}',
   ].join('\n')
@@ -57,7 +64,7 @@
   var dot = document.getElementById(ID + '-dot')
   var toggle = document.getElementById(ID + '-toggle')
   var state = { data: null, busy: false, note: '', query: '', hits: null, error: '',
-                facets: null, browse: null }
+                facets: null, browse: null, index: null, flags: null }
 
   // ---------------------------------------------------------------- 位置：可拖动 + 记住
   // 需求原话：「旁边会话框的那个记忆小块能不能改成可移动」。
@@ -155,10 +162,19 @@
     if (state.busy) return
     state.busy = true
     state.error = ''
-    api('/status').then(function (data) {
-      state.data = data
-    }).catch(function (e) {
-      state.error = String(e && e.message || e)
+    // 状态是主接口；索引层与开关是 1.5 的旁路 —— **任何一个失败都不阻塞主面板**
+    // （旧进程没有这两个接口时，面板照旧显示 1.4 的内容）。
+    Promise.all([
+      api('/status').catch(function (e) {
+        state.error = String(e && e.message || e)
+        return null
+      }),
+      api('/index-status').catch(function () { return null }),
+      api('/flags').catch(function () { return null }),
+    ]).then(function (res) {
+      state.data = res[0] || state.data
+      state.index = res[1]
+      state.flags = res[2]
     }).then(function () {
       state.busy = false
       render()
@@ -300,7 +316,9 @@
 
     if (!card.classList.contains('open')) return
 
-    var html = ['<h4><span>LibMem 记忆</span><span class="lm-mut">' + (state.busy ? esc(state.note || '读取中…') : '') + '</span></h4>']
+    // ★ 2026-12-10：版本号跟插件走（宿主读 package.json），不再是面板自己编。
+    var ver = d && d.pluginVersion ? ' v' + d.pluginVersion : ''
+    var html = ['<h4><span>LibMem 记忆' + esc(ver) + '</span><span class="lm-mut">' + (state.busy ? esc(state.note || '读取中…') : '') + '</span></h4>']
     html.push('<div class="lm-mut" style="margin:-4px 0 6px">基于图书馆系统 LIS 做的长期记忆系统</div>')
     if (state.error) html.push('<div class="lm-err">' + esc(state.error) + '</div>')
 
@@ -384,6 +402,44 @@
       ]))
       if (w.lastWrite) html.push('<div class="lm-mut">最近落盘：' + esc(w.lastWrite.ref || JSON.stringify(w.lastWrite).slice(0, 80)) + '</div>')
 
+      // ★ 2026-12-10（1.5）：索引层只读两行。
+      //   为什么不给数字加颜色判断：空态（facts 0）是**正常的第一步**，不是故障。
+      var ix = state.index
+      var fl = state.flags
+      if (ix || fl) {
+        html.push('<div class="lm-sec">索引层 1.5（只读）</div>')
+        if (ix && ix.ok !== false) {
+          var fx = ix.facts || {}
+          var stx = ix.status || {}
+          var ftsx = ix.fts || {}
+          var sx = ftsx.summary || {}
+          var rx = ftsx.raw || {}
+          var totalFacts = fx.total || 0
+          var withFacts = fx.withFacts || 0
+          var pct = totalFacts ? (withFacts * 100 / totalFacts).toFixed(1) : '0.0'
+          html.push(kv([
+            ['facts', withFacts + '/' + totalFacts + '（' + pct + '%' + (withFacts ? '' : ' · 未启用') + '）'],
+            ['状态', stx.table
+              ? (stx.rows + ' 行 · 冲突 ' + (stx.conflicts || 0) + ' 组')
+              : '未建表（G1 没跑过）'],
+            ['FTS 孤儿', ((sx.orphans || 0) + (rx.orphans || 0)) + ' 行'],
+          ]))
+        } else if (ix) {
+          html.push('<div class="lm-mut">索引层接口未挂载（进程是旧代码），重启后可用。</div>')
+        }
+        if (fl && fl.ok !== false) {
+          var onCount = 0
+          var flagKeys = ['warm_facts', 'write_side_status', 'conflict_delivery', 'delivery_k10', 'subject_gate']
+          for (var fi = 0; fi < flagKeys.length; fi++) {
+            if (fl.flags && fl.flags[flagKeys[fi]] && fl.flags[flagKeys[fi]].enabled) onCount++
+          }
+          var miss = (fl.missing || []).length
+          html.push(kv([['开关', onCount + '/5 开' + (miss ? ' · 进程未加载 ' + miss : '')]]))
+        } else if (fl) {
+          html.push('<div class="lm-mut">开关接口不可用。</div>')
+        }
+      }
+
       // ★ 2026-10-24（P3）：馆藏目录 —— 一级类 → 二级类 → 条目清单。
       //   面板原来只能"搜"，不能"翻"；这一块补的是浏览（图书馆的目录卡）。
       html.push('<div class="lm-sec">馆藏目录</div>')
@@ -428,9 +484,24 @@
       html.push('<input class="lm-q" placeholder="回车搜索记忆…" value="' + esc(state.query) + '">')
       if (state.hits) {
         if (!state.hits.length) html.push('<div class="lm-mut">没有命中。</div>')
+        var STATUS_TEXT = { current: '现行', superseded: '已作废', unknown: '未知' }
         for (var i = 0; i < state.hits.length; i++) {
           var h = state.hits[i]
-          html.push('<div class="lm-hit">[' + esc(h.source_date || '') + (h.task_type ? '·' + esc(h.task_type) : '') + '] ' + esc(h.summary || '') + '</div>')
+          // ★ 2026-12-10（1.5）：status 徽章 + 一行 facts（只取第 1 条；没有就不显示）。
+          var badge = ''
+          if (h.status && STATUS_TEXT[h.status]) {
+            badge = '<span class="lm-stat ' + esc(h.status) + '">' + STATUS_TEXT[h.status] + '</span>'
+          }
+          var factLine = ''
+          var f0 = h.facts && h.facts.length ? h.facts[0] : null
+          if (f0) {
+            var val = String(f0.value == null ? '' : f0.value)
+            if (val.length > 30) val = val.slice(0, 30) + '…'
+            factLine = '<div class="lm-mut">' + esc(f0.subject || '') + '·' + esc(f0.attribute || '') +
+              ' = ' + esc(val) + (f0.date ? '（' + esc(String(f0.date).slice(0, 10)) + '）' : '') + '</div>'
+          }
+          html.push('<div class="lm-hit">[' + esc(h.source_date || '') + (h.task_type ? '·' + esc(h.task_type) : '') + '] ' +
+            esc(h.summary || '') + badge + factLine + '</div>')
         }
       }
 
