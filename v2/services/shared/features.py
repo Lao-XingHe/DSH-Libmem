@@ -107,6 +107,25 @@ DEFAULTS = {
     #   回退：改回 false / 删键，或 `LIBMEM_DISABLE=warm_facts`；已落库的 facts 不会删，
     #        只是不再进索引（回滚的是行为，不是数据）。
     "warm_facts": False,
+    # ★ 2026-12-10（V1.5 G1 写入侧状态打标）：新记忆入库时读它自己的 facts，
+    #   同一 (subject, attribute) 第二次出现**不同** value → 旧条目标 superseded、
+    #   新条目标 current、写一条 fact_succession_edges 边。
+    #   依据 `scratch/六维体检-20261127/43-V1.5立项书-20261201.md` §3.1 与
+    #   `docs/reports/检索失败归因-20261208.md`（读路径的状态头靠规则现算，described
+    #   准确率 82%/69%）。**默认关**：关掉 = 模块不被调用，写入与交付逐字回到 1.4.x。
+    #   依赖 `features.warm_facts`（没有 facts 就没有输入，标 0 条不是错误）。
+    #   打开：config.yaml `features: write_side_status: true`，或沙箱 env
+    #        `LIBMEM_WRITE_SIDE_STATUS=1`；回退：改回 false / 删键 /
+    #        `LIBMEM_DISABLE=write_side_status`（已打的标不删，只是不再更新与交付）。
+    "write_side_status": False,
+    # ★ 2026-12-10（V1.5 G2 冲突交付）：命中条目里同一 (subject, attribute) 同时有
+    #   current 与 superseded 时，交付把现行提到前面并附一行「另有旧值：X（日期 已作废）」。
+    #   不删旧值、不猜、无冲突不加行。**默认关**：关掉 = attach() 原样返回同一个对象，
+    #   交付与 1.4.x 逐字一致。
+    #   打开：config.yaml `features: conflict_delivery: true`，或沙箱 env
+    #        `LIBMEM_CONFLICT_DELIVERY=1`；回退：改回 false / 删键 /
+    #        `LIBMEM_DISABLE=conflict_delivery`。
+    "conflict_delivery": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}

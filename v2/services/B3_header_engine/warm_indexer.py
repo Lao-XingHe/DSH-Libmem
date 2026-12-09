@@ -361,6 +361,18 @@ def index_warm(dry_run: bool = False, prune: bool = False) -> dict:
     #   而是让一批要么整批进、要么整批不进 —— 库上不再出现半批。
     #   开关：features.extract_staging（关掉逐字回到 1.4.3 的 bulk_insert 直写）。
     from services.shared import features
+    # ★ 2026-12-10（V1.5 G1，`features.write_side_status`，默认关）：
+    #   「写前快照」必须在写入**之前**取 —— 它是「不做历史回填」的机械保证：
+    #   重新索引全库时，写之前就存在的 memory_id 一律跳过，老数据不会被补标成现行/作废。
+    _wss = None
+    _wss_before = None
+    try:
+        from services.B8_catalog import write_side_status as _wss_mod
+        if _wss_mod.enabled():
+            _wss = _wss_mod
+            _wss_before = _wss_mod.snapshot_ids()
+    except Exception:                            # noqa: BLE001 - 打标是旁路，坏了不影响索引
+        _wss, _wss_before = None, None
     staging_report = None
     if features.enabled("extract_staging"):
         from .staging import apply_batch
@@ -391,6 +403,18 @@ def index_warm(dry_run: bool = False, prune: bool = False) -> dict:
     result["after"] = after
     result["new_rows"] = after - before
     result["layers"] = get_layer_distribution()
+
+    # ★ 2026-12-10（V1.5 G1）：写入侧状态打标（默认关）。
+    #   只在写成功之后跑；开关关时 mark_batch 返回 None → **不加任何字段**（旧行为逐字一致）。
+    if _wss is not None:
+        try:
+            _wss_rep = _wss.mark_batch(memories, existing_ids=_wss_before)
+            if _wss_rep is not None:
+                _wss_rep.pop("rows", None)       # 明细太长，索引报告里只留计数
+                result["write_side_status"] = _wss_rep
+        except Exception as error:               # noqa: BLE001 - 打标失败不影响索引
+            result["write_side_status"] = f"failed: {type(error).__name__}: {error}"
+            print(f"  [write_side_status] 打标失败（不影响索引）: {error}", file=sys.stderr)
 
     # ★ P1（2026-10-24）：同步写馆藏对象（items/descriptions）—— 标目在入库时产生。
     #   失败**绝不影响索引**：标目是旁路，坏了最多是这一批查不到分类/主题词。

@@ -390,6 +390,17 @@ def memory_search(query: str, top_k: int = 20, depth: str = "L1",
         out = _state_header.attach(out)
     except Exception:                                    # noqa: BLE001
         pass                                             # 旁路增强，坏了不能让检索失败
+
+    # ★ 2026-12-10（V1.5 G2，`features.conflict_delivery`，默认关）：**冲突交付**。
+    #   命中条目里同一 (subject, attribute) 同时有 current 与 superseded 时，
+    #   把现行提到前面、在它上面附一行「另有旧值：X（日期 已作废）」；不删旧值、不猜。
+    #   开关关时 attach() 原样返回同一个对象 → 交付与 1.4.x 逐字一致。
+    #   任何异常都吞掉：交付增强坏了绝不能让检索失败。
+    try:
+        from services.B6_map_protocol import conflict_delivery as _conflict
+        out = _conflict.attach(out)
+    except Exception:                                    # noqa: BLE001
+        pass
     return out
 
 
