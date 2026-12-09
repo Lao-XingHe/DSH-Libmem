@@ -151,7 +151,316 @@ def _merge_cross_items(out: dict, query: str, top_k: int, depth: str,
     return added
 
 
+# ---------------------------------------------------------------------------
+# 交付层 · k10 与「上一版」保底（`features.delivery_k10`，默认关；2026-12-10 A 线）
+# ---------------------------------------------------------------------------
+# 依据 `docs/reports/bench-v2-云端facts-20261210.md` §十.5：timeline 73.3% 已经贴着
+# top-5 的箱子盖（4 个版本装不进 5 条），multi_hop 只有 30%，superseded 的 3 道漏题里
+# 2 道是「上一版」被挤出前 5 —— 都不是检索不到，是**交付箱子太小**。
+#
+# 规则（开关**打开**时，条数由题型定，与调用方 top_k 无关）：
+#   * timeline / multi_hop：交付 10 条（候选池放宽到 12 条再截）；
+#   * superseded：交付 5 条 + **强制**补一条「上一版」：
+#       ① 先读 G1 status 链（表 `fact_status`：现行行 → `superseded_by` 指向它的上一版行），
+#          上一版不在候选池里也按 memory_id 取回（**只取一条**，不多拉）；
+#       ② 没有 status 时退回 facts 口径：同一 (subject, attribute) 的次新版本，**只在候选池内**；
+#   * 其他题型：交付 5 条（= 现状）。
+# 硬边界：
+#   * 开关**关**时：`apply_delivery_k10()` 原样返回同一个对象，`memory_search` 连候选池都
+#     不放宽 → 交付与 1.4.x 逐字一致（回滚：`features.delivery_k10=false` /
+#     `LIBMEM_DELIVERY_K10=0` / `LIBMEM_DISABLE=delivery_k10`）。
+#   * 任何异常自己吞掉并原样返回（交付增强坏了绝不能让检索失败）。
+#   * 不编造：保底那条必须能在 `fact_status`（或 facts）里找到依据；找不到就不补。
+_DELIVERY_K10_FLAG = "delivery_k10"
+_DELIVERY_K10_ENV = "LIBMEM_DELIVERY_K10"
+#: 交付条数：timeline / multi_hop
+_DELIVERY_K10 = 10
+#: 候选池：要比 10 多留几条，保底才有得挑（也用于 superseded 的「上一版」）
+_DELIVERY_POOL = 12
+#: 其他题型 / superseded 的基础交付条数（= 1.4.x 现状）
+_DELIVERY_BASE = 5
+#: 找「上一版」时只看交付前 N 名（锚点几乎都在第 1 名；再往后是噪声槽）
+_DELIVERY_ANCHOR_RANK = 2
 
+#: timeline 信号（「怎么变的 / 变过 / 先后」…）
+_TIMELINE_RE = re.compile(
+    r"怎么变|变过|变化|演变|沿革|先后|依次|历次|哪几次|好几次|几次|"
+    r"最早的|第一次.*(后来|之后)|从.+到.+")
+#: multi-hop 信号（两个槽拼起来才答得全）
+_MULTIHOP_RE = re.compile(r"还有|以及|分别|同时|两个|两者|各是|一共|另外")
+#: superseded 信号（问「上一版」）
+_SUPERSEDED_RE = re.compile(r"之前|以前|原来|原先|上一版|上一个|旧值|改之前|换之前|上一次|当时")
+
+
+def delivery_k10_enabled() -> bool:
+    """交付 k10 开关（env 优先，便于沙箱 A/B；其次 `features.delivery_k10`，默认 False）。"""
+    env = str(os.environ.get(_DELIVERY_K10_ENV, "")).strip().lower()
+    if env in ("1", "true", "on", "yes"):
+        return True
+    if env in ("0", "false", "off", "no"):
+        return False
+    try:
+        from services.shared import features
+        return bool(features.enabled(_DELIVERY_K10_FLAG))
+    except Exception:                                        # noqa: BLE001 - 读不到按关
+        return False
+
+
+def delivery_kind(query: str) -> str:
+    """题型分诊（规则版、零延迟）：`timeline` / `multi_hop` / `superseded` / `other`。
+
+    顺序有讲究：两槽题（multi_hop）优先，因为它同时可能带「之前」这类旧值词；
+    其次是「怎么变」的沿革题；最后才是问「上一版」的 superseded。
+    **只用于决定交付条数，不影响检索排序。**
+    """
+    text = str(query or "")
+    if _MULTIHOP_RE.search(text):
+        return "multi_hop"
+    if _TIMELINE_RE.search(text):
+        return "timeline"
+    if _SUPERSEDED_RE.search(text):
+        return "superseded"
+    return "other"
+
+
+def _delivery_facts(item: dict) -> list:
+    """条目上的 facts（DB 里可能是 JSON 字符串，也可能是 list）；坏数据返回 []。"""
+    raw = (item or {}).get("facts")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:                                    # noqa: BLE001
+            return []
+    return [f for f in (raw or []) if isinstance(f, dict)] if isinstance(raw, list) else []
+
+
+def _delivery_subject_key(subject) -> str:
+    """主体归一键（与 G1 同一口径）；取不到就退化成去掉空白的原样。"""
+    try:
+        from services.B8_catalog.write_side_status import subject_key
+        return subject_key(subject)
+    except Exception:                                        # noqa: BLE001
+        return re.sub(r"\s+", "", str(subject or "")).lower()
+
+
+def _delivery_conn():
+    """只读打开 header.db（找不到返回 None，绝不抛）。"""
+    import sqlite3
+    try:
+        from services.shared.config.loader import get_data_path
+        path = os.path.join(get_data_path("index_dir", "./data/index"), "header.db")
+        if not os.path.exists(path):
+            return None
+        conn = sqlite3.connect(path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+_STATUS_COLS = ("memory_id", "subject_key", "subject", "attribute", "value",
+                "value_date", "status", "superseded_by", "superseded_at")
+
+
+def _delivery_status_rows(conn, memory_ids) -> dict:
+    """`{memory_id: [status 行, …]}`（只查这些 id；表不存在/出错一律返回 {}）。"""
+    ids = [str(i) for i in dict.fromkeys(memory_ids or []) if i]
+    if not ids:
+        return {}
+    out: dict = {}
+    try:
+        ph = ",".join("?" * len(ids))
+        for row in conn.execute(
+                f"SELECT {','.join(_STATUS_COLS)} FROM fact_status "
+                f"WHERE memory_id IN ({ph})", ids):
+            out.setdefault(str(row["memory_id"]), []).append(
+                {k: row[k] for k in _STATUS_COLS})
+    except Exception:                                        # noqa: BLE001 - 没表=没依据
+        return {}
+    return out
+
+
+def _delivery_slot_rows(conn, subject_key: str, attribute: str) -> list:
+    """同一槽（主体键 + 属性）的全部 status 行，按 value_date 升序。"""
+    try:
+        return [{k: row[k] for k in _STATUS_COLS} for row in conn.execute(
+            f"SELECT {','.join(_STATUS_COLS)} FROM fact_status "
+            f"WHERE subject_key=? AND attribute=? ORDER BY value_date",
+            (subject_key, attribute))]
+    except Exception:                                        # noqa: BLE001
+        return []
+
+
+def _delivery_pick_previous(items: list, delivered_ids=None) -> dict | None:
+    """在候选池里找「上一版」（旧值）。找到返回 `{memory_id, source, …}`，否则 None。
+
+    `delivered_ids` 是**本次已交付**的那几条（不是整个候选池）：只有上一版不在已交付里
+    才值得补；它在交付里时调用方会记一笔 `in_delivery=True`，不重复插入。
+
+    只认两种依据（都不猜）：
+    1. **G1 status 链**：交付前 2 名里任一命中行属于某槽 → 该槽的现行行 → 指向它的上一版行；
+       （上一版可能不在候选池里，调用方再用 memory_id 取回）
+    2. **facts**：同一 (subject, attribute) 的多个版本按日期排，只认**候选池内**的次新版本，
+       且要求「最新版本已经在交付里」（否则不是「上一版」，是另一条路）。
+    只在前 2 名里找锚点：bench 15 道 superseded 题里 14 道锚点都在第 1 名；再往后是噪声槽。
+    """
+    pool = [it for it in (items or []) if isinstance(it, dict)]
+    if not pool:
+        return None
+    delivered = ({str(x) for x in delivered_ids if x} if delivered_ids is not None
+                 else {str(it.get("memory_id") or "") for it in pool})
+    conn = _delivery_conn()
+    if conn is not None:
+        try:
+            anchors = pool[:_DELIVERY_ANCHOR_RANK]
+            marks = _delivery_status_rows(
+                conn, [str(it.get("memory_id") or "") for it in anchors])
+            for it in anchors:
+                mid = str(it.get("memory_id") or "")
+                for row in marks.get(mid) or []:
+                    skey = str(row.get("subject_key") or "")
+                    attr = str(row.get("attribute") or "")
+                    chain = _delivery_slot_rows(conn, skey, attr)
+                    cur = next((r for r in chain
+                                if str(r.get("status") or "") == "current"), None)
+                    if not cur:
+                        continue
+                    prev = next((r for r in chain
+                                 if str(r.get("superseded_by") or "") == str(cur["memory_id"])),
+                                None)
+                    if prev and str(prev["memory_id"]) not in delivered:
+                        return {"memory_id": str(prev["memory_id"]), "source": "status",
+                                "subject_key": skey, "attribute": attr,
+                                "value": prev.get("value"),
+                                "value_date": prev.get("value_date")}
+        finally:
+            conn.close()
+    # ② facts 口径（候选池内）
+    for it in pool[:_DELIVERY_ANCHOR_RANK]:
+        facts = _delivery_facts(it)
+        for fact in sorted(facts, key=lambda x: str(x.get("date") or ""), reverse=True):
+            skey = _delivery_subject_key(fact.get("subject"))
+            attr = str(fact.get("attribute") or "")
+            if not attr:
+                continue
+            versions = []
+            for cand in pool:
+                cid = str(cand.get("memory_id") or "")
+                for cf in _delivery_facts(cand):
+                    if (_delivery_subject_key(cf.get("subject")) == skey
+                            and str(cf.get("attribute") or "") == attr):
+                        versions.append((str(cf.get("date") or ""), cid))
+            versions = sorted(set(versions))
+            if len(versions) < 2:
+                continue
+            latest, previous = versions[-1], versions[-2]
+            if latest[1] in delivered and previous[1] not in delivered:
+                return {"memory_id": previous[1], "source": "facts",
+                        "subject_key": skey, "attribute": attr,
+                        "value_date": previous[0]}
+    return None
+
+
+def _delivery_load_item(memory_id: str) -> dict | None:
+    """按 memory_id 取回一条交付条目（上一版可能在候选池外）。
+
+    只读 header.db 的 memories 行；原文片段优先用 `raw_excerpt`（与 facts 同源、逐字），
+    没有才退回 `memory_drilldown(L3)`。取不到返回 None —— 不编条目。
+    """
+    mid = str(memory_id or "")
+    if not mid:
+        return None
+    conn = _delivery_conn()
+    row = None
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT memory_id, summary, source_date, facts, raw_excerpt, "
+                "core_entities, session_id FROM memories WHERE memory_id=?",
+                (mid,)).fetchone()
+        except Exception:                                    # noqa: BLE001
+            row = None
+        finally:
+            conn.close()
+    if row is None:
+        return None
+    item = {k: row[k] for k in row.keys()}
+    item["forced_previous"] = True
+    body = str(item.get("raw_excerpt") or "").strip()
+    if not body:
+        try:
+            got = memory_drilldown(mid, depth="L3", max_tokens=1200)
+            content = (got or {}).get("content") or {}
+            user = str(content.get("user") or "").strip()
+            asst = str(content.get("assistant") or "").strip()
+            body = (("用户：" + user + "\n助手：" + asst) if asst else user).strip()
+        except Exception:                                    # noqa: BLE001
+            body = ""
+    if body:
+        item["snippet"] = body
+    return item
+
+
+def delivery_snippet_k(query: str) -> int:
+    """开时片段条数至少覆盖「题型的基础交付」：timeline/multi_hop 10、superseded 6、其他 5。"""
+    kind = delivery_kind(query)
+    if kind in ("timeline", "multi_hop"):
+        return _DELIVERY_K10
+    if kind == "superseded":
+        return _DELIVERY_BASE + 1
+    return _DELIVERY_BASE
+
+
+def apply_delivery_k10(out: dict, query: str, base_k: int = _DELIVERY_BASE) -> dict:
+    """交付层入口：按题型放宽交付条数，superseded 补一条「上一版」。
+
+    开关**关**时原样返回（逐字旧行为）。
+    **只放宽、不收紧**：`base_k` 是调用方要的条数，timeline/multi_hop 取
+    `max(base_k, 10)`；其他题型一条不减（= 1.4.x 行为），只有 superseded 会 +1 条保底。
+    返回值里多一个 `delivery_k10` 字段（只作诊断，不参与判分）。
+    """
+    if not delivery_k10_enabled() or not isinstance(out, dict):
+        return out
+    try:
+        pool = [it for it in (out.get("items") or []) if isinstance(it, dict)]
+        if not pool:
+            return out
+        kind = delivery_kind(query)
+        base = max(1, int(base_k or _DELIVERY_BASE))
+        forced = None
+        if kind in ("timeline", "multi_hop"):
+            picked = pool[:max(base, _DELIVERY_K10)]
+        else:
+            picked = pool[:base]
+            if kind == "superseded":
+                prev = _delivery_pick_previous(
+                    pool, [str(it.get("memory_id") or "") for it in picked])
+                if prev:
+                    mid = str(prev["memory_id"])
+                    already = any(str(it.get("memory_id") or "") == mid for it in picked)
+                    if already:
+                        forced = {"memory_id": mid, "source": prev["source"],
+                                  "in_delivery": True}
+                    else:
+                        item = next((it for it in pool
+                                     if str(it.get("memory_id") or "") == mid), None)
+                        if item is None:
+                            item = _delivery_load_item(mid)
+                        if item is not None:
+                            item = dict(item)
+                            item["status"] = "superseded"
+                            item["forced_previous"] = True
+                            picked = picked + [item]
+                            forced = {"memory_id": mid, "source": prev["source"],
+                                      "in_delivery": False,
+                                      "value": prev.get("value"),
+                                      "value_date": prev.get("value_date")}
+        out["items"] = picked
+        out["delivery_k10"] = {"kind": kind, "k": len(picked), "pool": len(pool),
+                               "base_k": base, "forced_previous": forced}
+        return out
+    except Exception:                                        # noqa: BLE001 - 旁路增强
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -201,14 +510,30 @@ def memory_search(query: str, top_k: int = 20, depth: str = "L1",
     # ★ 2026-11-01（L5，默认关）：规范控制 —— 查询改写。
     #   只在 `features.authority_rewrite` 打开时生效（默认 false，见 shared/features.py）。
     query_in, _aliases = _authority_expand(query)
+
+    # ★ 2026-12-10（A 线，`features.delivery_k10`，**默认关**）：交付层要按题型决定条数，
+    #   所以先分诊、再决定候选池。开关关时 `_dk_kind=None`、下面三个量全部等于旧值
+    #   （max_items=top_k、max_tokens=2000、片段条数不变）→ 检索与交付逐字回到 1.4.x。
+    _dk_kind = None
+    try:
+        if delivery_k10_enabled():
+            _dk_kind = delivery_kind(query)
+    except Exception:                                    # noqa: BLE001
+        _dk_kind = None
+    _dk_max_items = int(top_k)
+    _dk_max_tokens = 2000
+    if _dk_kind is not None:
+        # 候选池要够宽：superseded 的「上一版」/ k10 的第 10 条都可能在 5~10 名之后。
+        _dk_max_items = max(int(top_k), _DELIVERY_POOL)
+        _dk_max_tokens = max(2000, 400 * _dk_max_items)
     req = MemoryRequest(
         query=query_in,
         depth=depth if depth in ("L1", "L2", "L3") else "L1",
-        max_items=top_k,
+        max_items=_dk_max_items,
         # ★ 2026-11-07：500 → 2000。实测 500 只能装 17~18 条，把 gold 切掉了：
         #   含 gold 率 .863→.990、答案在上下文 .814→.912、T7 时间题 .267→1.000。
         #   **k 从来不是瓶颈，预算是**（top_k 20→50 只多 1 个点）。回滚：改回 500。
-        max_tokens=2000 if depth == "L1" else 2000,
+        max_tokens=_dk_max_tokens,
     )
     # ★ 2026-11-07：`apply_heat=False` 供回归测试用——检索不升温，两次结果才能一致。
     resp = request_handler(req, apply_heat=bool(apply_heat))
@@ -270,17 +595,29 @@ def memory_search(query: str, top_k: int = 20, depth: str = "L1",
     #   任何异常都吞掉：这是旁路增强，坏了最多是少一段提示，绝不能让检索失败。
     _enrich_search(out, top_k, query)
 
+    # ★ 2026-12-10（A 线，`features.delivery_k10`，**默认关**）：交付层收口。
+    #   放在片段/归纳/状态头**之前**，后面的步骤就只处理真正要交付的那几条
+    #   （timeline/multi_hop 10 条；superseded 5 条 + 上一版 1 条；其他 5 条）。
+    #   开关关时 apply_delivery_k10() 原样返回同一个对象 —— 下面的流程一行都不变。
+    out = apply_delivery_k10(out, query, base_k=top_k)
+    # 片段条数：开时至少要盖住「题型的基础交付」（timeline/multi_hop 10、superseded 6、其他 5），
+    # 但不跟着调用方 top_k 无限放宽（自动回忆会传 20，不能因此吞 20 段原文）。
+    _dk_snippet_n = delivery_snippet_k(query) if _dk_kind is not None else 0
+
     # ⑤ ★ 2026-11-06：**交付带原文片段** —— 让"说没有记录"变成"能答"。
     #   依据（B 组四臂实测，18 道「答案只在原文」的题）：只给摘要 0/18（全答"没有记录"）；
     #   摘要 + 600 字片段 **18/18**；摘要 + 全文 18/18 但贵 5.9 倍、零增益。
     #   `snippet_items`：给前几条附片段。-1 = 读环境变量 `LIBMEM_SNIPPET_ITEMS`（默认 5）；
     #   0 = 关闭（评测负对照用）。长度由 `LIBMEM_SNIPPET_CHARS` 控制（默认 600）。
     #   实测成本：每段平均 532 字符 → 这是现在交付成本的主要部分，`tokens_used` 不包含它。
+    #   ★ delivery_k10 开时：片段条数跟着交付条数走（10 条都要有原文，否则等于只给了摘要）。
     try:
         import os as _os
         _n = int(snippet_items)
         if _n < 0:
             _n = int(_os.environ.get("LIBMEM_SNIPPET_ITEMS", "5"))
+        if _dk_snippet_n:
+            _n = max(_n, _dk_snippet_n)
         _chars = int(snippet_chars)
         if _chars < 0:
             # ★ 2026-11-06：默认 600。用户 2026-05-14 的原始决定是「命中条目给原文，

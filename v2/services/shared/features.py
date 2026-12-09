@@ -126,6 +126,25 @@ DEFAULTS = {
     #        `LIBMEM_CONFLICT_DELIVERY=1`；回退：改回 false / 删键 /
     #        `LIBMEM_DISABLE=conflict_delivery`。
     "conflict_delivery": False,
+    # ★ 2026-12-10（A 线交付层）：k10 + 「上一版」保底。
+    #   依据 `docs/reports/bench-v2-云端facts-20261210.md` §十.5：timeline 73.3% 已贴着
+    #   top-5 的箱子盖（一槽 4 个版本装不进 5 条），multi_hop 只有 30%，superseded 的漏题
+    #   里 2 道是「上一版」被挤出前 5。打开后：timeline/multi_hop 交付 10 条；superseded
+    #   交付 5 条 + 强制补一条「上一版」（先读 G1 status 链，没有 status 退 facts 口径）；
+    #   其他题型保持 5 条。**默认关**：关掉 = 候选池/预算/交付条数一行都不动，与 1.4.x 逐字一致。
+    #   打开：config.yaml `features: delivery_k10: true`，或沙箱 env `LIBMEM_DELIVERY_K10=1`；
+    #   回退：改回 false / 删键 / `LIBMEM_DISABLE=delivery_k10`。
+    "delivery_k10": False,
+    # ★ 2026-12-10（B 线：检索侧主体过滤）：查询侧认出「这句话问的是谁」，候选层把明确
+    #   属于别的主体（我弟/我妈/同事/邻居/公司…）的 facts 条目去掉，治「同值不同主体」
+    #   的张冠李戴（bench v2：相似对象诱饵泄漏 9/12）。
+    #   **默认关**：关掉 = retrieve() 一次都不调用本块，行为与改动前逐字一致。
+    #   无 facts 的条目、无主体信号的查询一律不动（只减他人主体，不砍召回）。
+    #   打开：config.yaml `features: subject_gate: true`（5 秒缓存，不用重启），
+    #        或 env `LIBMEM_SUBJECT_GATE=1`（进程级最高优先；=0 强制关），
+    #        或单次调用 `retrieve(q, subject_gate=True)`（仅 A/B 与测试）。
+    #   回退：改回 false / 删键 / `LIBMEM_SUBJECT_GATE=0` / `LIBMEM_DISABLE=subject_gate`。
+    "subject_gate": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}

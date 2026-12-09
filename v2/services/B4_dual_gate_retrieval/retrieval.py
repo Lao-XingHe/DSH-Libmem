@@ -20,6 +20,7 @@ Phase2 向量精排：候选集内取 Top-K=20 → score = sim + α·heat + β·
 验收：端到端 300ms 内返回（桥模型耗时除外）；召回较纯向量提升 ≥30%
 """
 import time, hashlib, math, json, uuid, requests, threading, sys, re, os
+import unicodedata
 import concurrent.futures as _futures
 from collections import OrderedDict as _OrderedDict
 from operator import mul as _mul
@@ -429,6 +430,309 @@ def lex_union_enabled(explicit: Optional[bool] = None) -> bool:
         return bool(features.enabled("lexical_union"))
     except Exception:                          # noqa: BLE001 - 开关坏了不许拖垮检索
         return False
+
+
+# ---------- ★ 2026-12-10：检索侧主体过滤（开关 `features.subject_gate`，**默认关**）----------
+#
+# ## 治的病（bench v2 实测，见 `docs/reports/bench-v2-云端facts-20261210.md` §七）
+#   facts 把 `subject attribute value` 一起写进索引，等于把「同值不同主体」的两句在词法上
+#   拧到一起：相似对象 12 对里，诱饵泄漏从 8/12 升到 **9/12**（P09「我弟也拖到凌晨一点才睡」
+#   被 facts 顶进 top-5）。而 G1 只往 `fact_status` 写状态、**检索侧没有任何一处读 subject**
+#   —— 主体拆得再细，检索也不认。
+#
+# ## 本块只做一件事
+#   查询侧先认「这句话问的是谁」，候选层把**明确属于别的主体**的条目去掉。
+#   关闭时 `retrieve()` 一次都不调用（连一次 `unicodedata.normalize` 都不发生）。
+#
+# ## 三条纪律（每条都对应一个失效形态）
+#   ① **默认关**：`features.subject_gate=false`（缺省）时行为与改动前逐字一致。
+#   ② **无主体信号 → 不启用**（只加不减）：认不出问的是谁，就按原样检索，
+#      绝不因为"没认出"而删候选。
+#   ③ **无 facts 的条目不受影响**：facts 是这张网唯一的抓手；没有它的条目
+#      （生产当前绝大多数）照常进候选、照常排序 —— 这一条保证新开关不会变成"全局改召回"。
+#
+# ## 主体怎么认（受控词表 + 确定性规则，不做语义猜测）
+#   * `__self__`（我）：我/本人/自己/用户/我方/用户自己 —— 与 B8
+#     `write_side_status._SELF_SUBJECTS` **同一张表**，改一边必须改另一边（有单测断言）。
+#   * **自我所属对象**（`我的猫`/`我的用药`/`我的路由器`/`我的主力机`…）也归 `__self__`：
+#     「我的」= 说话人自己的对象，不是"别人"。facts 里这类主体占大头（56 条里 33 条），
+#     若按字面「只留 subject∈{我}」会把宠物/用药/路由器全部删掉 —— 那不是修误连，是砍召回。
+#   * **他人主体**（`我弟`/`我妈`/`我老婆`/`同事`/`邻居`/`公司`…）是受控表里**真实出现过**
+#     的写法，不做同义词外推（`妹妹` 不自动并到 `我妹`；宁可漏，不许猜）。
+#   * **对象主体**（`小模型`/`路由器` 这类技术对象）**不算他人**：它是"东西"，不是"别人"。
+#     第一人称查询不会因为它不是「我」就删它（G1 真实库断点里这一类主体最多）。
+#
+# ## 查询侧怎么认（保守优先，拿不准就关）
+#   1. 找"他人"提及；**被否定的提及不算**：`我老婆那个别算进来`（col-14）、
+#      `不是公司的`（col-15）—— 这两句的真实主体恰恰是「我」，把否定词当成主体
+#      会当场把金标删掉。否定窗 = 提及前 6 字 / 后 8 字内出现 别算/不算/不是/除了…
+#   2. 有且只有 1 个未被否定的他人 → 按该主体（`按该主体` 方向）。
+#      多个不同他人 → **歧义，不启用**（宁可不过滤，也不替用户挑一个）。
+#   3. 没有他人、但有第一人称信号（我/我的/我家/本人/自己）→ 按 `__self__`。
+#   4. 都没有 → 不启用。
+#
+# ## 过滤口径（为什么不硬删所有非 self）
+#   * 目标 `__self__`：只删「**所有** facts 都属于他人主体」的条目；混主体条目
+#     （同段里既有我、也有我弟）保留 —— 删掉会连带删掉同一段里的自我事实。
+#     对象主体条目（`小模型`）也保留。
+#   * 目标 = 某他人：删掉「有 facts 但不含该主体」的条目（问的是弟弟，就不能交我的话）。
+#   * **兜底（防误杀）**：候选池里一条属于目标主体的 facts 都没有时，本块自动失效
+#     （`why=no_matching_facts`）。没有可保留的对象时硬过滤 = 清空候选，
+#     与「优先保召回」相悖；这时退回不过滤，并在 `rank_stats` 里如实报出来。
+#
+# ## 开关与回退
+#   * `config.yaml`：`features: subject_gate: true`（5 秒热加载，不用重启）；
+#   * 环境变量 `LIBMEM_SUBJECT_GATE=1`（进程级最高优先；`=0` 强制关）；
+#   * 单次调用 `retrieve(q, subject_gate=True)`（A/B 与测试，不碰配置）；
+#   * 回退：改回 false / 删键 / `LIBMEM_SUBJECT_GATE=0` / `LIBMEM_DISABLE=subject_gate`。
+_SUBJECT_GATE_ENV = "LIBMEM_SUBJECT_GATE"
+_SUBJECT_GATE_KEY = "__self__"
+#: 第一人称受控别名。与 `B8_catalog.write_side_status._SELF_SUBJECTS` 同表
+#: （`test/test-subject-gate.py` 断言两边一致，防止漂移成"两套我"）。
+_SELF_SUBJECTS = ("我", "本人", "自己", "用户", "我方", "用户自己")
+#: 明确"他人/别的主体"的受控词表：只收这批语料与真实库里**真实出现过**的写法。
+#: `我同事` 与 `同事` 都收：前者按「去我前缀」归到同一个键（见 `subject_owner`）。
+_OTHER_SUBJECT_WORDS = (
+    "我弟", "我哥", "我姐", "我妹", "我爸", "我妈", "我老婆", "我老公",
+    "我儿子", "我女儿", "我朋友", "我同事",
+    "同事", "邻居", "公司", "老板",
+)
+#: 否定/排除标记：出现在主体提及附近时，说明"不是问这个主体"。
+#: 只收**复式词**（不收裸「别」），避免把「我弟别的方面」误判成否定。
+#: ⚠️「不是」只放**前置**窗口：`不是公司的`（col-15）是排除；而 `我弟不是学生`
+#:   是陈述弟弟，不是"排除弟弟"——后置「不是」若也算否定，就会把主体认错。
+_SUBJECT_NEG_PRE = ("不是", "除了", "排除", "除外", "别把", "别带", "别拿",
+                    "不带", "不算")
+_SUBJECT_NEG_POST = ("别算", "不算", "不要", "除了", "排除", "除外", "不带")
+#: 兼容旧名（报告/单测里引用过）：两侧合起来仍是一张"否定词"表。
+_SUBJECT_NEGATIONS = tuple(dict.fromkeys(_SUBJECT_NEG_PRE + _SUBJECT_NEG_POST))
+#: 查询里出现这些词 = 第一人称信号（"我们" 也按自我侧：记忆主体是说话人自己）。
+_SELF_QUERY_MARKERS = ("我", "本人", "自己", "咱", "俺")
+#: 第一人称领属前缀（`我的猫`/`我家路由器`）：归自我侧。
+_SELF_POSSESSIVES = ("我的", "我家", "我们")
+
+_SELF_NORMS = frozenset()
+_OTHER_NORMS: tuple = ()
+_OTHER_NORM_SET: frozenset = frozenset()
+
+
+def _subject_norm(text) -> str:
+    """主体归一：NFKC（全半角）→ 去所有空白 → 小写。只用于**比较**，不改原文。"""
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    return re.sub(r"\s+", "", s).lower()
+
+
+def _init_subject_tables() -> None:
+    """常量表是 tuple，模块导入时就该定下来；单独函数只为让下面的定义读起来更清楚。"""
+    global _SELF_NORMS, _OTHER_NORMS, _OTHER_NORM_SET
+    _SELF_NORMS = frozenset(_subject_norm(x) for x in _SELF_SUBJECTS)
+    _OTHER_NORMS = tuple(sorted((_subject_norm(x) for x in _OTHER_SUBJECT_WORDS),
+                                key=len, reverse=True))
+    _OTHER_NORM_SET = frozenset(_OTHER_NORMS)
+
+
+_init_subject_tables()
+
+
+def subject_owner(text) -> str:
+    """把 facts.subject / 查询主体归成**主体键**（`__self__` / 他人键 / 对象名）。
+
+    规则（确定性，无模型）：
+      * 第一人称（我/本人/用户…）→ `__self__`；
+      * 第一人称领属的对象（`我的猫`/`我的用药`/`我的路由器`/`我家路由器`）→ `__self__`
+        —— 「我的」= 说话人自己的对象，与「我」同属自我侧；
+      * 明确他人（`我弟`/`我妈`/`我老婆`/`同事`/`邻居`/`公司`…）→ 该他人的键。
+        `我同事` 与 `同事` 归到同一个键（去「我」前缀，只对表里同时存在裸写法的词）；
+      * 其余（`小模型` 这类对象）→ 原样归一后的串。
+    """
+    n = _subject_norm(text)
+    if not n:
+        return ""
+    if n in _SELF_NORMS:
+        return _SUBJECT_GATE_KEY
+    for head in _OTHER_NORMS:
+        if n.startswith(head):
+            # 「我同事」与「同事」是同一主体：裸写法也在表里时去掉「我」前缀
+            if head.startswith("我") and head[1:] in _OTHER_NORM_SET:
+                return head[1:]
+            return head
+    if any(n.startswith(p) for p in _SELF_POSSESSIVES):
+        return _SUBJECT_GATE_KEY
+    return n
+
+
+def _is_other_owner(owner: str) -> bool:
+    """该主体键是否属于**他人**（人/别人的对象/公司），而不是"我"或技术对象。"""
+    if not owner or owner == _SUBJECT_GATE_KEY:
+        return False
+    if owner in _OTHER_NORM_SET:
+        return True
+    return any(owner.startswith(h) for h in _OTHER_NORMS)
+
+
+def detect_query_subject(query_text: str) -> dict:
+    """认「这句话问的是谁」。返回一个可解释的判定字典（不调模型、<1ms）。
+
+    返回键：
+      * `enabled`：本块是否可用（False = 只加不减，按原样检索）；
+      * `target`：目标主体键（`__self__` / `我弟` / `同事` …）；未启用时为空；
+      * `why`：`first_person` / `other_subject` / `no_subject_signal` /
+        `ambiguous_other_subjects`；
+      * `mentions`：命中的他人提及（含位置，供报告逐条核对）；
+      * `excluded`：被否定/排除掉的提及（col-14/col-15 的证据就记在这里）。
+    """
+    q = _subject_norm(query_text)
+    mentions: list[dict] = []
+    for head in _OTHER_NORMS:
+        start = 0
+        while True:
+            i = q.find(head, start)
+            if i < 0:
+                break
+            mentions.append({"word": head, "start": i, "end": i + len(head)})
+            start = i + len(head)
+    # 去掉被更长提及完整覆盖的短提及（`我同事` 命中后不再把里面的 `同事` 记一次）
+    mentions = [m for m in mentions
+                if not any(o is not m
+                           and o["start"] <= m["start"] and o["end"] >= m["end"]
+                           and (o["end"] - o["start"]) > (m["end"] - m["start"])
+                           for o in mentions)]
+    live: list[dict] = []
+    excluded: list[dict] = []
+    for m in mentions:
+        pre = q[max(0, m["start"] - 6):m["start"]]
+        post = q[m["end"]:m["end"] + 8]
+        neg = next((x for x in _SUBJECT_NEG_PRE if x in pre), None)
+        if neg is None:
+            neg = next((x for x in _SUBJECT_NEG_POST if x in post), None)
+        item = dict(m, negation=neg)
+        (excluded if neg else live).append(item)
+    base = {"mentions": mentions, "excluded": excluded}
+    if live:
+        owners = []
+        for m in live:
+            key = subject_owner(m["word"])
+            if key and key not in owners:
+                owners.append(key)
+        if len(owners) == 1:
+            return dict(base, enabled=True, target=owners[0], why="other_subject")
+        return dict(base, enabled=False, target="", why="ambiguous_other_subjects")
+    if any(w in q for w in _SELF_QUERY_MARKERS):
+        return dict(base, enabled=True, target=_SUBJECT_GATE_KEY, why="first_person")
+    return dict(base, enabled=False, target="", why="no_subject_signal")
+
+
+def subject_gate_enabled(explicit: Optional[bool] = None) -> bool:
+    """主体过滤开关的最终状态：显式参数 > `LIBMEM_SUBJECT_GATE` > `features.subject_gate`。
+
+    优先级与 `lex_union_enabled` 一致：
+      1. `explicit`（True/False）—— 单次调用强制，供同运行内 A/B（不读环境/配置）；
+      2. 环境变量 `LIBMEM_SUBJECT_GATE`（1/true/yes/on 开，0/false/no/off 关；其它值不认）；
+      3. `features.subject_gate`（config.yaml，5 秒缓存）—— 持久选择，**默认 False**。
+
+    读不到 features 模块（或它自己抛错）时**按关处理** —— 宁可不生效，也别误开。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    raw = (os.environ.get(_SUBJECT_GATE_ENV) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    try:
+        from services.shared import features
+        return bool(features.enabled("subject_gate"))
+    except Exception:                          # noqa: BLE001 - 开关坏了不许拖垮检索
+        return False
+
+
+def _coerce_facts(raw) -> list:
+    """把一行的 `facts` 收成 list[dict]；坏数据/空 → []（绝不因 facts 拖垮检索）。
+
+    两种形态都接：DB 里的 JSON 字符串（`get_by_ids` 不解码 facts）与内存里的 list。
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:                      # noqa: BLE001
+            return []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [f for f in raw if isinstance(f, dict)]
+
+
+def subject_gate_plan(query_text: str) -> dict:
+    """算一次判定，供**候选层**与**交付层**共用（同一份判定，不重复检测）。"""
+    plan = detect_query_subject(query_text)
+    plan["mode"] = "filter"
+    return plan
+
+
+def apply_subject_gate_plan(plan: dict, rows: list, *, stage: str = "") -> tuple:
+    """按 `plan` 过滤一行批（候选层/交付层共用），返回 `(kept, stats)`。
+
+    过滤口径见上方模块注释「过滤口径」一节：
+      * 目标 `__self__`：删「有 facts 且**所有** facts 都属于他人」的条目；
+      * 目标他人 T：删「有 facts 但不含 T」的条目；
+      * 无 facts 的条目原样保留（这条是"不影响生产绝大多数条目"的保证）；
+      * 目标主体在池里一条 facts 都没有 → 自动失效（`no_matching_facts`）。
+    """
+    stats = {
+        "stage": stage, "enabled": bool(plan.get("enabled")),
+        "target": plan.get("target") or "", "why": plan.get("why") or "",
+        "before": len(rows), "after": len(rows),
+        "with_facts": 0, "matched": 0, "dropped": 0,
+        "dropped_ids": [], "dropped_subjects": [],
+    }
+    if not plan.get("enabled") or not rows:
+        return rows, stats
+    target = plan["target"]
+    kept: list = []
+    dropped: list = []
+    with_facts = matched = 0
+    for r in rows:
+        facts = _coerce_facts(r.get("facts"))
+        if not facts:
+            kept.append(r)
+            continue
+        with_facts += 1
+        owners = [subject_owner(f.get("subject")) for f in facts]
+        if target in owners:
+            matched += 1
+            kept.append(r)
+            continue
+        if target == _SUBJECT_GATE_KEY:
+            # 自我目标的保守口径：只删"整条都属于他人"的条目；技术对象主体保留
+            if owners and all(_is_other_owner(o) for o in owners):
+                dropped.append(r)
+            else:
+                kept.append(r)
+        else:
+            # 他人目标：问的是他，就不该交"我/别的对象"的事实
+            dropped.append(r)
+    stats.update(with_facts=with_facts, matched=matched, after=len(kept),
+                 dropped=len(dropped))
+    if with_facts and not matched:
+        # 池里没有任何目标主体的 facts → 硬过滤等于清空候选，退回不过滤（优先保召回）
+        stats.update(enabled=False, why="no_matching_facts",
+                     after=len(rows), dropped=0)
+        return rows, stats
+    stats["dropped_ids"] = [str(r.get("memory_id") or "") for r in dropped[:20]]
+    subs: list[str] = []
+    for r in dropped:
+        for f in _coerce_facts(r.get("facts")):
+            s = str(f.get("subject") or "")
+            if s and s not in subs:
+                subs.append(s)
+    stats["dropped_subjects"] = subs[:20]
+    return kept, stats
+
+
+def apply_subject_gate(query_text: str, rows: list, *, stage: str = "") -> tuple:
+    """`subject_gate_plan()` + `apply_subject_gate_plan()` 的便捷入口（测试/单次调用用）。"""
+    return apply_subject_gate_plan(subject_gate_plan(query_text), rows, stage=stage)
 
 
 def _b2_quota_lists(ranked_lists: list, quota: int = _B2_ROUTE_QUOTA) -> list:
@@ -4174,6 +4478,12 @@ def retrieve(
     #   合并成一条名次表进 RRF / Phase2 / 重排；关闭 = 逐字旧行为（只按语言选一张表）。
     #   详见模块常量 `_LEX_UNION_ENV` 上方的说明（含与 B2 叠加的实测坑）。
     lexical_union: Optional[bool] = None,
+    # ★ 2026-12-10：检索侧主体过滤（`features.subject_gate` / env `LIBMEM_SUBJECT_GATE`，
+    #   **默认 False**）。`None` = 听环境/配置；`True/False` = 本次调用强制（A/B 与测试用）。
+    #   打开后：查询侧认出「问的是谁」，候选层（+ 交付层兜底）把明确属于别的主体的
+    #   facts 条目去掉；无 facts 的条目、无主体信号的查询**一律不动**。
+    #   详见模块内「检索侧主体过滤」那一块（规则、否定窗、误杀兜底都在那里）。
+    subject_gate: Optional[bool] = None,
 ) -> dict:
     """端到端检索管道。
 
@@ -4295,6 +4605,11 @@ def retrieve(
     #   （`build_candidates_from_routes` 的词法路）。`routes_only=False` 时没有"词法路名次表"
     #   这个概念，开关**自然不生效**（旧路径的 FTS 预筛只打摘要表）—— 这是总回退路径。
     _lex_union_on = lex_union_enabled(lexical_union)
+    # ★ 2026-12-10：主体过滤（默认关）。只解析一次；判定（query 侧）也只算一次，
+    #   候选层与交付层共用同一份 —— 两处各判一次迟早不一致（本仓反复踩的形态）。
+    #   关闭时 `_sg_plan` 恒 None，下面两处 `if` 都不进，行为与改动前逐字一致。
+    _subject_gate_on = subject_gate_enabled(subject_gate)
+    _sg_plan: Optional[dict] = None
     if rerank_doc is None:
         rerank_doc = _cfg_str("rerank_doc", "auto")
     # 哪几路参与融合：`None` = 听 config（`retrieval.routes`）。
@@ -4511,6 +4826,28 @@ def retrieve(
     #   `total_filtered` 保持"Phase1 原始过滤数"语义（诊断里 before/after 分开记）。
     if _cfg_bool('catalog_prefilter', _CATALOG_PREFILTER):
         candidates = apply_catalog_prefilter(query_text, candidates, rank_stats)
+
+    # ★ 2026-12-10：主体过滤（默认关）—— **候选层**先删"明确属于他人主体"的 facts 条目。
+    #   位置：编目收窄之后、补向量之前 —— 被删的行不用再算一次嵌入（顺带省一批）。
+    #   无 facts 的条目原样保留；查询认不出主体时本块自动不启用（见模块内那一块）。
+    if _subject_gate_on:
+        try:
+            _sg_plan = subject_gate_plan(query_text)
+            candidates, _sg_cand = apply_subject_gate_plan(_sg_plan, candidates,
+                                                           stage="candidate")
+        except Exception as error:              # noqa: BLE001 - 旁路增强坏掉不许拖垮检索
+            _sg_plan = None
+            rank_stats["subject_gate"] = {
+                "enabled": True,
+                "error": f"{type(error).__name__}: {error}",
+            }
+        else:
+            rank_stats["subject_gate"] = {
+                "enabled": True,
+                "query": {k: _sg_plan.get(k) for k in
+                          ("enabled", "target", "why", "mentions", "excluded")},
+                "candidate": _sg_cand,
+            }
 
     # Phase1→Phase2 交接：补齐候选向量（落盘缓存 → Ollama 批量接口 → hash 兜底）
     embed_stats = _embed_candidates(candidates)
@@ -4860,6 +5197,19 @@ def retrieve(
             total_ranked = len(ranked)
         except Exception as error:  # noqa: BLE001 - 旁路增强失败绝不能拖垮检索
             rank_stats["rerank_error"] = f"{type(error).__name__}: {error}"
+
+    # ★ 2026-12-10：主体过滤·**交付层兜底**（默认关，只在开关打开时执行）。
+    #   候选层过滤之后，PRF / 第二段 `fuse_routes` / 重排仍可能把候选池外的行带回来
+    #   （`fuse_routes` 会对融合名次 `get_by_ids` 物化新行 —— 那是本仓"过滤被旁路"的老位置）。
+    #   这里用**同一份** `_sg_plan` 对最终列表再过一遍：不是新规则，也不是第二套判定。
+    #   放在近似去重之前：否则"去重先留下他人条目、主体过滤再删掉它"会让两条一起消失。
+    if _sg_plan is not None and ranked:
+        try:
+            ranked, _sg_deliv = apply_subject_gate_plan(_sg_plan, ranked, stage="delivery")
+            rank_stats["subject_gate"]["delivery"] = _sg_deliv
+        except Exception as error:              # noqa: BLE001 - 同上，旁路增强不许拖垮检索
+            rank_stats["subject_gate"]["delivery_error"] = (
+                f"{type(error).__name__}: {error}")
 
     # 交付层近似去重（默认开）：同一段对话的两条摘要只留一条。
     # 放在 MMR 之前 —— 让"多样性挑选"看到的是已经去过重的列表，
