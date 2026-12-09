@@ -24,6 +24,9 @@
 * **不猜**：值相同（含别名/子串同值，复用 `state_declarations.same_value`）→ 不标、不建边；
   属性收不进 `facts.ATTRIBUTES` 闭集 → 丢；`source_quote` 为空 → 丢；
   新值日期早于旧值日期 → 不建边（写序与日期矛盾时宁可不判）。
+* **开放值属性不建沿革**：`状态` / `名称` / `健康状况` 在 `NON_SUCCESSION_ATTRS` 里，
+  一律不建 status 行、不建边（它们「每次说法不同」不等于「换了版本」；9B 臂的噪声
+  沿革全部出自这里）。这类 fact 仍留在 `memories.facts`，检索不受影响。
 * **只加不改**：不修改 `memories`、不动检索排序、不删任何行。关掉开关 = 本模块不被
   调用，交付与 1.4.x 逐字一致（回滚的是行为，不是数据）。
 * **依赖 facts**：G1 的输入是 B2 抽好的 facts。`features.warm_facts` 关着时温层的
@@ -52,13 +55,24 @@ import re
 import unicodedata
 
 __all__ = [
-    "FLAG", "STATUSES", "enabled",
+    "FLAG", "STATUSES", "NON_SUCCESSION_ATTRS", "enabled",
     "ensure_tables", "snapshot_ids", "mark_batch",
     "status_map", "edges", "rows", "stats",
 ]
 
 FLAG = "write_side_status"
 STATUSES = ("current", "superseded")
+
+#: **开放值属性黑名单**：值域不封闭、说的多是「时点描述」而不是「同一件事换了个版本」。
+#: 这些属性**既不建 status 行，也不连边**（宁漏勿假）。
+#:
+#: 为什么必须在这里拦：G1 的判据是「同 subject+attribute 出现不同 value」——「状态」这种
+#: 属性机械上完全符合（今天的「脑子有点木」、明天的「很差」），语义上却是两件不相干的事。
+#: 2026-12-10 沙箱实测（9b 臂）：5 条非槽行、12 行噪声说明、2 处标签自相矛盾**全部**
+#: 出自这类属性（`docs/reports/G1G2-沙箱-20261210.md` §3.4 与 §5 第 4 条）。
+#: 加黑名单后：这些 fact 仍留在 `memories.facts` 里（检索照用），只是不参与沿革。
+#: 词表加词要谨慎：只加「值域不封闭」的；`居住地`/`存储方案` 这类可沿革属性**不要**加。
+NON_SUCCESSION_ATTRS = frozenset({"状态", "名称", "健康状况"})
 
 #: 第一人称主体的**受控别名**（不是语义猜测：这张表只收指代「说话人自己」的常见写法）。
 #: 为什么需要它：9B 抽 subject 时在「我 / 用户 / 本人」之间漂移，不归一的话同一个人
@@ -189,11 +203,15 @@ def _date_of(fact: dict, memory: dict) -> str:
     return ""
 
 
-def _canon_attr(raw: str) -> str:
-    """属性收进 facts.ATTRIBUTES 闭集（与抽取侧同一张表，收不进返回 ""）。"""
+def _canon_attr(raw: str, fact: dict | None = None) -> str:
+    """属性收进 facts.ATTRIBUTES 闭集（与抽取侧同一张表，收不进返回 ""）。
+
+    传 `fact` 时启用上下文兜底（「习惯」这类无槽位信息的属性名要靠 value/原句定）；
+    不传时行为与加兜底之前完全一致。
+    """
     try:
         from services.B2_warm_extract import facts as _facts
-        return _facts.canonical_attribute(raw)
+        return _facts.canonical_attribute(raw, context=fact or None)
     except Exception:                                        # noqa: BLE001
         return ""
 
@@ -286,7 +304,8 @@ def mark_batch(memories: list, conn=None, existing_ids=None,
              "current": 0, "superseded": 0, "edges": 0,
              "skipped_existing": 0, "skipped_already": 0, "skipped_same_value": 0,
              "skipped_out_of_order": 0, "skipped_no_date_conflict": 0,
-             "dropped_invalid": 0, "dry_run": bool(dry_run), "rows": []}
+             "skipped_non_succession": 0, "dropped_invalid": 0,
+             "dry_run": bool(dry_run), "rows": []}
     try:
         if not dry_run:
             ensure_tables(conn)
@@ -303,10 +322,15 @@ def mark_batch(memories: list, conn=None, existing_ids=None,
                 subject = str(fact.get("subject") or "").strip()
                 value = str(fact.get("value") or "").strip()
                 quote = str(fact.get("source_quote") or "").strip()
-                attr = _canon_attr(str(fact.get("attribute") or "").strip())
+                attr = _canon_attr(str(fact.get("attribute") or "").strip(), fact)
                 skey = subject_key(subject)
                 if not (subject and attr and value and quote and skey):
                     stats["dropped_invalid"] += 1
+                    continue
+                if attr in NON_SUCCESSION_ATTRS:
+                    # 开放值属性：不建 status 行、不建边。建了行就会被 G2 当「现行/已作废」
+                    # 交付出去，等于把噪声包装成结论；fact 本身仍留在 memories 里供检索。
+                    stats["skipped_non_succession"] += 1
                     continue
                 if not dry_run and conn.execute(
                         "SELECT 1 FROM fact_status WHERE memory_id=? AND subject_key=? "

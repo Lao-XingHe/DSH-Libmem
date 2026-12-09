@@ -29,6 +29,13 @@ key 值压没了；只加 facts、摘要一字不改，@5 从 6/21 → 15/21（B
   （健康与运动/日程与安排/消费与记账/家庭与社交）+ 职业/健康状况。
   新增词条只改 `_PERSONAL_ATTRS` / `_ALIASES`，不动代码路径。
 
+2026-12-10 补丁（G1 覆盖率复核，见 `docs/reports/G1-90验收-20261210.md`）
+=====================================================================
+9B 臂「该标的没标」的 4 条全在属性名漂移：`跑步频率` / `存储策略` / `饮品习惯` /
+裸 `习惯`。前三个是**观察到的写法**，进 `_ALIASES`；`习惯` 没有槽位信息，
+进 `_CONTEXT_ATTRS` 由 value/原句的上下文定（`resolve_by_context`），定不下来就丢。
+这是**规则映射，不是语义判断**：词表外的写法照样丢，不按「最像的那个」猜。
+
 开关语义（可回退）
 ==================
 * 关：本模块**不被调用** —— prompt / payload / 索引文本与接入前逐字一致。
@@ -45,7 +52,7 @@ import unicodedata
 
 __all__ = [
     "ATTRIBUTES", "PROMPT_VOCAB", "enabled",
-    "normalize_quote", "canonical_attribute", "validate_facts",
+    "normalize_quote", "canonical_attribute", "resolve_by_context", "validate_facts",
     "build_raw_excerpt", "render_index_text",
 ]
 
@@ -98,14 +105,19 @@ _ALIASES: dict[str, str] = {
     "健身方式": "锻炼方式", "运动方式": "锻炼方式", "锻炼习惯": "锻炼方式",
     "健身习惯": "锻炼方式", "发电方式": "锻炼方式", "骑行时间": "锻炼方式",
     "骑行方式": "锻炼方式", "运动": "锻炼方式",
+    # 2026-12-10 G1 复核（9B 臂 4 条该标没标，属性名全部写在词表外）：
+    # 只收**这批抽取里真出现过**的写法，不外推。
+    "跑步频率": "锻炼方式",
     # 作息
     "作息": "睡眠作息", "作息时间": "睡眠作息", "睡眠时间": "睡眠作息",
     "睡觉时间": "睡眠作息",
     # 存储
     "记忆存储": "存储方案", "记忆存储位置": "存储方案", "存储位置": "存储方案",
     "存储方式": "存储方案", "数据存储": "存储方案",
+    "存储策略": "存储方案",          # 2026-12-10 实测病灶
     # 咖啡
     "咖啡偏好": "咖啡", "咖啡习惯": "咖啡", "喝咖啡": "咖啡",
+    "饮品习惯": "咖啡",              # 2026-12-10 实测病灶（「戒了咖啡，改喝淡茶」）
     # 消费 / 家庭 / 职业 / 健康
     "消费习惯": "消费偏好", "购物偏好": "消费偏好", "预算": "消费偏好",
     "家庭": "家庭关系", "家人": "家庭关系", "亲属": "家庭关系",
@@ -135,11 +147,56 @@ def normalize_quote(text: str) -> str:
     return _norm(text)
 
 
-def canonical_attribute(raw: str) -> str:
+#: 属性名**本身不含槽位信息**的写法：必须靠上下文（value / 原句）定属性，
+#: 定不下来就丢 —— 宁可这条 fact 不进沿革，也不按「最常见的那个」猜一个。
+#: bench 2026-12-10 实测：9B 把「我每天两杯美式」的属性写成裸的「习惯」。
+_CONTEXT_ATTRS = ("习惯", "个人习惯", "日常习惯")
+
+#: 上下文关键词 → 规范属性。关键词只收这批语料/原文里**真出现过**的字样，
+#: 不做语义推断；命中两个及以上不同属性时按「有歧义」处理（返回 ""）。
+_CONTEXT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("上班", "通勤", "地铁", "公交", "电瓶车", "开车"), "通勤方式"),
+    (("咖啡", "美式", "拿铁", "摩卡", "手冲", "淡茶"), "咖啡"),
+    (("米饭", "主食", "低碳水", "鸡胸", "蔬菜", "饮食"), "饮食习惯"),
+    (("跑步", "健身", "锻炼", "单车", "游泳", "骑行"), "锻炼方式"),
+    (("存储", "备份", "sqlite", "云端", "硬盘"), "存储方案"),
+    (("作息", "睡眠", "睡觉"), "睡眠作息"),
+)
+
+
+def _context_text(context) -> str:
+    """把 context 统一成一段可匹配的文本（dict 取 value/source_quote 等字段）。"""
+    if context is None:
+        return ""
+    if isinstance(context, dict):
+        return " ".join(str(context.get(k) or "") for k in
+                        ("subject", "value", "source_quote", "quote", "text"))
+    return str(context)
+
+
+def resolve_by_context(raw: str, context=None) -> str:
+    """属性名没有槽位信息时，用上下文把它收进闭集；上下文不足/有歧义 → ""（不猜）。"""
+    key = _norm(raw)
+    if not key or not any(_norm(a) in key for a in _CONTEXT_ATTRS):
+        return ""
+    text = _norm(_context_text(context))
+    if not text:
+        return ""
+    hits = [canon for words, canon in _CONTEXT_RULES
+            if any(_norm(w) in text for w in words)]
+    hits = list(dict.fromkeys(hits))
+    return hits[0] if len(hits) == 1 else ""
+
+
+def canonical_attribute(raw: str, context=None) -> str:
     """把模型写的属性收进闭集；收不进来返回 ""（调用方丢弃该 fact）。
 
-    匹配顺序：精确 → 别名精确 → 最长子串包含（"最后居住地"∋"居住地"）。
+    匹配顺序：精确 → 别名精确 → 最长子串包含（"最后居住地"∋"居住地"）→
+    **上下文兜底**（只对「习惯」这类无槽位信息的属性名，见 `_CONTEXT_ATTRS`）。
     子串匹配要求命中词 ≥2 字，避免单字误配。
+
+    `context` 可由调用方给（fact 的 value / source_quote，或整条 fact 字典）；
+    不给时上下文兜底一律返回 "" —— 行为与加这条兜底之前完全一致。
     """
     key = _norm(raw)
     if not key:
@@ -159,7 +216,9 @@ def canonical_attribute(raw: str) -> str:
         c = _norm(canon)
         if len(c) >= 2 and c in key and len(c) > len(_norm(best)):
             best = canon
-    return best
+    if best:
+        return best
+    return resolve_by_context(raw, context)
 
 
 # ---------------------------------------------------------------- fact 校验
@@ -181,7 +240,7 @@ def validate_facts(raw_facts, original_text: str, source_date: str = "",
     stats = {
         "input": 0, "kept": 0,
         "quote_checked": 0, "quote_pass": 0,
-        "attr_checked": 0, "attr_pass": 0,
+        "attr_checked": 0, "attr_pass": 0, "attr_via_context": 0,
         "dropped_missing": 0, "dropped_quote": 0, "dropped_attribute": 0,
         "deduped": 0, "truncated": 0,
         "offvocab_attrs": [],
@@ -216,12 +275,16 @@ def validate_facts(raw_facts, original_text: str, source_date: str = "",
 
         attr_raw = str(item.get("attribute") or "").strip()
         stats["attr_checked"] += 1
-        attr = canonical_attribute(attr_raw)
+        # 上下文兜底只对「习惯」这类无槽位信息的属性名生效：给 value/原句，它才判得了
+        attr = canonical_attribute(attr_raw, context={"subject": subject, "value": value,
+                                                     "source_quote": quote})
         if not attr:
             stats["dropped_attribute"] += 1
             if len(stats["offvocab_attrs"]) < 20:
                 stats["offvocab_attrs"].append(attr_raw[:32])
             continue
+        if not canonical_attribute(attr_raw):
+            stats["attr_via_context"] += 1
         stats["attr_pass"] += 1
 
         date = str(item.get("date") or "").strip()
