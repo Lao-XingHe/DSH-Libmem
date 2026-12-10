@@ -251,7 +251,7 @@ _B2_FUSE_WEIGHT = 0.10
 # 四路，见查询级路由里 `catalog_search` 的注释），也不改任何融合公式。
 #
 # ⚠️ 默认关：关掉 = 逐字回到 2026-12-08 的行为（只按查询语言选一张表，见 `pick_lexical`）。
-#   打开：config.yaml `features: lexical_union: true`（5 秒缓存，不用重启）；
+#   打开：config.yaml `features: lexical_union: true`（**改完必须重启桥**）；
 #        或环境变量 `LIBMEM_LEX_UNION=1`（进程级，最高优先；`=0` 强制关）；
 #        或单次调用 `retrieve(q, lexical_union=True)`（仅供 A/B 与测试）。
 #   回退：改回 false / 删掉该键 / `LIBMEM_LEX_UNION=0` / `LIBMEM_DISABLE=lexical_union`。
@@ -408,11 +408,11 @@ def lex_union_enabled(explicit: Optional[bool] = None) -> bool:
 
     三层优先级，理由各不相同：
       1. `explicit`（True/False）—— **单次调用强制**，供同运行内 A/B 与测试；
-         不读环境、不读配置，两组可以贴着跑，不受 5 秒配置缓存影响。
+         不读环境、不读配置，两组可以贴着跑，不受配置开关影响。
       2. 环境变量 `LIBMEM_LEX_UNION`（`1/true/yes/on` 开，`0/false/no/off` 关）——
          进程级"不碰配置试一下"，也方便沙箱/CI 起一个打开实例；
          除这两个集合外的值**不认**（静默落到下一层），免得一个笔误把开关打开。
-      3. `features.lexical_union`（config.yaml，5 秒缓存）—— 持久选择，默认 False。
+      3. `features.lexical_union`（config.yaml，**改完必须重启桥**）—— 持久选择，默认 False。
          读不到 features 模块（或它自己抛错）时**按关处理** —— 宁可不生效，也别误开。
 
     Args:
@@ -432,7 +432,7 @@ def lex_union_enabled(explicit: Optional[bool] = None) -> bool:
         return False
 
 
-# ---------- ★ 2026-12-10：检索侧主体过滤（开关 `features.subject_gate`，**默认关**）----------
+# ---------- ★ 2026-12-10：检索侧主体过滤（开关 `features.subject_gate`，**1.5 默认开**）----------
 #
 # ## 治的病（bench v2 实测，见 `docs/reports/bench-v2-云端facts-20261210.md` §七）
 #   facts 把 `subject attribute value` 一起写进索引，等于把「同值不同主体」的两句在词法上
@@ -445,7 +445,7 @@ def lex_union_enabled(explicit: Optional[bool] = None) -> bool:
 #   关闭时 `retrieve()` 一次都不调用（连一次 `unicodedata.normalize` 都不发生）。
 #
 # ## 三条纪律（每条都对应一个失效形态）
-#   ① **默认关**：`features.subject_gate=false`（缺省）时行为与改动前逐字一致。
+#   ① **1.5 默认开**：关掉（显式 False / env=0）时行为与改动前逐字一致。
 #   ② **无主体信号 → 不启用**（只加不减）：认不出问的是谁，就按原样检索，
 #      绝不因为"没认出"而删候选。
 #   ③ **无 facts 的条目不受影响**：facts 是这张网唯一的抓手；没有它的条目
@@ -481,7 +481,7 @@ def lex_union_enabled(explicit: Optional[bool] = None) -> bool:
 #     与「优先保召回」相悖；这时退回不过滤，并在 `rank_stats` 里如实报出来。
 #
 # ## 开关与回退
-#   * `config.yaml`：`features: subject_gate: true`（5 秒热加载，不用重启）；
+#   * `config.yaml`：`features: subject_gate: true`（**改完必须重启桥**）；
 #   * 环境变量 `LIBMEM_SUBJECT_GATE=1`（进程级最高优先；`=0` 强制关）；
 #   * 单次调用 `retrieve(q, subject_gate=True)`（A/B 与测试，不碰配置）；
 #   * 回退：改回 false / 删键 / `LIBMEM_SUBJECT_GATE=0` / `LIBMEM_DISABLE=subject_gate`。
@@ -628,7 +628,7 @@ def subject_gate_enabled(explicit: Optional[bool] = None) -> bool:
     优先级与 `lex_union_enabled` 一致：
       1. `explicit`（True/False）—— 单次调用强制，供同运行内 A/B（不读环境/配置）；
       2. 环境变量 `LIBMEM_SUBJECT_GATE`（1/true/yes/on 开，0/false/no/off 关；其它值不认）；
-      3. `features.subject_gate`（config.yaml，5 秒缓存）—— 持久选择，**默认 False**。
+      3. `features.subject_gate`（config.yaml，**改完必须重启桥**）—— 持久选择，**1.5 默认 True**。
 
     读不到 features 模块（或它自己抛错）时**按关处理** —— 宁可不生效，也别误开。
     """
@@ -646,7 +646,7 @@ def subject_gate_enabled(explicit: Optional[bool] = None) -> bool:
         return False
 
 
-# ---------- ★ 2026-12-10：facts 重排门控（开关 `features.rerank_facts_gate`，**默认关**）----------
+# ---------- ★ 2026-12-10：facts 重排门控（开关 `features.rerank_facts_gate`，**1.5 默认开**）----------
 #
 # ## 治的病（沙箱实测，见 `docs/reports/方案C-facts重排门控-20261210.md`）
 #   全量 facts（1211 条记忆 / 2483 条事实）有两个互相矛盾的读数，且**同源**：
@@ -679,7 +679,7 @@ def subject_gate_enabled(explicit: Optional[bool] = None) -> bool:
 #   "非值类"，facts 一条都进不了重排，@1 就回落到 19/60（= 方案 A 口径）。
 #
 # ## 三条纪律
-#   ① **默认关**：`features.rerank_facts_gate=false`（缺省）时 `_rerank_docs()` 走原路径，
+#   ① **1.5 默认开**：关掉（显式 False / env=0）时 `_rerank_docs()` 走原路径，
 #      重排文本与方案 A **逐字相同**（facts 不进重排）。
 #   ② **只减不猜**：不改候选、不改排序池、不改交付条数，只决定重排看哪份文本。
 #   ③ **可观测**：开关打开时 `rank_stats["rerank_facts_gate"]` 记 `value_query/rule/words/
@@ -721,7 +721,7 @@ def rerank_facts_gate_enabled(explicit: Optional[bool] = None) -> bool:
       1. `explicit`（True/False）—— 单次调用强制，供同运行内 A/B（不读环境/配置）；
       2. 环境变量 `LIBMEM_RERANK_FACTS_GATE`（1/true/yes/on 开，0/false/no/off 关；
          其它值不认，继续往下走）；
-      3. `features.rerank_facts_gate`（config.yaml，5 秒缓存）—— 持久选择，**默认 False**。
+      3. `features.rerank_facts_gate`（config.yaml，**改完必须重启桥**）—— 持久选择，**1.5 默认 True**。
 
     读不到 features 模块（或它自己抛错）时**按关处理** —— 关着就是方案 A 的现状。
     """
@@ -3027,7 +3027,7 @@ def _rerank_docs(head: list, doc_source: str = 'auto',
     ⚠️ `raw` 走的是索引时存好的 `head`，**不在热路径上现读冷库** ——
     重排池 30 条/查询，现读就是每查询 30 次扫盘。
 
-    ★ 2026-12-10（方案 C，`features.rerank_facts_gate`，**默认关**）：
+    ★ 2026-12-10（方案 C，`features.rerank_facts_gate`，**1.5 默认开**）：
     开关打开且 `query_text` 是**值类查询**（`is_value_query()`）时，`auto` 改用
     `_candidate_text_with_facts()` —— 让重排重新看到 facts（值探针的收益面）；
     其他查询仍用 `_candidate_text()`（摘要+实体，= 方案 A 现状）。
@@ -4661,7 +4661,7 @@ def retrieve(
     #   详见模块内「检索侧主体过滤」那一块（规则、否定窗、误杀兜底都在那里）。
     subject_gate: Optional[bool] = None,
     # ★ 2026-12-10（方案 C）：facts 重排门控（`features.rerank_facts_gate` / env
-    #   `LIBMEM_RERANK_FACTS_GATE`，**默认 False**）。`None` = 听环境/配置；
+    #   `LIBMEM_RERANK_FACTS_GATE`，**1.5 默认 True**）。`None` = 听环境/配置；
     #   `True/False` = 本次调用强制（同运行内配对 A/B 用，不读环境/配置）。
     #   打开后：**值类查询**的重排文本恢复 `summary + facts + entities`，其他查询
     #   仍是 `summary + entities`（= 方案 A 现状）。facts 始终留在 FTS 索引里。
@@ -4788,7 +4788,7 @@ def retrieve(
     #   （`build_candidates_from_routes` 的词法路）。`routes_only=False` 时没有"词法路名次表"
     #   这个概念，开关**自然不生效**（旧路径的 FTS 预筛只打摘要表）—— 这是总回退路径。
     _lex_union_on = lex_union_enabled(lexical_union)
-    # ★ 2026-12-10：主体过滤（默认关）。只解析一次；判定（query 侧）也只算一次，
+    # ★ 2026-12-10：主体过滤（1.5 默认开）。只解析一次；判定（query 侧）也只算一次，
     #   候选层与交付层共用同一份 —— 两处各判一次迟早不一致（本仓反复踩的形态）。
     #   关闭时 `_sg_plan` 恒 None，下面两处 `if` 都不进，行为与改动前逐字一致。
     _subject_gate_on = subject_gate_enabled(subject_gate)

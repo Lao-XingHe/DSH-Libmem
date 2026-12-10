@@ -3,6 +3,34 @@
 本文件记录 dsh-libmem 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.5.1] - 2026-12-10
+
+### 新增
+
+- **知识库层**：原文进库存 `knowledge_docs` / `knowledge_chunks`，再建 `knowledge_fts`（FTS5 trigram）与
+  `knowledge_embeddings`（bge-m3）。原文件一个字节不动，仍在 `v2/data/knowledge/`。
+  本机实测：158 个文件 → **152 条款目**（6 份同内容副本按 hash 合并）→ **1273 段正文**，FTS 1273、向量 1273。
+- **知识库页面（第 5 页）**：KPI / 分类筛选 / 文件卡 / 打开原文（正文取自库内）/ 预检 + 入库；
+  写动作默认 dry-run，旧进程画"接口未挂载"空态。
+- **4 个新工具**：`knowledge_docs` / `knowledge_retrieve` / `knowledge_import` / `knowledge_rebuild`（工具面 37 → **41**）。
+- **facts 属性护栏**（`features.facts_attr_guard`，**默认关**）：过滤「已完成 / 约 1.5 秒/次 / 方案C」这类形态不对的值，
+  减少假沿革；单测 96 项；开启需改配置并**重启桥**。
+
+### 修复
+
+- **知识库多词检索**：原来要求所有词同时出现（AND），合理查询会误报"未找到"；现在先 AND、0 命中再 OR 兜底，
+  返回里标 `route.fts_how = "fts-or"`；真没匹配时仍明确返回"未找到"（自检 23/23）。
+- 版本号统一到 `1.5.1`（`package.json` / `VERSION` / 桥自报，三处同源）。
+
+### 文档
+
+- README 重写为 1.5.1 版本（旧版保留为 [README-1.4.md](./README-1.4.md)）；新增 [RELEASE-1.5.1.md](./RELEASE-1.5.1.md)。
+- 知识库报告补生产安装结果（备份路径、库体积、检索实测、回滚步骤）。
+
+### 发布说明
+
+- 脱敏发布：仓库不含 `v2/data/`、备份、日志、私版词表；`v2/config.yaml` 的 `api_key` 是占位符，不是真实 Key。
+
 ## [1.5.0-alpha] - 2026-12-10
 
 ### 修复（1.5 实验台端到端验收的阻断项）

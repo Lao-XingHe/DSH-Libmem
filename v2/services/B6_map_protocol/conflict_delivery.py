@@ -47,7 +47,11 @@ _NO_DATE = "日期不明"
 
 
 def enabled() -> bool:
-    """当前是否启用冲突交付（正式开关 `features.conflict_delivery`，默认 False）。"""
+    """当前是否启用冲突交付。
+
+    ⚠️ **已弃用（2026-12-10 用户拍板）**：强读者 20/21 对 20/21 零增益、+24% 字符、
+    status 只有 4 条边，已移出 1.5 功能面。键保留、默认 False、不在设置页/白名单里。
+    """
     env = str(os.environ.get("LIBMEM_CONFLICT_DELIVERY", "")).strip().lower()
     if env in ("1", "true", "on", "yes"):
         return True

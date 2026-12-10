@@ -986,6 +986,20 @@ def _fts_rows(c, query: str, where_doc: str, args: list, limit: int) -> tuple:
             " JOIN knowledge_docs d ON d.id=f.doc_id " + where_doc +
             " AND knowledge_fts MATCH ? ORDER BY bm25(knowledge_fts) LIMIT ?",
             args + [match, limit]).fetchall()
+        # ★ 2026-12-10：多词查询先按 AND（全词齐）求精确，0 命中再按 OR 兜底。
+        #   为什么：用户问「主题法 分类法 标目 主题词」时，库里有讲这些概念的章节，
+        #   但四种写法不会同时出现在同一块里 → AND 得 0，语义路又过不了重排门槛，
+        #   页面就报「未找到」。OR 兜底能把「命中其中几个词」的块捞回来，bm25 自然把
+        #   命中词多的排前面；命中来源标成 fts-or，页面/调用方可以说明这次是放宽了。
+        if not rows and len(terms) > 1:
+            match_or = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+            rows = c.execute(
+                "SELECT f.doc_id, f.seq FROM knowledge_fts f"
+                " JOIN knowledge_docs d ON d.id=f.doc_id " + where_doc +
+                " AND knowledge_fts MATCH ? ORDER BY bm25(knowledge_fts) LIMIT ?",
+                args + [match_or, limit]).fetchall()
+            if rows:
+                return [(r[0], r[1]) for r in rows], len(rows), "fts-or"
         return [(r[0], r[1]) for r in rows], len(rows), "fts"
     except sqlite3.Error as error:
         _eprint(f"  [KB151] FTS 检索失败，退化 LIKE: {error}")

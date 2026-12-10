@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""B8 · 写入侧状态打标（V1.5 **G1**，2026-12-10，开关 `features.write_side_status`，**默认关**）
+"""B8 · 写入侧状态打标（V1.5 **G1**，2026-12-10，开关 `features.write_side_status`，**1.5 默认开**）
 
 **它解决什么**（V1.5 立项书 G1：`scratch/六维体检-20261127/43-V1.5立项书-20261201.md` §3.1）
 ============================================================================
@@ -163,7 +163,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_fact_edge
 def enabled() -> bool:
     """当前是否启用写入侧打标。
 
-    正式开关 `features.write_side_status`（默认 False，config 5 秒热加载）；
+    正式开关 `features.write_side_status`（1.5 默认 True，config **改完必须重启桥**）；
     `LIBMEM_WRITE_SIDE_STATUS=1/0` 只给沙箱/单测用，不写进生产 config。
     """
     env = str(os.environ.get("LIBMEM_WRITE_SIDE_STATUS", "")).strip().lower()

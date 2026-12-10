@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""B 线 · 检索侧主体过滤（`features.subject_gate`，默认关）单测。
+"""B 线 · 检索侧主体过滤（`features.subject_gate`，1.5 默认开）单测。
+
+2026-12-10 起安全默认打开（用户拍板）：缺省 True；关掉走显式 False / env=0。
 
 覆盖六件事：
-1. **默认关**：`subject_gate_enabled()` 缺省为 False；显式/环境变量优先级正确。
+1. **默认开**：`subject_gate_enabled()` 缺省为 True；显式/环境变量优先级正确。
 2. **主体归一**：我/我的猫/我的用药 → `__self__`；我弟/我妈/同事/邻居/公司 → 各自键；
    `小模型` 这类对象主体**不**被当成"他人"。
 3. **查询识别**：第一人称 → self；明确他人 → 该他人；无信号 → 不启用；
@@ -51,7 +53,7 @@ def _ids(rows):
 def test_switch():
     saved = os.environ.pop("LIBMEM_SUBJECT_GATE", None)
     try:
-        ok("默认关：subject_gate_enabled() == False", R.subject_gate_enabled() is False)
+        ok("1.5 默认开：subject_gate_enabled() == True", R.subject_gate_enabled() is True)
         os.environ["LIBMEM_SUBJECT_GATE"] = "1"
         ok("env=1 打开", R.subject_gate_enabled() is True)
         os.environ["LIBMEM_SUBJECT_GATE"] = "0"

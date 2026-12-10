@@ -162,6 +162,15 @@ DEFAULTS = {
     #        或单次调用 `retrieve(q, rerank_facts_gate=False)`（仅 A/B 与测试）。
     #   回退：改回 false / 加键 / `LIBMEM_RERANK_FACTS_GATE=0` / `LIBMEM_DISABLE=rerank_facts_gate`。
     "rerank_facts_gate": True,
+    # ★ 2026-12-10（facts 属性闭集修复，`docs/reports/facts属性闭集修复-20261210.md`）：
+    #   B2 facts 的**值形态护栏**（数量/选型/状态/阈值/调度/开关/许可）。
+    #   依据：快照 2483 条 facts 里开放值属性占 40.3%，80 条沿革边抽检假链 46.7%，
+    #   根因是「选型」塞整句决策、「数量」塞耗时/失败数/百分比/进度。
+    #   **默认关**（本轮只出证据，不改变生产行为）：关掉 = `validate_facts` 入参/返回值
+    #   与 2026-12-08 逐字一致。打开：config.yaml `features: facts_attr_guard: true`
+    #   （**改完必须重启桥**），或 env `LIBMEM_FACTS_ATTR_GUARD=1`（沙箱/单测）。
+    #   回退：改回 false / 加键 / `LIBMEM_DISABLE=facts_attr_guard`；已落库 facts 不删。
+    "facts_attr_guard": False,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}

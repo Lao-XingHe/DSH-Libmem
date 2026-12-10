@@ -243,6 +243,12 @@ check("太短的词（<3 字）走 LIKE 兜底也能搜", lambda: (lambda r: (
     f"命中 {len(r['hits'])} 块，途径 {r['route']['fts_how']}",
 )[-1])(kb151.search("词表")))
 
+check("多词查询：全词不齐时按 OR 兜底（标 fts-or）", lambda: (lambda r: (
+    _assert(r["found"] is True, "OR 兜底没命中"),
+    _assert(r["route"]["fts_how"] == "fts-or", f"分词路 {r['route']['fts_how']}"),
+    f"命中 {len(r['hits'])} 块，途径 {r['route']['fts_how']}",
+)[-1])(kb151.search("受控语言 量子咖啡机")))
+
 # ---------------------------------------------------------------- 7b. 门槛（未找到）
 nonsense = kb151.search("量子咖啡机 zzzqqq 稻壳温度曲线", top_k=3)
 check("门槛：语义路没有真匹配时**明确「未找到」**（不假装命中）", lambda: (

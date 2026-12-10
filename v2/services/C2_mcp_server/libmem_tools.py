@@ -49,7 +49,7 @@ def _plugin_version() -> str:
             return version
     except Exception:                                        # noqa: BLE001
         pass
-    return "1.5.0-alpha"
+    return "1.5.1"
 
 
 #: 服务版本串。HTTP 桥的 `/health` 与 `/version` 都用它；版本号跟 `package.json` 走。

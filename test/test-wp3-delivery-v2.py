@@ -54,7 +54,7 @@ def _conn(with_v2: bool = True) -> sqlite3.Connection:
     return conn
 
 
-def _fake_pointers(ids, snippet_chars, stats):
+def _fake_pointers(ids, snippet_chars, stats, **kwargs):
     out = {}
     for mid in ids:
         out[mid] = {"memory_id": mid, "content_path": "x.jsonl",

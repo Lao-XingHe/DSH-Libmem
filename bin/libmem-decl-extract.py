@@ -37,21 +37,31 @@ PROMPT = """你是记忆系统的「状态声明抽取器」。输入是一轮�
 每条字段（全部必填）：
 {"object":"规范名","object_raw":"原文里逐字出现的对象 span","owner_raw":"原文里逐字出现的主体 span（没有就空串）",
  "kind":"模型|服务|组件|配置项|文档|项目|数据表|接口","attribute":"版本|数量|路径|开关|选型|阈值|调度|名称|状态|许可",
- "value":"取值本身","speech_act":"declare|mutate|narrate|hypothesize|procedure","evidence_quote":"原文逐字一句（≤80字）"}
+ "value":"取值本身（照抄原文写法）","speech_act":"declare|mutate|narrate|hypothesize|procedure","evidence_quote":"原文逐字一句（≤120字，必须同时含 value 和状态标记）"}
 
 硬性要求：
-1) **evidence_quote 必须逐字摘自原文**（连续子串），我会程序校验；编造直接拒。
-2) **object_raw 必须是 evidence_quote 里的连续子串**（严格逐字包含）；写不出就不输出这条。
+1) **evidence_quote 必须逐字摘自原文**（连续子串，不要改写、不要补字），我会程序校验；编造直接拒。
+2) **evidence_quote 里必须同时能找到 value 和至少一个状态标记**，长度 ≤120 字。
+   状态标记闭集：现在/当前/已经/改为/改成/换回/推翻/不再用/停用/启用/调整为/更新为/替换为/改回/调到/调为/变成/结论/决定。
+3) **一句写不下就抄整句，不要为了短而截断**：优先把「同时含 value 和状态标记」的那一句**完整**抄下来；
+   整句超过 120 字时，截取一段仍**同时含 value 和状态标记**的连续子串。截完 value 或标记掉到引文外的，不要输出这条。
+4) **object_raw 必须是 evidence_quote 里的连续子串**（严格逐字包含）；写不出就不输出这条。
    例：原文「重排模型最终结论 = 不换，保留 bge」，object_raw 只能写「重排模型」；
    原文「许可证从 PolyForm 改为 MIT」，「许可证」可以，但要判断这是谁的许可证。
-3) owner_raw 同样必须逐字出现在 evidence_quote 里；用于回答「谁的版本/谁的许可证/谁的条数」。
+5) owner_raw 同样必须逐字出现在 evidence_quote 里；用于回答「谁的版本/谁的许可证/谁的条数」。
    泛称或名词化对象（许可证/版本/数量/默认条数/开关）**必须**填 owner_raw，否则不输出。
-4) kind 只能从 8 类里选；判不准就选最接近的，别空着。
-5) object（规范名）可以比 object_raw 更规范（例如 object_raw「bge-m3 模型卡」→ object「bge-m3」），但必须有原文依据。
-6) attribute 闭集：版本/数量/路径/开关/选型/阈值/调度/名称/状态/许可。
-7) value 只写取值（bge-reranker-v2-m3 / v1.4 / 9B / 关闭 / 每 3 小时 / MIT / 50 条 / 3）；不许句子、箭头、配置键名。
-8) speech_act：declare（明确现在是什么值）/ mutate（明确原值被改：改为/改成/换回/换成/推翻/不再用/停用/启用/调整为/更新为/替换为/改回）/ narrate（叙述事件）/ hypothesize（假设）/ procedure（流程）。只有 declare/mutate 算声明，其余也输出。
-9) 历史汇总/回顾/表格行 → narrate；一条对话最多 3 条；宁缺勿滥。
+6) kind 只能从 8 类里选；判不准就选最接近的，别空着。
+7) object（规范名）可以比 object_raw 更规范（例如 object_raw「bge-m3 模型卡」→ object「bge-m3」），但必须有原文依据。
+8) attribute 闭集：版本/数量/路径/开关/选型/阈值/调度/名称/状态/许可。
+9) value 只写取值（bge-reranker-v2-m3 / v1.4 / 9B / 关闭 / 每 3 小时 / MIT / 50 条 / 3）；不许句子、箭头、配置键名。
+   value 的写法要在 evidence_quote 里**逐字**找得到：开关用 开/关/开启/关闭/启用/禁用；原文写「开着」value 就写「开」、
+   写「关着」就写「关」；状态用 2~8 字原文词（保留/已删除/封存/生效）。
+10) speech_act：declare（明确现在是什么值）/ mutate（明确原值被改：改为/改成/换回/换成/推翻/不再用/停用/启用/调整为/更新为/替换为/改回）/ narrate（叙述事件）/ hypothesize（假设）/ procedure（流程）。只有 declare/mutate 算声明，其余也输出。
+11) 历史汇总/回顾/表格行 → narrate；**一条对话最多 3 条**（多写的会被截掉），同一条声明不要重复输出；
+    输出完 JSON 立刻停止，不要再解释；宁缺勿滥。
+
+输出前逐条自检，任何一条不满足就删掉它：evidence_quote 逐字在原句里？≤120 字？value 和状态标记都在引文里？
+object_raw 在引文里？
 
 【用户】{user}
 【助手】{assistant}

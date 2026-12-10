@@ -2,8 +2,9 @@
 """V1.5 G1（写入侧状态打标）+ G2（冲突交付）回归测试（2026-12-10）。
 
 覆盖六件事（每条都对应任务书里的一条约束）：
-1. **默认关**：两个开关在 `features.DEFAULTS` 里都是 False；`mark_batch()` 返回 None、
-   `attach()` 返回**同一个对象**（不是副本）→ 旧行为逐字一致。
+1. **默认值**：G1 随 1.5 安全默认打开；G2 已弃用（键保留、默认 False）。
+   显式关（env=0）时 `mark_batch()` 返回 None、`attach()` 返回**同一个对象**（不是副本）
+   → 旧行为逐字一致。
 2. **G1 只在明确改值触发**：同值重复写不标、不建边；第二个不同值才「旧 superseded +
    新 current + 一条边」；没有 facts 的记忆不标。
 3. **不猜**：属性不在 facts 闭集 → 丢；`source_quote` 空 → 丢；新值日期早于旧值 → 不建边。
@@ -100,26 +101,27 @@ def _rows(mid):
     return W.status_map(None, [mid]).get(mid) or []
 
 
-# ---------------------------------------------------------------- ① 默认关
+# ---------------------------------------------------------------- ① 默认值 / 关闭
 def test_default_off():
-    ok("features.DEFAULTS 有 write_side_status 且为 False",
-       features.DEFAULTS.get("write_side_status") is False)
-    ok("features.DEFAULTS 有 conflict_delivery 且为 False",
+    # 2026-12-10：G1 随 1.5 安全默认打开；G2 弃用（保留键、默认关）。
+    ok("features.DEFAULTS 有 write_side_status 且为 True（1.5 默认开）",
+       features.DEFAULTS.get("write_side_status") is True)
+    ok("features.DEFAULTS 有 conflict_delivery 且为 False（已弃用）",
        features.DEFAULTS.get("conflict_delivery") is False)
-    with Flags(g1=None, g2=None):
+    with Flags(g1="0", g2="0"):
         features.reset_cache()
-        ok("默认关：W.enabled()=False", W.enabled() is False)
+        ok("显式关：W.enabled()=False", W.enabled() is False)
         ok("默认关：C.enabled()=False", C.enabled() is False)
         _fresh_db()
         rep = W.mark_batch([_mem("a" * 12, "2025-01-01",
                                 [_fact("我", "居住地", "广州天河", "2025-01-01")])],
                            existing_ids=set())
-        ok("默认关：mark_batch 返回 None（调用方不加字段）", rep is None)
-        ok("默认关：不建表", W.rows() == [])
+        ok("关时：mark_batch 返回 None（调用方不加字段）", rep is None)
+        ok("关时：不建表", W.rows() == [])
         resp = {"items": [{"memory_id": "a" * 12, "summary": "x"}]}
         out = C.attach(resp)
-        ok("默认关：attach 返回同一个对象", out is resp)
-        ok("默认关：交付逐字不变",
+        ok("关时：attach 返回同一个对象", out is resp)
+        ok("关时：交付逐字不变",
            json.dumps(out, ensure_ascii=False) == json.dumps(resp, ensure_ascii=False))
 
 
@@ -195,9 +197,9 @@ def test_g1_only_on_explicit_change():
 def test_g1_no_guessing():
     with Flags(g1="1"):
         _fresh_db()
-        ok("属性不在闭集（跑步频率）→ 丢",
+        ok("属性不在闭集（会议时长）→ 丢",
            _write(_mem("n1" * 6, "2025-01-01",
-                       [_fact("我", "跑步频率", "每周三次", "2025-01-01")]))["dropped_invalid"] == 1)
+                       [_fact("我", "会议时长", "三个小时", "2025-01-01")]))["dropped_invalid"] == 1)
         ok("source_quote 为空 → 丢",
            _write(_mem("n2" * 6, "2025-01-02",
                        [_fact("我", "居住地", "广州天河", "2025-01-02", "")]))["dropped_invalid"] == 1)
