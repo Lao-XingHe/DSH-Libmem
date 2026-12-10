@@ -17,6 +17,7 @@
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -98,11 +99,11 @@ async function callRoute (routes, key, opts = {}) {
 function makeService (mode = {}) {
   const calls = []
   const flagsFull = {
-    warm_facts: { enabled: false, source: 'default' },
-    write_side_status: { enabled: false, source: 'default' },
-    conflict_delivery: { enabled: false, source: 'default' },
-    delivery_k10: { enabled: false, source: 'default' },
-    subject_gate: { enabled: false, source: 'default' },
+    warm_facts: { enabled: true, source: 'default' },
+    write_side_status: { enabled: true, source: 'default' },
+    delivery_k10: { enabled: true, source: 'default' },
+    subject_gate: { enabled: true, source: 'default' },
+    rerank_facts_gate: { enabled: true, source: 'default' },
     citations: { enabled: true, source: 'default' },
   }
   const flagsOld = {
@@ -127,11 +128,16 @@ function makeService (mode = {}) {
   const service = {
     calls,
     base: 'http://127.0.0.1:8768',
+    configPath: '',
     status: { mode: 'reused', pid: 1234, calls: 0, failures: 0, restarts: 0, lastError: null, lastCall: null },
     async health () {
       return {
         version: `LibMem/${pkg.version}（书房 OS 内核）`,
-        paths: { baseDir: 'D:/data', coldVault: 'D:/vault' },
+        paths: {
+          baseDir: 'D:/data',
+          coldVault: 'D:/vault',
+          ...(this.configPath ? { configPath: this.configPath } : {}),
+        },
         poller: { state: 'idle', detail: '' },
       }
     },
@@ -221,8 +227,10 @@ check('注册了 1.5 的三条只读路由', () => {
     assert.equal(r.json.ok, true)
     assert.equal(r.json.loaded, true)
     assert.deepEqual(r.json.missing, [])
-    assert.equal(r.json.flags.warm_facts.name, 'facts 抽取')
-    assert.equal(r.json.flags.warm_facts.enabled, false)
+    assert.equal(r.json.flags.warm_facts.name, '事实提炼')
+    assert.equal(r.json.flags.warm_facts.enabled, true)
+    assert.equal(r.json.flags.rerank_facts_gate.name, '值查询精排')
+    assert.equal(r.json.flags.conflict_delivery, undefined, 'G2 不应出现在 1.5 功能面')
     return `5 个开关，source=${r.json.flags.warm_facts.source}`
   })
 }
@@ -239,7 +247,7 @@ check('注册了 1.5 的三条只读路由', () => {
   const r = await callRoute(host.routes, 'exact /libmem/flags')
   check('flags 旧进程：loaded=false 且 missing 正好 4 个', () => {
     assert.equal(r.json.loaded, false)
-    assert.deepEqual(r.json.missing, ['write_side_status', 'conflict_delivery', 'delivery_k10', 'subject_gate'])
+    assert.deepEqual(r.json.missing, ['write_side_status', 'delivery_k10', 'subject_gate', 'rerank_facts_gate'])
     assert.equal(r.json.flags.write_side_status.source, 'missing')
     return `missing=${r.json.missing.join(',')}`
   })
@@ -389,6 +397,112 @@ check('注册了 1.5 的三条只读路由', () => {
   check('未知动作仍然 400', () => {
     assert.equal(bad.status, 400)
     return bad.json.error
+  })
+}
+
+/* ---- action: set_feature（1.5 设置页）---- */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'libmem-set-feature-'))
+  const cfg = path.join(dir, 'config.yaml')
+  const original = [
+    '# 顶层注释：不要丢',
+    'server:',
+    '  api_port: 8766',
+    '',
+    'features:',
+    '  # 跨卡题补检的注释也要留着',
+    '  cross_card: true',
+    '  warm_facts: false  # 旧的显式值',
+    '',
+    'other:',
+    '  keep: 1',
+    '',
+  ].join('\n')
+  fs.writeFileSync(cfg, original, 'utf8')
+  service.configPath = cfg
+
+  const r = await callRoute(routes, 'exact /libmem/action', {
+    method: 'POST', url: '/libmem/action',
+    body: JSON.stringify({ action: 'set_feature', key: 'warm_facts', enabled: true }),
+  })
+  check('set_feature：写 config、返回 restartRequired、先备份', () => {
+    assert.equal(r.status, 200)
+    assert.equal(r.json.ok, true)
+    assert.equal(r.json.key, 'warm_facts')
+    assert.equal(r.json.enabled, true)
+    assert.equal(r.json.previous, false)
+    assert.equal(r.json.restartRequired, true)
+    assert.ok(r.json.backupPath && fs.existsSync(r.json.backupPath), '没有生成备份')
+    assert.equal(fs.readFileSync(r.json.backupPath, 'utf8'), original, '备份不是原文')
+    const now = fs.readFileSync(cfg, 'utf8')
+    assert.ok(now.includes('warm_facts: true  # 旧的显式值'), '值没改或行内注释丢了')
+    assert.ok(now.includes('# 跨卡题补检的注释也要留着'), '段内注释丢了')
+    assert.ok(now.includes('# 顶层注释：不要丢') && now.includes('other:'), '段外内容丢了')
+    assert.ok(now.includes('cross_card: true'), '别的键被改了')
+    return `backup=${path.basename(r.json.backupPath)}`
+  })
+
+  const add = await callRoute(routes, 'exact /libmem/action', {
+    method: 'POST', url: '/libmem/action',
+    body: JSON.stringify({ action: 'set_feature', key: 'subject_gate', enabled: true }),
+  })
+  check('set_feature：键不存在时插进 features 段，不新建第二个 features', () => {
+    assert.equal(add.json.ok, true)
+    const now = fs.readFileSync(cfg, 'utf8')
+    assert.equal((now.match(/^features:/gm) || []).length, 1, '出现了两个 features:')
+    assert.ok(now.includes('  subject_gate: true'), '没插入')
+    return 'insert ok'
+  })
+
+  const badKey = await callRoute(routes, 'exact /libmem/action', {
+    method: 'POST', url: '/libmem/action',
+    body: JSON.stringify({ action: 'set_feature', key: 'conflict_delivery', enabled: true }),
+  })
+  check('set_feature 白名单：G2 conflict_delivery 被拒（400 + allowed 5 键）', () => {
+    assert.equal(badKey.status, 400)
+    assert.equal(badKey.json.ok, false)
+    assert.deepEqual(badKey.json.allowed, ['warm_facts', 'write_side_status', 'delivery_k10', 'subject_gate', 'rerank_facts_gate'])
+    assert.ok(!fs.readFileSync(cfg, 'utf8').includes('conflict_delivery'), '被拒的键不该写进配置')
+    return 'whitelist ok'
+  })
+
+  const badType = await callRoute(routes, 'exact /libmem/action', {
+    method: 'POST', url: '/libmem/action',
+    body: JSON.stringify({ action: 'set_feature', key: 'warm_facts', enabled: 'yes' }),
+  })
+  check('set_feature：enabled 不是布尔 → 400', () => {
+    assert.equal(badType.status, 400)
+    return badType.json.error
+  })
+
+  const backupsBefore = fs.readdirSync(dir).filter((n) => n.includes('.bak-set-feature-')).length
+  const noCfg = await callRoute(routes, 'exact /libmem/action', {
+    method: 'POST', url: '/libmem/action',
+    body: JSON.stringify({ action: 'set_feature', key: 'delivery_k10', enabled: true }),
+  })
+  check('set_feature：所有键走白名单（delivery_k10 可写）', () => {
+    assert.equal(noCfg.json.ok, true)
+    assert.equal(noCfg.json.restartRequired, true)
+    return noCfg.json.key
+  })
+  check('每次写配置都多一份备份（不是只在第一次）', () => {
+    const backupsAfter = fs.readdirSync(dir).filter((n) => n.includes('.bak-set-feature-')).length
+    assert.ok(backupsAfter > backupsBefore, `备份没有增加：${backupsBefore} → ${backupsAfter}`)
+    return `${backupsBefore} → ${backupsAfter}`
+  })
+
+  // 桥没自报 configPath 且 baseDir 下没有 config.yaml → 明确失败，不猜路径乱写
+  service.configPath = ''
+  const missing = await callRoute(routes, 'exact /libmem/action', {
+    method: 'POST', url: '/libmem/action',
+    body: JSON.stringify({ action: 'set_feature', key: 'warm_facts', enabled: true }),
+  })
+  check('set_feature：找不到 config.yaml 时 ok=false（不乱写）', () => {
+    assert.equal(missing.status, 200)
+    assert.equal(missing.json.ok, false)
+    assert.equal(missing.json.restartRequired, false)
+    assert.ok(String(missing.json.error).includes('config.yaml'))
+    return String(missing.json.error).slice(0, 40)
   })
 }
 

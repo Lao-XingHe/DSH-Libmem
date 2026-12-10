@@ -122,6 +122,15 @@ def main():
        T._plugin_version() == pkg["version"], f"{T._plugin_version()} vs {pkg['version']}")
 
     # ---- 7 之前：开关名单必须与 DEFAULTS 同步（否则 /libmem/flags 会误报「进程旧」）----
+    # ★ 2026-12-10 用户拍板：G2 冲突交付移出 1.5 功能面，白名单只剩 5 个安全开关。
+    ok("V15_FLAGS 正好 5 个安全开关（不含 conflict_delivery）",
+       T.V15_FLAGS == ("warm_facts", "write_side_status", "delivery_k10",
+                       "subject_gate", "rerank_facts_gate"), T.V15_FLAGS)
+    for key in T.V15_FLAGS:
+        ok(f"1.5 开关 {key} 默认开", features.DEFAULTS.get(key) is True,
+           features.DEFAULTS.get(key))
+    ok("conflict_delivery 保留键但默认关（已弃用，不删避免回滚/测试断）",
+       features.DEFAULTS.get("conflict_delivery") is False)
     for key in T.V15_FLAGS:
         ok(f"1.5 开关 {key} 在 features.DEFAULTS 里", key in features.DEFAULTS)
     fs = T.features_status()
@@ -139,6 +148,8 @@ def main():
        st["facts"])
     ok("空库：scope 三态字段齐全且全 0（P1-1）",
        st.get("scope") == {"current": 0, "legacy": 0, "unknown": 0}, st.get("scope"))
+    ok("空库：向量缓存字段齐全（运行页高级信息用）",
+       set(st.get("cache") or {}) >= {"enabled", "entries", "size_mb"}, st.get("cache"))
     ok("空库：fact_status table=false（不回退旧沿革表）",
        st["status"]["table"] is False and st["status"]["rows"] == 0, st["status"])
     ok("空库：FTS 两张表 table=false",

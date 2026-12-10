@@ -1,17 +1,14 @@
 # -*- coding: utf-8 -*-
-"""方案 C（facts 重排门控）单元测试：默认关 / 值类判定 / 重排文本分流 / 诊断字段。
+"""方案 C（facts 重排门控）单元测试：默认开 / 值类判定 / 重排文本分流 / 诊断字段。
 
-沙箱位置：`scratch/migration15-full/code-tests/`（被测代码 = 同级 `code-c/`，
-即生产快照 + 本开关）。进生产时挪到 `dsh-libmem/test/test-rerank-facts-gate.py`，
-把 CODE 换成 `os.path.join(ROOT, "v2")` 即可，断言不用改。
-
-跑法： python -X utf8 scratch\\migration15-full\\code-tests\\test-rerank-facts-gate.py
+2026-12-10 起 1.5 安全默认打开（用户拍板）；关掉的行为用显式 False / env=0 验证。
+进生产后被测代码就是本仓库 `v2/`。
 """
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODE = os.path.join(os.path.dirname(HERE), "code-c")
+CODE = os.path.join(os.path.dirname(HERE), "v2")
 sys.path.insert(0, CODE)
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -38,9 +35,13 @@ FACTS = "上下文压缩阈值改成 80% 压缩阈值 阈值 80% 2026-11-02 压�
 
 
 def main() -> int:
-    # ① 默认关
-    check(features.DEFAULTS.get("rerank_facts_gate") is False,
-          "默认关：features.DEFAULTS['rerank_facts_gate'] is False")
+    # ① 1.5 默认开（安全默认）；关掉靠显式 False / env / LIBMEM_DISABLE
+    check(features.DEFAULTS.get("rerank_facts_gate") is True,
+          "1.5 默认开：features.DEFAULTS['rerank_facts_gate'] is True")
+    check(features.enabled("rerank_facts_gate") is True, "默认走 features → 开")
+    os.environ["LIBMEM_DISABLE"] = "rerank_facts_gate"
+    check(features.enabled("rerank_facts_gate") is False, "LIBMEM_DISABLE 可一票关掉")
+    os.environ.pop("LIBMEM_DISABLE", None)
     os.environ.pop("LIBMEM_RERANK_FACTS_GATE", None)
     check(R.rerank_facts_gate_enabled(False) is False, "显式 False 优先（关）")
     check(R.rerank_facts_gate_enabled(True) is True, "显式 True 优先（开）")

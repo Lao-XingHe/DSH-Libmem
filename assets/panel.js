@@ -429,7 +429,7 @@
         }
         if (fl && fl.ok !== false) {
           var onCount = 0
-          var flagKeys = ['warm_facts', 'write_side_status', 'conflict_delivery', 'delivery_k10', 'subject_gate']
+          var flagKeys = ['warm_facts', 'write_side_status', 'delivery_k10', 'subject_gate', 'rerank_facts_gate']
           for (var fi = 0; fi < flagKeys.length; fi++) {
             if (fl.flags && fl.flags[flagKeys[fi]] && fl.flags[flagKeys[fi]].enabled) onCount++
           }

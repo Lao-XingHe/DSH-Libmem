@@ -41,17 +41,25 @@ def ok(name, cond, detail=""):
 
 
 class Env:
-    """临时设置/清空 LIBMEM_WARM_FACTS，并刷 features 缓存。"""
+    """临时设置/清空 LIBMEM_WARM_FACTS，并刷 features 缓存。
 
-    def __init__(self, value=None):
+    2026-12-10 起 warm_facts 默认开：验「关」的行为要用 `disable=True`
+    （LIBMEM_DISABLE=warm_facts），不能再靠「不设 env」。
+    """
+
+    def __init__(self, value=None, disable=False):
         self.value = value
+        self.disable = disable
         self.old = os.environ.get("LIBMEM_WARM_FACTS")
+        self.old_disable = os.environ.get("LIBMEM_DISABLE")
 
     def __enter__(self):
         if self.value is None:
             os.environ.pop("LIBMEM_WARM_FACTS", None)
         else:
             os.environ["LIBMEM_WARM_FACTS"] = self.value
+        if self.disable:
+            os.environ["LIBMEM_DISABLE"] = "warm_facts"
         features.reset_cache()
         F.enabled()
         return self
@@ -61,6 +69,10 @@ class Env:
             os.environ.pop("LIBMEM_WARM_FACTS", None)
         else:
             os.environ["LIBMEM_WARM_FACTS"] = self.old
+        if self.old_disable is None:
+            os.environ.pop("LIBMEM_DISABLE", None)
+        else:
+            os.environ["LIBMEM_DISABLE"] = self.old_disable
         features.reset_cache()
 
 
@@ -73,10 +85,12 @@ ENTRY = {
 ORIGINAL = ENTRY["user"] + "\n" + ENTRY["assistant"]
 
 
-def test_default_off_and_prompt_identical():
+def test_default_on_and_off_prompt_identical():
     with Env(None):
-        ok("默认关：features.warm_facts=false", features.enabled("warm_facts") is False)
-        ok("默认关：facts.enabled()=false", F.enabled() is False)
+        ok("默认开：features.warm_facts=true", features.enabled("warm_facts") is True)
+        ok("默认开：facts.enabled()=true", F.enabled() is True)
+    with Env(None, disable=True):
+        ok("关（LIBMEM_DISABLE）：facts.enabled()=false", F.enabled() is False)
         p = W._protocol_prompt("用户测试原文", "助手测试回复")
         # 接入前（2026-12-08 18:38 快照）的 prompt 逐字哈希
         ok("关时 prompt 逐字一致",
@@ -102,7 +116,7 @@ def test_payload_off_identical():
     result = {"task_type": "验证", "summary": "用户说了锻炼的事。",
               "topics": ["锻炼"], "entities": ["跑步"], "relations": [],
               "temporal": [], "drafted": False}
-    with Env(None):
+    with Env(None, disable=True):
         payload, stats = W._payload_from_result(dict(result), ENTRY, "2025-09-28", "uid-1")
     expected = set(result) | {"id", "ref", "callCount", "createdAt",
                               "source_date", "session_id"}
@@ -233,7 +247,7 @@ def test_b3_columns_and_index():
         hits_sel = S.fts_search("四十分钟", k=5)
         ok("raw_excerpt 不进 FTS", "b" * 12 not in hits_sel, hits_sel)
 
-    with Env(None):
+    with Env(None, disable=True):
         fts = S.fts_rebuild()
         ok("关时 FTS 重建成功", fts == 2)
         hits = S.fts_search("单车发电", k=5)
@@ -255,7 +269,7 @@ def test_b3_columns_and_index():
 
 
 def test_warm_to_memory_switch():
-    with Env(None):
+    with Env(None, disable=True):
         m = WI.warm_to_memory({"source_date": "2025-09-28", "ref": "2025-09-28#cold-123",
                                "summary": "用户说了锻炼的事。", "entities": ["跑步"]})
         ok("关时 warm_to_memory 无 facts/raw_excerpt 键",
@@ -272,7 +286,7 @@ def test_warm_to_memory_switch():
 
 
 def main():
-    test_default_off_and_prompt_identical()
+    test_default_on_and_off_prompt_identical()
     test_prompt_on_has_vocab()
     test_payload_off_identical()
     test_validate_facts_rules()

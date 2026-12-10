@@ -34,7 +34,8 @@ from __future__ import annotations
 
 import os
 
-# 默认值就是"发布时的安全值"：只读增强全开，会改排序/输出的全关。
+# 默认值就是"发布时的安全值"：只读增强全开；1.5 的五项安全增强也默认开
+# （显式灰度过的量级，回退只需一个键）；争议项/实验项仍默认关。
 DEFAULTS = {
     "citations": True,           # L1：引文边（写入时建边、citations 工具）
     "collocate": True,           # L2：聚合清单
@@ -66,7 +67,7 @@ DEFAULTS = {
     #   R@5 86.4%→88.6%、MRR 0.784→0.830、零回退（+2.2 点在 44 题上统计不成立，
     #   只能算方向证据）。它治的是「RRF 等权被条数稀释 + Phase2 余弦洗掉词法名次」。
     #   **默认关**：关掉 = 逐字回到 2026-12-07 的生产行为（连一个浮点加法都不多）。
-    #   打开：config.yaml `features: retrieval_b2: true`（5 秒缓存，不用重启），
+    #   打开：config.yaml `features: retrieval_b2: true`（**改完必须重启桥**：进程启动时读一次配置），
     #        或单次调用 `retrieve(q, retrieval_b2=True)`（仅供 A/B 与测试）。
     #   回退：改回 false / 从配置删掉该键，或用 `LIBMEM_DISABLE=retrieval_b2`。
     "retrieval_b2": False,
@@ -76,7 +77,7 @@ DEFAULTS = {
     #   +11.4 点、5 涨 0 跌）；原文路单独当交付路只有 45.5/54.5，它的合理角色是**补候选**。
     #   只改词法路名次表，不做第五路投票、不改融合公式。
     #   **默认关**：关掉 = 逐字回到 2026-12-08 的行为（只按语言选一张表）。
-    #   打开：config.yaml `features: lexical_union: true`（5 秒缓存，不用重启），
+    #   打开：config.yaml `features: lexical_union: true`（**改完必须重启桥**：进程启动时读一次配置），
     #        或环境变量 `LIBMEM_LEX_UNION=1`（进程级，最高优先；=0 强制关），
     #        或单次调用 `retrieve(q, lexical_union=True)`（仅供 A/B 与测试）。
     #   回退：改回 false / 删掉该键 / `LIBMEM_LEX_UNION=0` / `LIBMEM_DISABLE=lexical_union`。
@@ -100,63 +101,67 @@ DEFAULTS = {
     #   依据 `docs/reports/温记忆v2-审计与原型-20261208.md`：只加 facts、摘要一字不改，
     #   冲突 bench @5 6/21→15/21（BM25）/9/21→19/21（向量），9B 真抽 17/21，
     #   source_quote 逐字 39/39（McNemar p<.005）。
-    #   **默认关**：关掉 = 旧 prompt / 旧 payload / 旧索引文本逐字一致（facts 不落库、
-    #   raw_excerpt 不落库、FTS 只索引 summary+entities）。
-    #   打开：config.yaml `features: warm_facts: true`（5 秒缓存，不用重启），
-    #        或 env `LIBMEM_WARM_FACTS=1`（单次进程，见 warm_extractor._facts_enabled）。
-    #   回退：改回 false / 删键，或 `LIBMEM_DISABLE=warm_facts`；已落库的 facts 不会删，
+    #   **1.5 默认开**（2026-12-10 用户拍板）：关掉 = 逐字回到 1.4 的旧 prompt /
+    #   旧 payload / 旧索引文本（facts 不落库、raw_excerpt 不落库、FTS 只索引
+    #   summary+entities）。
+    #   关掉：config.yaml `features: warm_facts: false`（**改完必须重启桥**：进程启动时读一次配置），
+    #        或 env `LIBMEM_WARM_FACTS=0`（单次进程，见 warm_extractor._facts_enabled）。
+    #   回退：改回 false / 加键，或 `LIBMEM_DISABLE=warm_facts`；已落库的 facts 不会删，
     #        只是不再进索引（回滚的是行为，不是数据）。
-    "warm_facts": False,
+    "warm_facts": True,
     # ★ 2026-12-10（V1.5 G1 写入侧状态打标）：新记忆入库时读它自己的 facts，
     #   同一 (subject, attribute) 第二次出现**不同** value → 旧条目标 superseded、
     #   新条目标 current、写一条 fact_succession_edges 边。
     #   依据 `scratch/六维体检-20261127/43-V1.5立项书-20261201.md` §3.1 与
     #   `docs/reports/检索失败归因-20261208.md`（读路径的状态头靠规则现算，described
-    #   准确率 82%/69%）。**默认关**：关掉 = 模块不被调用，写入与交付逐字回到 1.4.x。
+    #   准确率 82%/69%）。**1.5 默认开**（2026-12-10 用户拍板）。
     #   依赖 `features.warm_facts`（没有 facts 就没有输入，标 0 条不是错误）。
-    #   打开：config.yaml `features: write_side_status: true`，或沙箱 env
-    #        `LIBMEM_WRITE_SIDE_STATUS=1`；回退：改回 false / 删键 /
+    #   关掉：config.yaml `features: write_side_status: false`，或沙箱 env
+    #        `LIBMEM_WRITE_SIDE_STATUS=0`；回退：改回 false / 加键 /
     #        `LIBMEM_DISABLE=write_side_status`（已打的标不删，只是不再更新与交付）。
-    "write_side_status": False,
+    "write_side_status": True,
     # ★ 2026-12-10（V1.5 G2 冲突交付）：命中条目里同一 (subject, attribute) 同时有
     #   current 与 superseded 时，交付把现行提到前面并附一行「另有旧值：X（日期 已作废）」。
-    #   不删旧值、不猜、无冲突不加行。**默认关**：关掉 = attach() 原样返回同一个对象，
-    #   交付与 1.4.x 逐字一致。
-    #   打开：config.yaml `features: conflict_delivery: true`，或沙箱 env
-    #        `LIBMEM_CONFLICT_DELIVERY=1`；回退：改回 false / 删键 /
-    #        `LIBMEM_DISABLE=conflict_delivery`。
+    #   **⚠️ 已弃用（2026-12-10 用户拍板，移出 1.5 功能面）**：强读者 20/21 对 20/21
+    #   零增益、+24% 字符、status 只有 4 条边 —— 证据见
+    #   `docs/LibMem-避坑指南-经验字典-20261202.md`（G2 条目）。
+    #   键**保留不删**（测试/旧配置/回滚不因缺键断）；默认 False，且不出现在
+    #   设置页「实验项」与 `set_feature` 白名单里，不要重新打开。
     "conflict_delivery": False,
     # ★ 2026-12-10（A 线交付层）：k10 + 「上一版」保底。
     #   依据 `docs/reports/bench-v2-云端facts-20261210.md` §十.5：timeline 73.3% 已贴着
     #   top-5 的箱子盖（一槽 4 个版本装不进 5 条），multi_hop 只有 30%，superseded 的漏题
     #   里 2 道是「上一版」被挤出前 5。打开后：timeline/multi_hop 交付 10 条；superseded
     #   交付 5 条 + 强制补一条「上一版」（先读 G1 status 链，没有 status 退 facts 口径）；
-    #   其他题型保持 5 条。**默认关**：关掉 = 候选池/预算/交付条数一行都不动，与 1.4.x 逐字一致。
-    #   打开：config.yaml `features: delivery_k10: true`，或沙箱 env `LIBMEM_DELIVERY_K10=1`；
-    #   回退：改回 false / 删键 / `LIBMEM_DISABLE=delivery_k10`。
-    "delivery_k10": False,
+    #   其他题型保持 5 条。**1.5 默认开**（2026-12-10 用户拍板）：关掉 = 候选池/
+    #   预算/交付条数一行都不动，与 1.4.x 逐字一致。
+    #   关掉：config.yaml `features: delivery_k10: false`，或沙箱 env
+    #        `LIBMEM_DELIVERY_K10=0`；回退：改回 false / 加键 / `LIBMEM_DISABLE=delivery_k10`。
+    "delivery_k10": True,
     # ★ 2026-12-10（B 线：检索侧主体过滤）：查询侧认出「这句话问的是谁」，候选层把明确
     #   属于别的主体（我弟/我妈/同事/邻居/公司…）的 facts 条目去掉，治「同值不同主体」
     #   的张冠李戴（bench v2：相似对象诱饵泄漏 9/12）。
-    #   **默认关**：关掉 = retrieve() 一次都不调用本块，行为与改动前逐字一致。
-    #   无 facts 的条目、无主体信号的查询一律不动（只减他人主体，不砍召回）。
-    #   打开：config.yaml `features: subject_gate: true`（5 秒缓存，不用重启），
-    #        或 env `LIBMEM_SUBJECT_GATE=1`（进程级最高优先；=0 强制关），
-    #        或单次调用 `retrieve(q, subject_gate=True)`（仅 A/B 与测试）。
-    #   回退：改回 false / 删键 / `LIBMEM_SUBJECT_GATE=0` / `LIBMEM_DISABLE=subject_gate`。
-    "subject_gate": False,
+    #   **1.5 默认开**（2026-12-10 用户拍板）：关掉 = retrieve() 一次都不调用本块，
+    #   行为与改动前逐字一致。无 facts 的条目、无主体信号的查询一律不动
+    #   （只减他人主体，不砍召回）。
+    #   关掉：config.yaml `features: subject_gate: false`（**改完必须重启桥**），
+    #        或 env `LIBMEM_SUBJECT_GATE=0`（进程级最高优先；=1 强制开），
+    #        或单次调用 `retrieve(q, subject_gate=False)`（仅 A/B 与测试）。
+    #   回退：改回 false / 加键 / `LIBMEM_SUBJECT_GATE=0` / `LIBMEM_DISABLE=subject_gate`。
+    "subject_gate": True,
     # ★ 2026-12-10（方案 C：facts 重排门控）：**只对值类查询**让重排读 facts，其余查询
     #   重排只读 `summary + core_entities`（= 方案 A 现状）。
     #   依据 `docs/reports/方案C-facts重排门控-20261210.md`：全量 facts 进重排时 44 题
     #   37/37、值探针 @1 41/60；facts 不进重排时 44 题 39/40、值探针 @1 19/60 ——
     #   收益与回退同源。门控想两边都要：值类查询（多少/是哪个/版本/阈值/路径/开关/
     #   许可/几…，或"直接把值当查询"短片段）恢复 facts，语义类查询保持方案 A。
-    #   **默认关**：关掉 = 方案 A 的现状（facts 不进重排，只进 FTS），交付逐字不变。
-    #   打开：config.yaml `features: rerank_facts_gate: true`（5 秒缓存，不用重启），
-    #        或 env `LIBMEM_RERANK_FACTS_GATE=1`（进程级最高优先；=0 强制关），
-    #        或单次调用 `retrieve(q, rerank_facts_gate=True)`（仅 A/B 与测试）。
-    #   回退：改回 false / 删键 / `LIBMEM_RERANK_FACTS_GATE=0` / `LIBMEM_DISABLE=rerank_facts_gate`。
-    "rerank_facts_gate": False,
+    #   **1.5 默认开**（2026-12-10 用户拍板）：关掉 = 方案 A 的现状（facts 不进重排，
+    #   只进 FTS），交付逐字不变。
+    #   关掉：config.yaml `features: rerank_facts_gate: false`（**改完必须重启桥**），
+    #        或 env `LIBMEM_RERANK_FACTS_GATE=0`（进程级最高优先；=1 强制开），
+    #        或单次调用 `retrieve(q, rerank_facts_gate=False)`（仅 A/B 与测试）。
+    #   回退：改回 false / 加键 / `LIBMEM_RERANK_FACTS_GATE=0` / `LIBMEM_DISABLE=rerank_facts_gate`。
+    "rerank_facts_gate": True,
 }
 
 _CACHE: dict = {"cfg": None, "ts": 0.0}
@@ -173,7 +178,15 @@ def _all_off() -> set:
 
 
 def _config_section() -> dict:
-    """读 config.yaml 的 `features:` 段（5 秒缓存，改配置不用重启也能生效）。"""
+    """读 config.yaml 的 `features:` 段。
+
+⚠️ 这里每 5 秒会重读一次 `loader.get_config()`，但 loader 的 `_CONFIG` 是
+**进程启动时读一次**的快照 —— 所以「改 yaml 不重启」**不成立**（2026-12-10
+实验台实测：同一份配置，重启前新写入 0 条 facts，重启后 5 条）。
+改开关的正确方式：改 `config.yaml` → **重启桥（3–5 s）**。
+这个 TTL 只在「进程内改 env / 测试调 reset_cache()」时不读到过期副本，
+不要把它当成热加载。
+"""
     import time
     now = time.time()
     if _CACHE["cfg"] is not None and now - _CACHE["ts"] < _TTL:

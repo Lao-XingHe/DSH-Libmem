@@ -21,9 +21,17 @@ globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
 const results = []
+const pending = []
 function check (name, fn) {
   try {
     const detail = fn()
+    if (detail && typeof detail.then === 'function') {
+      pending.push(detail.then(
+        (d) => results.push({ name, ok: true, detail: String(d ?? '') }),
+        (error) => results.push({ name, ok: false, detail: String(error && error.message ? error.message : error) }),
+      ))
+      return
+    }
     results.push({ name, ok: true, detail: String(detail ?? '') })
   } catch (error) {
     results.push({ name, ok: false, detail: String(error && error.message ? error.message : error) })
@@ -101,7 +109,19 @@ check('点「已作废」只做本地过滤，不重新检索', () => {
 })
 
 await ready.click('运行')
-check('运行页「索引层 1.5」卡：4 KPI + 明细 + 重建按钮', () => {
+check('运行页简化：一句用户级状态 + 3 张卡 + 人话解释', () => {
+  const text = clean(ready)
+  assert.ok(text.includes('索引层已启用'), '缺用户级状态「索引层已启用」')
+  assert.ok(text.includes('记忆条数'), '缺「记忆条数」卡')
+  assert.ok(text.includes('索引层 · 事实要点'), '缺索引层卡')
+  assert.ok(text.includes('检索正常'), '缺检索卡（正常）')
+  assert.ok(text.includes('事实 = 从记忆里抽出的可检索要点'), '缺术语解释')
+  assert.ok(text.includes('高级信息 · 技术指标与运维（默认收起，排查时看）'), '缺高级信息折叠')
+  return 'runtime simple ok'
+})
+check('运行页高级信息默认收起（技术指标仍在 DOM，只折叠不删）', () => {
+  const html = ready.html()
+  assert.ok(html.includes('<details class="lm-adv">'), '高级信息不是默认收起的 details')
   const text = clean(ready)
   assert.ok(text.includes('索引层 1.5'), '缺卡片标题')
   assert.ok(text.includes('facts 覆盖'), '缺 facts KPI')
@@ -113,21 +133,30 @@ check('运行页「索引层 1.5」卡：4 KPI + 明细 + 重建按钮', () => {
   assert.ok(text.includes('facts 空值'), '三类空值没分开')
   assert.ok(text.includes('空数组 10 · NULL 1,559 · 坏 JSON 0'), '空值计数不对')
   assert.ok(text.includes('1.4 旧声明层'), '旧声明层没单列')
+  assert.ok(text.includes('来源范围（scope）'), '缺 scope 分布')
+  assert.ok(text.includes('向量缓存（embed cache）'), '缺向量缓存')
+  assert.ok(text.includes('4,520 条 · 19.9 MB'), '缓存数字不对')
   assert.ok(text.includes('重建 FTS（先预检）'), '缺重建按钮')
-  assert.ok(text.includes('重建 = 摘要索引 + 原文索引一起重扫分词'), '缺动作说明')
-  assert.ok(text.includes('就绪但未启用'), '缺「空态不是故障」说明')
-  return 'runtime ok'
+  assert.ok(text.includes('已就绪但还没积累'), '缺「空态不是故障」说明')
+  assert.ok(text.includes('冲突交付（实验失败，已移除'), '缺 G2 已弃用一行')
+  assert.ok(!text.includes('G2 冲突交付'), '运行页不该再出现 G2 开关')
+  return 'runtime advanced ok'
 })
 
 await ready.click('设置')
-check('设置页「1.5 开关（只读）」：5 行 + 来源 + 只读说明', () => {
+check('设置页「记忆增强」：1.5 默认开 + 实验项折叠', () => {
   const text = clean(ready)
-  assert.ok(text.includes('1.5 开关（只读）'), '缺卡片')
-  for (const name of ['facts 抽取', 'G1 写入侧打标', 'G2 冲突交付', 'k10 交付', '检索侧主体过滤']) {
+  assert.ok(text.includes('记忆增强'), '缺总开关卡')
+  assert.ok(text.includes('已开启'), '默认不是开（1.5 应为开）')
+  assert.ok(text.includes('实验项'), '缺实验项折叠区')
+  for (const name of ['事实提炼', '新旧版本标注', '多给几条', '按人过滤', '值查询精排']) {
     assert.ok(text.includes(name), `缺开关 ${name}`)
   }
-  assert.ok(text.includes('warm_facts · 来源 default'), '缺来源')
-  assert.ok(text.includes('只读：改配置走 v2/config.yaml'), '缺只读说明')
+  assert.ok(!text.includes('G2 冲突交付'), '设置页不该再出现 G2 开关')
+  assert.ok(!text.includes('conflict_delivery'), '设置页不该再出现 conflict_delivery')
+  assert.ok(text.includes('warm_facts · 从每条记忆里抽出可检索的要点'), '缺人话说明')
+  assert.ok(text.includes('需重启桥'), '缺「需重启桥」提示')
+  assert.ok(text.includes('写前备份'), '缺备份提示')
   assert.ok(text.includes('插件版本') && text.includes('桥版本'), '版本没分两行')
   assert.ok(text.includes(`v${PKG_VERSION}`), '插件版本不对')
   assert.ok(text.includes(`LibMem/${PKG_VERSION}`), `桥版本没自报 ${PKG_VERSION}`)
@@ -136,6 +165,23 @@ check('设置页「1.5 开关（只读）」：5 行 + 来源 + 只读说明', (
 })
 
 check('有数据场景无 undefined / NaN', () => assertNoBugs(ready, 'ready'))
+
+/* ============================================================ 单项关闭（灰态） */
+{
+  const mixed = readyPayloads()
+  mixed.flags.flags.subject_gate = { name: '按人过滤', enabled: false, source: 'config' }
+  const one = await (await createApp(mixed)).mount()
+  await one.click('设置')
+  check('单项关闭：该项灰态不可点，其余仍可改（4 / 5 开启）', () => {
+    const text = clean(one)
+    const html = one.html()
+    assert.ok(text.includes('4 / 5 开启'), '总开关计数不对')
+    assert.equal((html.match(/lm-setting-row is-locked/g) || []).length, 1, '灰态行数不是 1')
+    assert.ok(text.includes('按人过滤'), '缺该开关名')
+    return 'mixed grey ok'
+  })
+  one.unmount()
+}
 
 /* ================================================================== 空表 */
 const empty = await (await createApp(emptyPayloads())).mount()
@@ -155,13 +201,35 @@ check('空表：运行页仍显示卡片与「未建表」', () => {
   return 'runtime empty ok'
 })
 await empty.click('设置')
-check('空表：开关全关 + loaded，无「进程未加载」告警', () => {
+check('空表：五开关全关 + loaded，无「进程未加载」告警', () => {
   const text = clean(empty)
-  assert.ok(text.includes('G1 写入侧打标'))
+  assert.ok(text.includes('新旧版本标注'))
+  assert.ok(text.includes('已关闭'), '总开关应显示已关闭')
   assert.ok(!text.includes('进程未加载'), '不该出现进程未加载告警')
   return 'settings empty ok'
 })
+check('总开关全关：实验项灰态、开关不可点，灰着时给「需在高级里启用」提示', () => {
+  const html = empty.html()
+  assert.ok(html.includes('is-locked'), '缺灰态 class is-locked')
+  assert.ok(html.includes('需在高级里启用'), '缺灰态提示文案')
+  assert.ok(/<button[^>]*class="lm-switch[^"]*"[^>]*disabled/.test(html), '实验项开关没有 disabled')
+  return 'grey state ok'
+})
+check('点「全部打开」走 set_feature 写 5 项（白名单顺序、需重启桥）', async () => {
+  const before = empty.actions.length
+  await empty.click('全部打开')
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  const wrote = empty.actions.slice(before).filter((a) => a.action === 'set_feature')
+  assert.equal(wrote.length, 5, `只写了 ${wrote.length} 项`)
+  assert.deepEqual(wrote.map((a) => a.key), ['warm_facts', 'write_side_status', 'delivery_k10', 'subject_gate', 'rerank_facts_gate'])
+  assert.ok(wrote.every((a) => a.enabled === true), '不是全部 true')
+  return 'master set_feature ok'
+})
 check('空表场景无 undefined / NaN', () => assertNoBugs(empty, 'empty'))
+
+// 异步 check（写配置）必须先跑完，否则下一个 createApp 会替换 global.fetch，
+// 把还没走完的 POST 记到别的 app 上。
+await Promise.all(pending)
 
 /* ================================================================== 旧进程 */
 const old = await (await createApp(oldProcessPayloads())).mount()
@@ -199,6 +267,7 @@ check('旧进程：设置页画「开关接口不可用」', () => {
 check('旧进程场景无 undefined / NaN', () => assertNoBugs(old, 'old'))
 
 /* ================================================================== 汇总 */
+await Promise.all(pending)
 const failed = results.filter((x) => !x.ok)
 for (const x of results) {
   console.log(`${x.ok ? 'OK' : 'FAIL'} ${x.name}${x.detail ? ' — ' + x.detail : ''}`)
