@@ -1306,6 +1306,49 @@ def knowledge_read(path: str, max_chars: int = 3000) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 知识库库层（1.5.1，2026-12-10）：原文进库 + 索引层
+#   用户的原话：「原文进知识库数据库，再用索引层索引」—— 不能只存文件指针。
+#   四个工具各自只做一件事，写动作（import/rebuild）**默认 dry-run 只报数**。
+# ---------------------------------------------------------------------------
+def knowledge_docs(action: str = "stats", limit: int = 50, offset: int = 0,
+                   project: str = "", kind: str = "", q: str = "",
+                   doc_id: str = "", seq: int = 0, count: int = 3) -> dict:
+    """知识库库层：stats 现状 / list 文件卡 / get 打开库内原文。"""
+    from services.C1_knowledge import kb151
+    act = (action or "stats").lower()
+    if act == "list":
+        return kb151.list_docs(limit=limit, offset=offset, project=project,
+                               kind=kind, q=q)
+    if act == "get":
+        if not doc_id:
+            return {"ok": False, "found": False, "message": "未找到：没有给 doc_id"}
+        return kb151.get_doc(doc_id, seq_from=seq, count=count)
+    return kb151.stats()
+
+
+def knowledge_retrieve(query: str, top_k: int = 8, project: str = "",
+                       kind: str = "", days: int = 0, path_prefix: str = "") -> dict:
+    """知识库检索（语义 + 关键词双路，带出处：doc/chunk/page/char）。"""
+    from services.C1_knowledge import kb151
+    return kb151.search(query, top_k=top_k, project=project, kind=kind,
+                        days=days, path_prefix=path_prefix)
+
+
+def knowledge_import(paths: list = None, dry_run: bool = True, kind: str = "",
+                     scope: str = "library") -> dict:
+    """导入文件进知识库（默认 dry-run 只报数；按内容 hash 去重）。"""
+    from services.C1_knowledge import kb151
+    files = [str(p) for p in (paths or [])]
+    return kb151.import_paths(files, dry_run=dry_run, kind=kind or None, scope=scope)
+
+
+def knowledge_rebuild(dry_run: bool = True) -> dict:
+    """把知识库目录里还没入库的文件增量入库（默认 dry-run 只报数）。"""
+    from services.C1_knowledge import kb151
+    return kb151.reindex(dry_run=dry_run)
+
+
+# ---------------------------------------------------------------------------
 # 审计工具（B7）
 # ---------------------------------------------------------------------------
 def audit_recent(limit: int = 20) -> list:
@@ -1868,8 +1911,10 @@ def memory_state_stats() -> dict:
 # 为什么状态只读 `fact_status`、不去读 `succession_v2`：
 #   后者是 1.4 的旧沿革表（1069 行），不是 G1 的写入侧打标；拿它充数会让界面显示
 #   「G1 已生效」的假象（审计报告 §8 风险 3）。
-V15_FLAGS = ("warm_facts", "write_side_status", "conflict_delivery",
-             "delivery_k10", "subject_gate")
+# ★ 2026-12-10：1.5 功能面的 5 个安全开关（G2 冲突交付已弃用，不列入）。
+#   设置页「实验项」、`set_feature` 白名单与这里的名单保持同一份。
+V15_FLAGS = ("warm_facts", "write_side_status", "delivery_k10",
+             "subject_gate", "rerank_facts_gate")
 
 _INDEX_FACTS_LIMIT = 5
 
@@ -1883,6 +1928,9 @@ def _index_empty_status() -> dict:
         # ★ 2026-12-10（P1-1）：来源范围三态分布。旧版本这里**一个 scope 都不报**，
         #   页面上看不到「这条来自 legacy 还是 current」；三态显式后空库也保证字段齐全。
         "scope": {"current": 0, "legacy": 0, "unknown": 0},
+        # ★ 2026-12-10（运行页简化）：向量缓存概况，进「高级信息」折叠。
+        #   只读文件概况，不触发建库（cache_path 不存在就 0）。
+        "cache": {"enabled": True, "entries": 0, "size_mb": 0.0},
         "status": {"table": False, "rows": 0, "current": 0, "superseded": 0,
                    "edges": 0, "edgesTable": False, "conflicts": 0},
         "declarations": {"table": False, "rows": 0, "edges": 0,
@@ -1957,13 +2005,39 @@ def _index_scope_counts(conn) -> dict:
     return out
 
 
+def _index_cache_stats() -> dict:
+    """向量缓存概况：条数 / 占用 MB / 是否启用。
+
+    **只读**：缓存文件不存在就直接回 0，不在读接口里建库/建表（`embed_cache.stats()`
+    会 `CREATE TABLE IF NOT EXISTS`，放进体检接口就成了隐式写入）。
+    """
+    out = {"enabled": True, "entries": 0, "size_mb": 0.0}
+    try:
+        from services.B4_dual_gate_retrieval import embed_cache
+        out["enabled"] = bool(embed_cache.enabled())
+        path = embed_cache.cache_path()
+        if not os.path.exists(path):
+            return out
+        out["size_mb"] = round(os.path.getsize(path) / 1048576, 2)
+        import sqlite3
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            out["entries"] = int(c.execute(
+                "SELECT COUNT(*) FROM embed_cache").fetchone()[0])
+        finally:
+            c.close()
+    except Exception as error:                                # noqa: BLE001
+        out["error"] = f"读不到向量缓存：{error}"
+    return out
+
+
 def memory_index_status() -> dict:
     """1.5 索引层体检（**只读**）：facts 覆盖 / 状态行与边 / FTS 行与孤儿。
-
     结构见 `docs/reports/1.5二级页面-审计与原型-20261210.md` §6.2：
       * `facts`   —— memories.facts 的 total / withFacts / emptyArray / nullRows
       * `scope`   —— 来源范围三态 `{current, legacy, unknown}`（P1-1，2026-12-10；
                      三列之和恒等于 memories 总数，空值/NULL 兜底成 unknown）
+      * `cache`   —— 向量缓存条目数 / 占用 MB（2026-12-10 运行页简化，只读）
       * `status`  —— `fact_status` 是否存在 + 行数 + 现行/已作废/冲突组 + 沿革边
       * `declarations` —— 1.4 旧声明层（与 G1 不同源，单列并标注）
       * `fts`     —— 摘要索引 / 原文索引的行数与孤儿
@@ -1986,6 +2060,8 @@ def memory_index_status() -> dict:
         out["facts"] = _index_facts_counts(conn)
         # ---- 来源范围三态（P1-1）----
         out["scope"] = _index_scope_counts(conn)
+        # ---- 向量缓存概况（只读；文件不存在就不建）----
+        out["cache"] = _index_cache_stats()
 
         # ---- G1 状态行 ----
         if _index_table_exists(conn, "fact_status"):
@@ -2891,6 +2967,11 @@ TOOLS = {
     "knowledge_reindex": knowledge_reindex,
     "knowledge_stats": knowledge_stats,
     "knowledge_read": knowledge_read,
+    # ★ 2026-12-10（1.5.1 知识库）：库层（原文入库）+ 库内检索
+    "knowledge_docs": knowledge_docs,
+    "knowledge_retrieve": knowledge_retrieve,
+    "knowledge_import": knowledge_import,
+    "knowledge_rebuild": knowledge_rebuild,
     "audit_recent": audit_recent,
     "audit_verify": audit_verify,
 }
