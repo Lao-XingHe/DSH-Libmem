@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | 1.6.0-rc.1（2026-12-14） |
+| 版本 | 1.6.0-rc.2（2026-12-14） |
 | 形态 | DSH bundle（`dsh-libmem`），自带 Python 内核，桥默认 `127.0.0.1:8768` |
 | 定位 | 只读灰度实验台，**未过生产验收** |
 | 相对 1.5.1 | 检索同源同分；内核工具 41 → 38（知识库三合一，6 个旧名在 HTTP 边界兼容）；新增状态层骨架 |
@@ -98,7 +98,7 @@ dsh plugin --profile <profile> add link:<插件目录>
 把下面**整块**复制，贴给一个能执行命令、能读写文件的 AI Agent（Claude Code / Codex / DSH 本身都行），它会自己查环境、装、配、验、失败回滚。
 
 ```text
-你是我的运维助手，帮我在这台机器上安装并验收 LibMem 1.6.0-rc.1（DSH 插件形态的本地长期记忆系统）。
+你是我的运维助手，帮我在这台机器上安装并验收 LibMem 1.6.0-rc.2（DSH 插件形态的本地长期记忆系统）。
 
 【已知信息（我来填）】
 - 插件目录：<插件目录>            # 已解压，含 package.json / lib/ / v2/
@@ -117,7 +117,7 @@ dsh plugin --profile <profile> add link:<插件目录>
   再验证依赖是否齐：<该解释器> -c "import fastapi, mcp, yaml, jieba, whoosh, requests; print('deps-ok')"
 - 确认 DSH 版本是 0.2.2-rc.5（桌面端 exe 的 FileVersion 或 dsh --version 都行）。
   若查到的不是 0.2.2-rc.5：停手，不要装，把版本报给我（0.3.0 未验证，严禁在 0.3 上装）。
-- 确认 <插件目录>/package.json 里 version 是 1.6.0-rc.1，且存在 dsh.bundle.patch 字段。
+- 确认 <插件目录>/package.json 里 version 是 1.6.0-rc.2，且存在 dsh.bundle.patch 字段。
 - 确认 <DSH_HOME>/profiles/<profile>/ 存在；列一下已装的插件，看有没有旧的 dsh-libmem。
 - 确认端口 8768 上现在没有别的 LibMem 服务：curl http://127.0.0.1:8768/health
   有响应的话记录它的 version；若是 1.5.1 在跑，先告诉我，别直接顶掉。
@@ -246,3 +246,11 @@ DSH 工具面是 `libmem_*` 这一套（21 个）；HTTP/内核侧同名工具�
 一句话收尾：**把它当"1.5.1 的检索 + 一个只读的『说得清现在』实验台"来用；不要当跨级超越，也不要指望它改善命中率。**
 
 _2026-12-14 ｜ 文档版，只写文档：未改代码、未写库、未碰 8768。_
+
+
+## 上下文预算（小模型友好）
+
+- 自动回忆默认只注入 **5 条**，单条摘要上限 **500 字符**；可在 `config.yaml` 里调 `recall.maxItems` / `recall.maxChars`。
+- 工具描述已压到 240 字符以内；参数细节看 schema，不靠长篇说明。
+- 记忆纪律：块里已有 5 条时先直接答；只有缺关键证据或时间不对时才补一次 `libmem_search`，不要每轮先翻记忆。
+- 如果本地小模型仍然觉得吵，把 `recall.mode` 设为 `strict`（只认点名/回溯词），或 `off`（只留工具）。

@@ -424,9 +424,23 @@ export const TOOL_SPECS = [
       '（题名/类目/主题词/来源/层/引文）。`total` 一定等于清单里的记录条数。\n\n' +
       '什么时候用：用户说「把这些整理成一份清单」「导出这个主题的全部记录」「给我看看 X 的历史」。',
   },
+
 ]
-/**
- * 把配置里的工具名归一成**后缀**集合：`libmem_catalog` 与 `catalog` 等价。
+
+// ★ 2026-12-14：工具描述瘦身。38 个工具的中文说明原本合计约 2 万字符，
+// 本地小模型会在系统提示里背全部长文，既占上下文又诱导反复调用。
+// 这里统一压到 240 字符以内，只保留第一段（做什么/什么时候用）；
+// 细参数仍在 parameters.description 里，模型需要时可看 schema。
+const MAX_TOOL_DESCRIPTION = 240
+for (const spec of TOOL_SPECS) {
+  const text = String(spec.description || '')
+  if (text.length <= MAX_TOOL_DESCRIPTION) continue
+  let cut = text.slice(0, MAX_TOOL_DESCRIPTION)
+  const nl = cut.lastIndexOf('\n')
+  if (nl > 80) cut = cut.slice(0, nl)
+  spec.description = cut.trimEnd() + '…'
+}
+/****后缀**集合：`libmem_catalog` 与 `catalog` 等价。
  *
  * 为什么两边都收：配置里写全名更像"要禁掉哪个工具"，写后缀更短；
  * 只认一种，用户写错另一种就会被静默忽略 —— 那是最难查的一类问题。
