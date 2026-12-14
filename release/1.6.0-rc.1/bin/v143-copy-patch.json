@@ -1,0 +1,99 @@
+{
+  "generatedAt": "2026-12-02T07:37:34.633Z",
+  "description": "v1.4.3 已声明的写侧改动：从上游原文应用本补丁后必须与 lib/write/*.js 逐字节一致。见 lib/write/README.md",
+  "upstreamDir": "D:\\Deepseek Harness\\dsh-cold-memory-watcher\\lib",
+  "files": {
+    "vault.js": {
+      "hunks": [
+        {
+          "at": 57,
+          "remove": [],
+          "add": [
+            " * Normalize a session id for the vault row (★ v1.4.3).",
+            " *",
+            " * 会话 id 来自**物理事实**：DSH 会话日志的目录名（`session-<uuid>` 或裸 `<uuid>`，",
+            " * 见 `poller.js` 的 `sessionKeyOf`），或事件侧 pairing 的 `meta.sessionId`。",
+            " *",
+            " * 取不到时返回 `null`，**不编造** —— 特意不把 `'unknown'` 留着：它是 2026-12-02",
+            " * 回填时给\"日志里匹配不上\"的老行打的**标签**，不是会话 id；新写入如果再产一个",
+            " * 同名占位，就会让\"缺 id\"这件事重新变得不可见（区分不出占位和真 id）。",
+            " *",
+            " * @param {unknown} value - candidate session id.",
+            " * @returns {string|null}",
+            " */",
+            "export function normalizeSessionId (value) {",
+            "  if (typeof value !== 'string') return null",
+            "  const trimmed = value.trim()",
+            "  if (trimmed === '' || trimmed === 'unknown') return null",
+            "  return trimmed",
+            "}",
+            "",
+            "/**"
+          ]
+        },
+        {
+          "at": 301,
+          "remove": [
+            "   * @param {{user: string, assistant: string}} pair"
+          ],
+          "add": [
+            "   * ★ 2026-12-02（v1.4.3）：新增 `sessionId` 入参 —— **写入即带会话 id**，",
+            "   *   不再依赖事后回填。取不到写 `null`（见 `normalizeSessionId`），不编造。",
+            "   *   一行形如 `{id,time,user,assistant,session_id}`；键名与回填工具/温层同口径。",
+            "   *",
+            "   * @param {{user: string, assistant: string, sessionId?: string|null}} pair"
+          ]
+        },
+        {
+          "at": 304,
+          "remove": [
+            "  write ({ user, assistant }) {"
+          ],
+          "add": [
+            "  write ({ user, assistant, sessionId: rawSessionId = null }) {"
+          ]
+        },
+        {
+          "at": 307,
+          "remove": [],
+          "add": [
+            "    const sessionId = normalizeSessionId(rawSessionId)"
+          ]
+        },
+        {
+          "at": 337,
+          "remove": [],
+          "add": [
+            "      // ★ v1.4.3：写入即带（`null` 表示\"真实取不到\"，不是没努力取）。",
+            "      session_id: sessionId,"
+          ]
+        }
+      ],
+      "added": 29,
+      "removed": 2
+    },
+    "poller.js": {
+      "hunks": [
+        {
+          "at": 534,
+          "remove": [],
+          "add": [
+            "    // ★ 2026-12-02（v1.4.3）：把 `sessionKeyOf(file)` 算出的会话 id 一路带到 sink。",
+            "    //",
+            "    // 为什么在**这里**补，而不是只依赖 pairing 的 `meta.sessionId`：",
+            "    //   * pairing 的 sessionId 会被日志里的 `session` 记录改写（`event.id`）；",
+            "    //   * 目录名才是这条 artifact 的**物理身份** —— 回填工具就是按它算的，",
+            "    //     新写入必须用同一个口径，否则新旧行对不上。",
+            "    // 写入侧（`index.js::record` → `vault.write`）直接取这个值，不再依赖事后回填。",
+            "    if (pair && typeof pair === 'object') {",
+            "      pair.meta = pair.meta ?? {}",
+            "      pair.meta.sessionId = sessionKeyOf(entry.file)",
+            "    }"
+          ]
+        }
+      ],
+      "added": 11,
+      "removed": 0
+    }
+  }
+}

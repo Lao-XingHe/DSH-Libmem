@@ -1,0 +1,54 @@
+# Junction to the profile's @deepseek-ai packages (not vendored here).
+node_modules/
+
+# 自检脚本的临时状态（bin/verify-libmem.mjs 全部写这里，不碰包根的真状态文件）。
+.verify/
+
+# 运行时心跳 / 服务状态 / 日志 —— 每台机器都不一样，永远不是源码。
+status.json
+watch-status.json
+poll-state.json
+# 2026-12-01：面板「开关记忆」的持久状态（本机是否关掉记忆；跟机器走，不是源码）
+memory-switch.json
+libmem-bridge.log
+libmem-bridge.err.log
+libmem-bridge.out.log
+
+# ==== 2026-11-01（v1.1.0）：数据目录整体排除 ====
+# v2/data 里是这个用户的**全部记忆**：header.db、冷库 jsonl、审计、导出。
+# 推上去 = 公开私人对话。整目录排除，不给"某一类文件忘了写"的机会。
+v2/data/
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.zst
+
+# 私版款目表：本机项目名/人名/自造词，只在本机存在；公版 general.yaml 才跟着仓库走。
+private.yaml
+authority/private.yaml
+
+# 本地改文件前留的备份（*.bak-日期），永远不是源码。
+*.bak
+*.bak-*
+
+# ==== 2026-11-30（v1.4.0 发布）：补漏 ====
+# Python 字节码缓存 / 编译产物（内核 v2 与本机脚本都会生成）。
+# 注：历史提交里已跟踪的 *.pyc 不删（只加忽略，不删历史）。
+__pycache__/
+*.pyc
+
+# 本地改文件前留的 *.before-* 备份（如 recall.js.before-k5），一次性的，不是源码。
+*.before-*
+
+# WorkBuddy 本机工作笔记（不属于发布树）。
+.workbuddy/
+
+
+# 子代理/临时实验产物（2026-12-05）
+scratch/
+
+# 1.6 预演目录（内部实验，含真实记忆片段；发布前需脱敏）
+1.6/
